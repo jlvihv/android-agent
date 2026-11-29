@@ -132,7 +132,8 @@ pub struct FunctionCallItem {
     pub kind: &'static str, // "function_call"
     pub call_id: String,
     pub name: String,
-    pub arguments: String,
+    /// 同 `openai::FunctionCall::arguments`：和历史里那份共享
+    pub arguments: std::sync::Arc<str>,
 }
 
 #[derive(Debug, Clone, Serialize)]

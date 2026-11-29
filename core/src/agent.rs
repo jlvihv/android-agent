@@ -147,7 +147,12 @@ pub enum AttachmentKind {
 pub struct RecordedToolCall {
     pub id: String,
     pub name: String,
-    pub arguments: String,
+    /// 这一段还在流里的时候是 `String`（分片要往里 `push_str`），落到历史上时
+    /// 包成 `Arc<str>`：它是三个字段里**最大**的那个（实测 `bash` 的参数合计
+    /// 57 KB、单个能到 3.4 KB），而每加一步都要把它重新组装进请求 ——
+    /// `drive` 里 `calls.clone()` 和执行工具时各拷一次，100 步的回合就是几百次
+    /// memcpy。`content` / `reasoning` 早就是 `Arc<str>` 了，这里当时漏了。
+    pub arguments: std::sync::Arc<str>,
 }
 
 impl ChatMessage {
@@ -1615,7 +1620,8 @@ pub fn part_full(sess: &ChatSession, id: &str) -> Option<Value> {
     for (k, m) in sess.messages.iter().enumerate() {
         if let ChatMessage::Assistant { tool_calls, .. } = m {
             if let Some(tc) = tool_calls.iter().find(|tc| tc.id == id) {
-                i = Some((k, tc.arguments.clone()));
+                // 只借引用，不拷：下面要拿去 `from_str`，`Arc` 解引用就够
+                i = Some((k, std::sync::Arc::clone(&tc.arguments)));
                 break;
             }
         }
@@ -2725,7 +2731,7 @@ async fn stream_one(
             .map(|(id, name, arguments)| RecordedToolCall {
                 id,
                 name,
-                arguments,
+                arguments: arguments.into(),
             })
             .collect();
 
@@ -4186,7 +4192,7 @@ mod bench_search {
             tool_calls: vec![RecordedToolCall {
                 id: "call_big".into(),
                 name: "bash".into(),
-                arguments: long,
+                arguments: long.into(),
             }],
             reasoning_items: vec![],
         });

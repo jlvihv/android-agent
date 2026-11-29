@@ -135,7 +135,9 @@ pub struct ToolCall {
 #[derive(Debug, Clone, Serialize)]
 pub struct FunctionCall {
     pub name: String,
-    pub arguments: String,
+    /// `Arc<str>`：和 `ChatMessage` 里那份共享，每步组装请求不再深拷
+    /// （工具参数是历史里最大的字段）。serde 按字符串序列化，wire 格式不变。
+    pub arguments: std::sync::Arc<str>,
 }
 
 /// 工具表里的一项：`{"type":"function","function":{…}}`。
