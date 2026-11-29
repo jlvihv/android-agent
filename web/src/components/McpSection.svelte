@@ -17,6 +17,7 @@
    * 凭据存在核心里，之后由核心带着去请求。
    */
   import McpPage from "./McpPage.svelte";
+  import Section from "./Section.svelte";
   import Switch from "./Switch.svelte";
   import { api, errText, post } from "../lib/api";
 
@@ -59,8 +60,7 @@
   };
 </script>
 
-<h2 class="px-1 pt-6 pb-2 text-meta text-muted">MCP 服务</h2>
-<div class="overflow-hidden rounded-2xl bg-surface">
+<Section title="MCP 服务" {err}>
   {#each servers as s (s.name)}
     <!-- 名字那块点开编辑；开关单独一个（按钮里不能再套按钮） -->
     <div class="flex items-center gap-3 border-b-2 border-ink pr-3.5">
@@ -94,13 +94,12 @@
   >
     <span class="flex-1 text-row text-accent">添加 MCP 服务</span>
   </button>
-</div>
-<p class="px-1 pt-2 text-meta leading-relaxed text-faint">
-  只接远程（HTTP）服务。把地址（和 token）发给 AI，它会用 <code
-    >agent mcp add</code
-  > 接上。
-</p>
-{#if err}<p class="px-1 pt-2 text-xs text-bad">{err}</p>{/if}
+  {#snippet note()}
+    只接远程（HTTP）服务。把地址（和 token）发给 AI，它会用 <code
+      >agent mcp add</code
+    > 接上。
+  {/snippet}
+</Section>
 
 {#if open}
   <McpPage

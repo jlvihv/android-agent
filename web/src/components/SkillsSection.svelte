@@ -4,6 +4,7 @@
    * （内置的 create-skill 教它怎么装、怎么写），也可以自己往那个目录里放带 SKILL.md 的
    * 文件夹。索引会进系统提示词，AI 遇到对应的事会先读 SKILL.md（见 core/src/skills.rs）。
    */
+  import Section from "./Section.svelte";
   import Switch from "./Switch.svelte";
   import { api, errText, post } from "../lib/api";
 
@@ -48,9 +49,8 @@
 </script>
 
 {#if dir}
-  <h2 class="px-1 pt-6 pb-2 text-meta text-muted">技能（Skill）</h2>
   {#if skills.length}
-    <div class="overflow-hidden rounded-2xl bg-surface">
+    <Section title="技能（Skill）" {err}>
       {#each skills as s (s.path)}
         <div
           class="flex items-center gap-3 border-b-2 border-ink px-3.5 py-3 last:border-b-0"
@@ -75,11 +75,10 @@
           />
         </div>
       {/each}
-    </div>
+      {#snippet note()}
+        让 AI 装（比如发给它一个 skill 仓库的地址），或者自己放进
+        <code class="break-all">{dir}/&lt;名字&gt;/SKILL.md</code>。
+      {/snippet}
+    </Section>
   {/if}
-  <p class="px-1 pt-2 text-meta leading-relaxed text-faint">
-    让 AI 装（比如发给它一个 skill 仓库的地址），或者自己放进
-    <code class="break-all">{dir}/&lt;名字&gt;/SKILL.md</code>。
-  </p>
-  {#if err}<p class="px-1 pt-2 text-xs text-bad">{err}</p>{/if}
 {/if}

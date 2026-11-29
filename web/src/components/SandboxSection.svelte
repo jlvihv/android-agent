@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Section from "./Section.svelte";
   /**
    * 设置页里的「Linux 沙箱」一栏：Alpine 版本、检查更新、一键升级。
    *
@@ -81,8 +82,7 @@
 </script>
 
 {#if st?.available}
-  <h2 class="px-1 pt-6 pb-2 text-meta text-muted">Linux 沙箱</h2>
-  <div class="overflow-hidden rounded-2xl bg-surface">
+  <Section title="Linux 沙箱" {err}>
     <div class="flex items-center gap-3 px-3.5 py-3">
       <span class="min-w-0 flex-1">
         <span class="block text-row">Alpine {st.current ?? "?"}</span>
@@ -160,6 +160,5 @@
         {/if}
       </div>
     {/if}
-  </div>
-  {#if err}<p class="px-1 pt-3 text-xs text-bad">{err}</p>{/if}
+  </Section>
 {/if}

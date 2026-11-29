@@ -9,6 +9,7 @@
    * 手机上整栏不显示：那边是壳的前台服务在发（`AgentNotifications.showDone`），
    * 核心再发一次就是同一个任务响两下。
    */
+  import Section from "./Section.svelte";
   import Switch from "./Switch.svelte";
   import { store } from "../lib/store.svelte.ts";
   import { api, errText, post } from "../lib/api";
@@ -55,8 +56,7 @@
 </script>
 
 {#if !phone && cfg}
-  <h2 class="px-1 pt-6 pb-2 text-meta text-muted">通知</h2>
-  <div class="overflow-hidden rounded-2xl bg-surface">
+  <Section title="通知" {err}>
     <div
       class="flex items-center gap-3 border-b-2 border-ink px-3.5 py-3 last:border-b-0"
     >
@@ -78,11 +78,10 @@
         onchange={toggle}
       />
     </div>
-  </div>
-  <p class="px-1 pt-2 text-meta leading-relaxed text-faint">
-    通知由**你面前这台电脑的核心**发：在 Mac
-    的浏览器里连着另一台机器时，跑完会在 Mac
-    上提醒你（那台机器跑完了，本机去通知你）。页关着也照样能收到。
-  </p>
-  {#if err}<p class="px-1 pt-2 text-xs text-bad">{err}</p>{/if}
+    {#snippet note()}
+      通知由**你面前这台电脑的核心**发：在 Mac
+      的浏览器里连着另一台机器时，跑完会在 Mac
+      上提醒你（那台机器跑完了，本机去通知你）。页关着也照样能收到。
+    {/snippet}
+  </Section>
 {/if}
