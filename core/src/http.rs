@@ -2401,11 +2401,7 @@ async fn upload_attachment(
     if body.is_empty() {
         return (StatusCode::BAD_REQUEST, "空文件").into_response();
     }
-    let mime = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
+    // `content-type` 有意**不读**：类型服务端按魔数自己认（见 `store_attachment`）。
     let name = headers
         .get("x-filename")
         .and_then(|v| v.to_str().ok())
@@ -2414,7 +2410,7 @@ async fn upload_attachment(
         .unwrap_or_else(|| "file".into());
 
     let core = Core::from(st.clone());
-    match core.store_attachment(name, mime, &body).await {
+    match core.store_attachment(name, &body).await {
         Ok(a) => {
             st.add_pending_attachment(a.clone());
             Json(json!({

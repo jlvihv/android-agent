@@ -239,10 +239,14 @@ pub(crate) async fn accept(
 }
 
 /// 将附件字节写到 `<dir>/<id>`（阻塞 I/O 包一层 `spawn_blocking`）。
+///
+/// `bytes` 是 `Arc<[u8]>`：上传的 body 本来就在 `Bytes` 里，图片那条路给出的
+/// 是新产生的 `Vec`。收 `Arc` 让 PDF 那条路**不用再拷一份**（以前 `to_vec()`，
+/// 32MB 的 PDF 峰值直接翻倍）。
 async fn write_attachment(
     dir: std::path::PathBuf,
     id: String,
-    bytes: Vec<u8>,
+    bytes: std::sync::Arc<[u8]>,
 ) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir)
@@ -743,12 +747,15 @@ impl Core {
     /// 图片走 `read` 读图同一条缩放流水线；PDF 原样存（只限大小）。
     /// 两个“不是文件”的底线：图片必须能被解码，PDF 必须真的以 `%PDF` 开头。
     ///
+    /// **不收 `mime`**：客户端报的类型可以伪造，服务端一律按魔数自己认（`mime_of`
+    /// / `%PDF-` 前缀）。以前收了这个参数再 `let _ = mime;` 丢掉 —— 签名里放一个
+    /// 保证不用的参数只会让下一个读的人去猜「是不是漏了什么」。
+    ///
     /// 收 `&[u8]` 而不是 `Vec<u8>`：上传的 body 本来就在 `Bytes` 里，以前调用方
     /// `to_vec()` 先拷一份（最多 64MB），图片快路再拷一份 —— 峰值 2–3 份。
     pub async fn store_attachment(
         &self,
         name: String,
-        mime: String,
         bytes: &[u8],
     ) -> anyhow::Result<crate::agent::Attachment> {
         use crate::agent::{Attachment, AttachmentKind};
@@ -760,7 +767,7 @@ impl Core {
         // 图片：按魔数认，不看客户端报的 mime（那是可以伪造的）
         if let Some(img) = crate::imaging::load_if_image_bytes(bytes)? {
             let id = format!("{id}.{}", crate::imaging::ext_of(&img.mime));
-            write_attachment(dir.clone(), id.clone(), img.bytes).await?;
+            write_attachment(dir.clone(), id.clone(), img.bytes.into()).await?;
             return Ok(Attachment {
                 path: dir.join(&id).display().to_string(),
                 id,
@@ -778,9 +785,10 @@ impl Core {
             bytes.len() / 1024 / 1024,
             MAX_PDF_BYTES / 1024 / 1024
         );
-        let _ = mime; // mime 统一由服务端判定，不信客户端
         let id = format!("{id}.{}", crate::imaging::ext_of("application/pdf"));
-        write_attachment(dir.clone(), id.clone(), bytes.to_vec()).await?;
+        // 校验已经过了，不会再走 `Bytes` 之外的路：包一层 `Arc` 交给阻塞池，
+        // 不为了「换个所有权」再拷一份字节。
+        write_attachment(dir.clone(), id.clone(), bytes.into()).await?;
         Ok(Attachment {
             path: dir.join(&id).display().to_string(),
             id,
