@@ -695,6 +695,20 @@ impl AppState {
     ///
     /// 只放这样的：不是当前会话、没有回合在跑、刚读进来超过一分钟、而且
     /// **内存里的样子已经全部落盘**（放掉的东西必须能读回来）。
+    ///
+    /// ## 为什么分两轮拿锁
+    ///
+    /// 老版本在一把 `chat` 写锁里把「挑 + `db.is_synced` + evict」全干完。
+    /// `Db` 内部是**同步** Mutex，落盘事务期间会被按住几十毫秒 —— 而这段时间
+    /// `chat` 写锁也在我们手上，于是 `append()`（每个工具结果都走它）全部排队，
+    /// 流式输出直接停住。定时器每 2 秒跑一次，会话越多撞上的概率越高。
+    ///
+    /// 现在：
+    ///
+    /// 1. 写锁里只做**纯内存**的事（收空会话、算 `SavedStamp` 快照）—— 快得很；
+    /// 2. 放锁，再一条条问 `db.is_synced_stamp`（只在 `Db` 锁上等，不阻挡回合）；
+    /// 3. 再拿一次写锁，**重新验一遍**「还是那条、还是那个快照」才 `evict` ——
+    ///    第 2 步期间回合可能刚好开始或者往会话里追加了一条。
     pub fn evict_idle(&self) -> usize {
         const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(60);
         /// 空会话（建了没说话 / 清空过）留这么久：人可能还在输入框里打字。
@@ -703,9 +717,49 @@ impl AppState {
         if !self.sessions_loaded.load(Ordering::Relaxed) {
             return 0;
         }
+        let Some(stamps) = self.evict_candidates(KEEP_FOR, EMPTY_TTL_MS) else {
+            return 0;
+        };
+        if stamps.is_empty() {
+            return 0;
+        }
+        // 锁已放：这一轮只在 `Db` 自己的锁上等，不阻挡任何回合。
+        let synced: Vec<(String, crate::db::SavedStamp)> = stamps
+            .into_iter()
+            .filter(|(id, stamp)| db.is_synced_stamp(id, stamp))
+            .collect();
+        if synced.is_empty() {
+            return 0;
+        }
+        // 重新验一遍再放：上面那次比对期间，回合可能刚开始（`begin_turn` 不需要
+        // `chat` 锁），也可能刚追加了一条（快照就对不上了）。两个都要重新跳。
         let Ok(mut store) = self.chat.try_write() else {
             return 0;
         };
+        let mut n = 0;
+        for (id, stamp) in &synced {
+            if self.is_busy(id) {
+                continue;
+            }
+            let Some(s) = store.get_mut(id) else { continue };
+            if s.resident() && &crate::db::SavedStamp::of(s) == stamp {
+                s.evict();
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// `evict_idle` 的第一轮：写锁里做纯内存的事，返回可以放掉的候选快照。
+    ///
+    /// `None` = 这次先不动（会话被占用）。空会话的回收也在这里做 —— 它只动
+    /// `Vec`，不碰库。
+    fn evict_candidates(
+        &self,
+        keep_for: std::time::Duration,
+        empty_ttl_ms: u64,
+    ) -> Option<Vec<(String, crate::db::SavedStamp)>> {
+        let mut store = self.chat.try_write().ok()?;
         // **busy 必须在同一把写锁里现查**（不能先拍快照）：拍完快照到拿到锁之间，
         // 一个回合可能刚好开始（`begin_turn` 不需要 chat 锁），把它的会话放掉之后
         // `turn_once` 的 `ensure!(resident())` 会直接失败。锁序 chat → turns 与
@@ -717,22 +771,23 @@ impl AppState {
         store.sessions.retain(|s| {
             s.has_content()
                 || self.is_busy(&s.id)
-                || now.saturating_sub(s.updated_at) < EMPTY_TTL_MS
+                || now.saturating_sub(s.updated_at) < empty_ttl_ms
         });
         // 不保任何一条：服务端没有「用户正看着哪条」的概念了（那归地址栏）。
         // 清退之后下次被打开会从库里重新读回来，只是多一次 IO。
-        let mut n = 0;
-        for s in &mut store.sessions {
-            let idle = s.resident()
-                && s.has_content()
-                && !self.is_busy(&s.id)
-                && s.loaded_at.is_none_or(|t| t.elapsed() >= KEEP_FOR);
-            if idle && db.is_synced(s) {
-                s.evict();
-                n += 1;
-            }
-        }
-        n
+        Some(
+            store
+                .sessions
+                .iter()
+                .filter(|s| {
+                    s.resident()
+                        && s.has_content()
+                        && !self.is_busy(&s.id)
+                        && s.loaded_at.is_none_or(|t| t.elapsed() >= keep_for)
+                })
+                .map(|s| (s.id.clone(), crate::db::SavedStamp::of(s)))
+                .collect(),
+        )
     }
 
     /// 删一个会话：先停它的回合，再删，再清它引用的文件。

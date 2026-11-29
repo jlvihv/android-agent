@@ -2623,8 +2623,17 @@ async fn session_page_body(st: &AppState, id: &str, before: usize, limit: usize)
     }
     let (start, end) = crate::agent::session_page(sess, before, limit);
     let from = crate::agent::session_view_count_before(sess, start);
+    // **和首屏同一套截断**。以前这里走的是不截断的 `session_view_range`：
+    // 一页就能把几个 50KB 的 bash 输出原样传回去，而且不截断的 part 没有
+    // `truncated` / `chars`，前端“点开看全文”的折叠条件（`MessageList.svelte`）
+    // 对它们不成立 —— 同一段历史从首屏看是折叠的、从翻页进来是整段展开。
     json!({
-        "messages": crate::agent::session_view_range(sess, start, end),
+        "messages": crate::agent::session_view_range_clipped(
+            sess,
+            start,
+            end,
+            crate::agent::PART_PREVIEW_CHARS,
+        ),
         "from": from,
         "hasMore": from > 0,
     })
@@ -3851,7 +3860,7 @@ fn cmd_name(c: &Command) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback_origin, is_same_origin, parse_rev, session_rev};
+    use super::{is_loopback_origin, is_same_origin, parse_rev, session_page_body, session_rev};
 
     /// 一个开着凭据、带一个真 rootfs 目录的核心：rootfs/workspace/site/index.html。
     async fn sandbox_core(
@@ -4086,6 +4095,72 @@ mod tests {
             !is_same_origin("http://sandbox.localhost:8787", "127.0.0.1:8787"),
             "沙箱网页的源不能连 WebSocket"
         );
+    }
+
+    /// 翻页那一页**和首屏用同一套截断**。
+    ///
+    /// 以前 `session_page_body` 走的是不截断的 `session_view_range`：一页就能把
+    /// 几个 50KB 的 bash 输出原样传回去（手机上往上滑是最贵的路径），而且不截断
+    /// 的 part 没有 `truncated` / `chars`，前端「点开看全文」的折叠条件对它们不
+    /// 成立 —— 同一段历史从首屏看是折叠的、从翻页进来是整段展开。
+    #[tokio::test]
+    async fn 翻页那一页也截断() {
+        use crate::agent::{ChatMessage, RecordedToolCall};
+        use serde_json::json;
+
+        let st = crate::state::AppState::new();
+        let mut sess = crate::agent::ChatSession::new();
+        // 三个回合，每回合 user + assistant（长思考 + 长工具输出）
+        for t in 0..3 {
+            sess.messages.push(ChatMessage::user(format!("问{t}")));
+            sess.messages.push(ChatMessage::Assistant {
+                content: format!("答{t}").into(),
+                reasoning: "想".repeat(1000).into(),
+                tool_calls: vec![RecordedToolCall {
+                    id: format!("c{t}"),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"ls"}"#.into(),
+                }],
+                reasoning_items: vec![],
+            });
+            sess.messages.push(ChatMessage::Tool {
+                tool_call_id: format!("c{t}"),
+                content: "输出行\n".repeat(2000).into(),
+                images: vec![],
+            });
+        }
+        let id = sess.id.clone();
+        st.chat.write().await.sessions.push(sess);
+
+        // 往前翻一页：`before` = 手上这窗的起点。取整段视图的条数，往前限 2 条。
+        let total = {
+            let store = st.chat.read().await;
+            let sess = store.get(&id).unwrap();
+            crate::agent::session_view_count_before(sess, sess.messages.len())
+        };
+        assert!(total >= 3, "至少三个回合");
+        let v = session_page_body(&st, &id, total, 2).await;
+        let msgs = v["messages"].as_array().expect("messages");
+        assert!(!msgs.is_empty(), "翻页应该拿到内容");
+
+        let assistant = msgs
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("这一页里有 assistant");
+        let parts = assistant["parts"].as_array().expect("parts");
+        let reasoning = parts
+            .iter()
+            .find(|p| p["type"] == "reasoning")
+            .expect("有 reasoning");
+        let tool = parts.iter().find(|p| p["type"] == "tool").expect("有 tool");
+
+        // 和首屏完全一样的两个标记：reasoning 截到 400 字、工具输出一个字不给
+        assert_eq!(reasoning["truncated"], json!(true), "{reasoning}");
+        assert_eq!(reasoning["chars"], json!(1000), "{reasoning}");
+        assert_eq!(tool["output"], json!(""), "{tool}");
+        assert_eq!(tool["chars"], json!(8000), "{tool}");
+        // 前端靠这两个字段决定要不要显示「点开看全文」—— 少一个就退回整段展开
+        assert!(tool.get("failed").is_some(), "{tool}");
     }
 
     /// `/api/reset` 之后长度可能又长过旧值：`rev` 里没有 epoch 的话，服务端会把

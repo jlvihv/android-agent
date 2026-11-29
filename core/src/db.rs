@@ -238,6 +238,20 @@ struct Saved {
     provider_session: String,
 }
 
+/// `Saved` 的公开快照：在**锁外**算、在**锁外**比。
+///
+/// 为什么要有它：`is_synced` 会去 `inner.lock()` —— 而 `Db` 那把是**同步** Mutex，
+/// 写在事务里会按住它几十毫秒。调用方（`AppState::evict_idle`）如果持着别的锁等它，
+/// 就把整条流式输出堵住了。有了这个快照，比对可以挪到锁外。
+#[derive(Clone, PartialEq)]
+pub struct SavedStamp(Saved);
+
+impl SavedStamp {
+    pub fn of(s: &ChatSession) -> Self {
+        Self(Saved::of(s))
+    }
+}
+
 impl Saved {
     fn of(s: &ChatSession) -> Self {
         Self {
@@ -458,9 +472,16 @@ impl Db {
 
     /// 这个会话内存里的样子是不是都已经落盘了（放掉消息之前要确认这一点）。
     pub fn is_synced(&self, s: &ChatSession) -> bool {
+        self.is_synced_stamp(&s.id, &SavedStamp::of(s))
+    }
+
+    /// 同 `is_synced`，但比的是**提前算好的快照**（可以在别的锁外面算）。
+    ///
+    /// 注意它自己还是会 `inner.lock()` —— 调用方**别**持着 `chat` 之类的锁调它。
+    pub fn is_synced_stamp(&self, id: &str, stamp: &SavedStamp) -> bool {
         self.inner
             .lock()
-            .is_ok_and(|g| g.saved.get(&s.id) == Some(&Saved::of(s)))
+            .is_ok_and(|g| g.saved.get(id) == Some(&stamp.0))
     }
 
     /// 增量落盘。每 2 秒被定时器调一次（有改动时）。
