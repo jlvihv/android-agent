@@ -3087,13 +3087,21 @@ async fn search_sessions(
     State(st): State<Arc<AppState>>,
     Query(SearchQuery { q }): Query<SearchQuery>,
 ) -> impl IntoResponse {
-    // 消息不在内存里的会话要临时读库（阻塞 I/O），整个搜索放进阻塞线程跑
-    let store = st.chat.clone().read_owned().await;
-    let db = st.db();
-    let qq = q.clone();
-    let hits = tokio::task::spawn_blocking(move || {
+    // 第一阶段：持有会话读锁，**只扫内存里的**（纯 CPU，不碰盘）。
+    //
+    // 以前整个搜索都在锁里做，而它会为每个不在内存里的会话读一次库 —— 读库期间
+    // 所有 `append()`（每个工具结果都走）全部排队。抽屉搜索是 180ms 去抖的，
+    // 打字快一点就是连续几次。
+    let plan = {
+        let store = st.chat.read().await;
         // 每个会话最多 3 条、总共 60 条：侧边栏不是搜索页，再多也看不过来
-        store.search(&qq, 3, 60, |id| {
+        store.search(&q, 3, 60)
+    };
+    // 锁已放：需要读库的那几条在阻塞池里补。仍然是串行的（一个会话一整段 JSON，
+    // 几十个会话全并行反而把 4 个阻塞线程占满）。
+    let db = st.db();
+    let hits = tokio::task::spawn_blocking(move || {
+        plan.finish(3, 60, |id| {
             db.as_ref().and_then(|d| d.load_messages(id).ok())
         })
     })

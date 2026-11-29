@@ -657,58 +657,146 @@ impl SessionStore {
     /// 每个会话最多回 `per_session` 条，总量封顶 `limit`。
     ///
     /// 线性扫，会话量级是几十，用不上 SQL 的 FTS（少一张表、少一处 schema
-    /// 迁移）。消息不在内存里的会话由 `load` 临时从库里读（读不出来就跳过），
-    /// 扫完就扔，不装回 store。`load` 是阻塞 I/O，调用方放进 `spawn_blocking`。
-    pub fn search(
-        &self,
-        q: &str,
-        per_session: usize,
-        limit: usize,
-        mut load: impl FnMut(&str) -> Option<Vec<ChatMessage>>,
-    ) -> Vec<Value> {
-        let needle = q.trim();
+    /// 迁移）。
+    ///
+    /// ## 为什么分两阶段
+    ///
+    /// 消息不在内存里的会话要临时从库里读（一个会话就是一整段 JSON 反序列化，
+    /// 几十毫秒）。而这方法收 `&self` —— 调用方持着 `chat` 的读锁。以前它在锁里
+    /// 读库，读期间所有 `append()`（每个工具结果都走）全部排队。抽屉搜索是 180ms
+    /// 去抖的，打字快一点就是连续几次。
+    ///
+    /// 所以拆成两段：
+    ///
+    /// 1. 这里（持锁）：只扫**在内存里**的会话，纯 CPU，不碰盘；
+    /// 2. [`SearchPlan::finish`]（放锁之后）：要读库的在这里读。
+    ///
+    /// 结果顺序不变 —— 第一阶段把排序后的每条会话都记下来（含位置），第二段按
+    /// 原顺序合并。
+    pub fn search(&self, q: &str, per_session: usize, limit: usize) -> SearchPlan {
+        let needle = q.trim().to_string();
         if needle.is_empty() {
-            return Vec::new();
+            return SearchPlan {
+                needle,
+                rows: Vec::new(),
+            };
         }
         let mut sorted: Vec<&ChatSession> = self.sessions.iter().collect();
         sorted.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
 
-        let mut out = Vec::new();
+        let mut rows = Vec::with_capacity(sorted.len());
+        let mut found = 0usize;
         for s in sorted {
-            let fetched;
-            let messages: &[ChatMessage] = if s.resident() {
-                &s.messages
-            } else {
-                let Some(m) = load(&s.id) else { continue };
-                fetched = m;
-                &fetched
-            };
-            let mut in_this = 0;
-            for m in messages {
-                let (role, text) = match m {
-                    ChatMessage::User { text, .. } => ("user", text.as_str()),
-                    ChatMessage::Assistant { content, .. } => ("assistant", content.as_ref()),
-                    // 系统提示词和工具结果不参与搜索：前者不是对话，后者是噪音
-                    _ => continue,
-                };
-                let Some(snippet) = hit_snippet(text, needle) else {
-                    continue;
-                };
-                out.push(json!({
-                    "id": s.id,
-                    "title": if s.title.is_empty() { "新对话" } else { &s.title },
-                    "role": role,
-                    "snippet": snippet,
-                    "updatedAt": s.updated_at,
-                }));
-                in_this += 1;
-                if in_this >= per_session || out.len() >= limit {
-                    break;
-                }
+            // 名额已经满了，而且后面没有要读库的：不用再记了
+            if found >= limit && rows.iter().all(|r: &SearchRow| r.hits.is_some()) {
+                break;
             }
+            let hits = s.resident().then(|| {
+                let hits = scan_messages(
+                    &s.messages,
+                    &needle,
+                    per_session,
+                    limit - found.min(limit),
+                    &s.id,
+                    &s.title,
+                    s.updated_at,
+                );
+                found += hits.len();
+                hits
+            });
+            rows.push(SearchRow {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                updated_at: s.updated_at,
+                hits,
+            });
+        }
+        SearchPlan { needle, rows }
+    }
+}
+
+/// 一条消息里能不能找出命中 —— 会话级的扫描。抽出来给两阶段共用。
+fn scan_messages(
+    messages: &[ChatMessage],
+    needle: &str,
+    per_session: usize,
+    budget: usize,
+    id: &str,
+    title: &str,
+    updated_at: u64,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for m in messages {
+        if out.len() >= per_session || out.len() >= budget {
+            break;
+        }
+        let (role, text) = match m {
+            ChatMessage::User { text, .. } => ("user", text.as_str()),
+            ChatMessage::Assistant { content, .. } => ("assistant", content.as_ref()),
+            // 系统提示词和工具结果不参与搜索：前者不是对话，后者是噪音
+            _ => continue,
+        };
+        let Some(snippet) = hit_snippet(text, needle) else {
+            continue;
+        };
+        out.push(json!({
+            "id": id,
+            "title": if title.is_empty() { "新对话" } else { title },
+            "role": role,
+            "snippet": snippet,
+            "updatedAt": updated_at,
+        }));
+    }
+    out
+}
+
+/// [`SessionStore::search`] 的第一阶段产物：会话按 `updated_at` 倒序排好，
+/// **在内存里的已经扫完了**（`hits` 是 `Some`），其余留给 [`SearchPlan::finish`]。
+pub struct SearchPlan {
+    needle: String,
+    rows: Vec<SearchRow>,
+}
+
+struct SearchRow {
+    id: String,
+    title: String,
+    updated_at: u64,
+    /// `None` = 消息不在内存里，`finish` 里再读
+    hits: Option<Vec<Value>>,
+}
+
+impl SearchPlan {
+    /// 第二阶段：把要读库的会话补上，按原顺序合并、截到 `limit`。
+    ///
+    /// **调用方必须已经放开会话锁** —— `load` 是阻塞 I/O（见 `SessionStore::search`）。
+    pub fn finish(
+        self,
+        per_session: usize,
+        limit: usize,
+        mut load: impl FnMut(&str) -> Option<Vec<ChatMessage>>,
+    ) -> Vec<Value> {
+        let mut out = Vec::new();
+        for row in self.rows {
             if out.len() >= limit {
                 break;
             }
+            let hits = match row.hits {
+                Some(h) => h,
+                None => {
+                    let Some(messages) = load(&row.id) else { continue };
+                    scan_messages(
+                        &messages,
+                        &self.needle,
+                        per_session,
+                        limit - out.len(),
+                        &row.id,
+                        &row.title,
+                        row.updated_at,
+                    )
+                }
+            };
+            let room = limit - out.len();
+            out.extend(hits.into_iter().take(room));
         }
         out
     }
@@ -3632,14 +3720,60 @@ mod tests {
             images: vec![],
         });
 
-        let hits = store.search("needle", 3, 60, |_| None);
+        let hits = store.search("needle", 3, 60).finish(3, 60, |_| None);
         assert_eq!(hits.len(), 2, "工具结果不参与搜索：{hits:?}");
         let roles: Vec<&str> = hits.iter().map(|h| h["role"].as_str().unwrap()).collect();
         assert_eq!(roles, vec!["user", "assistant"], "按会话里的顺序返回");
 
         // 每个会话只回一条时，第二条不该出现
-        assert_eq!(store.search("needle", 1, 60, |_| None).len(), 1);
-        assert!(store.search("   ", 3, 60, |_| None).is_empty(), "空查询");
+        assert_eq!(store.search("needle", 1, 60).finish(1, 60, |_| None).len(), 1);
+        assert!(store.search("   ", 3, 60).finish(3, 60, |_| None).is_empty(), "空查询");
+    }
+
+    /// 两阶段合并后的顺序 / 名额要和「一把梭」一样。
+    ///
+    /// 拆成 `search`（持锁扫内存）+ `finish`（放锁读库）之后，最容易出错的地方是
+    /// **顺序**：要读库的那几条可能夹在内存里的那几条中间，合并时得按原来的
+    /// `updated_at` 倒序放回去，不能先把内存的凑完再放库里的。
+    #[test]
+    fn 两阶段搜索的顺序和名额不变() {
+        let mut store = SessionStore::default();
+        // 三条会话，`updated_at` 递增 —— 搜索按它**倒序**返回。
+        // 中间那条故意造成“消息不在内存里”，逼它走 `load`。
+        let mut ids = Vec::new();
+        for n in 0..3u64 {
+            let id = store.create();
+            let s = store.get_mut(&id).unwrap();
+            s.updated_at = 1_000 + n;
+            s.messages.push(ChatMessage::user(format!("needle {n}")));
+            ids.push(id);
+        }
+        // 中间那条（`updated_at` 第二新）抽走消息，交给 `load`
+        store.get_mut(&ids[1]).unwrap().evict();
+
+        let plan = store.search("needle", 3, 60);
+        let hits = plan.finish(3, 60, |id| {
+            assert_eq!(id, ids[1], "只应该有中间那条要走 load");
+            Some(vec![ChatMessage::user("needle 1")])
+        });
+
+        let got: Vec<&str> = hits
+            .iter()
+            .map(|h| h["snippet"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(got.len(), 3, "三条都要回：{hits:?}");
+        // 倒序：2（最新）、1（要走 load 的那条）、0
+        assert!(got[0].contains('2'), "最新的应该排第一：{got:?}");
+        assert!(got[1].contains('1'), "走 load 的那条该在中间：{got:?}");
+        assert!(got[2].contains('0'), "最旧的排最后：{got:?}");
+
+        // 名额：总量封顶比会话数少时，前面的先占满
+        let hits = store
+            .search("needle", 3, 2)
+            .finish(3, 2, |_| Some(vec![ChatMessage::user("needle 1")]));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits[0]["snippet"].as_str().unwrap().contains('2'));
+        assert!(hits[1]["snippet"].as_str().unwrap().contains('1'));
     }
 
     fn wire(sess: &ChatSession) -> Vec<serde_json::Value> {
@@ -4070,17 +4204,17 @@ mod bench_search {
 
         // 命中（原样命中快路）：抽屉里最常见的「搜一个中文词」
         let t = std::time::Instant::now();
-        let hits = store.search("中文回复", 3, 60, |_| None);
+        let hits = store.search("中文回复", 3, 60).finish(3, 60, |_| None);
         println!("命中查询    ：{:?}（{} 条）", t.elapsed(), hits.len());
 
         // 不命中（要扫完全部）：打错字 / 找不存在的东西
         let t = std::time::Instant::now();
-        let hits = store.search("不存在的词", 3, 60, |_| None);
+        let hits = store.search("不存在的词", 3, 60).finish(3, 60, |_| None);
         println!("不命中查询  ：{:?}（{} 条）", t.elapsed(), hits.len());
 
         // 大小写折叠那条路（ASCII 查询打中文历史，全都对不上 -> 走滑动窗口）
         let t = std::time::Instant::now();
-        let hits = store.search("HELLO", 3, 60, |_| None);
+        let hits = store.search("HELLO", 3, 60).finish(3, 60, |_| None);
         println!("大小写折叠  ：{:?}（{} 条）", t.elapsed(), hits.len());
     }
 
