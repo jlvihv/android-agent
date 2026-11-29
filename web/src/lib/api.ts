@@ -38,3 +38,16 @@ export function post<T>(path: string, body?: unknown): Promise<T> {
 export function del<T>(path: string): Promise<T> {
   return api<T>(path, { method: "DELETE" });
 }
+
+/**
+ * 把 catch 到的异常变成一行能直接显示的话。
+ *
+ * 设置页那一排 section 全都干同一件事：`catch (e) { err = String(e) }`，
+ * 而 `String(new Error("Key 无效"))` 是 `"Error: Key 无效"` —— 屏幕上多那截
+ * 前缀只是噪音。以前 8 个地方各自 `String(e).replace(/^Error: /, "")` 抄一遍，
+ * 抄漏一处（`SkillsSection` 就漏了）同一个错误在两张页面上就有两种样子。
+ */
+export function errText(e: unknown): string {
+  const s = e instanceof Error ? e.message : String(e);
+  return s.replace(/^Error: /, "");
+}

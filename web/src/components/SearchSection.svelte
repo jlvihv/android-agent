@@ -7,7 +7,7 @@
    * OpenCode Go / Zen 或中转站的 key 打那个端点是 401（实测过，见 docs/09）。
    * 所以平时聊天走 OpenCode Go 的话，这一栏仍是「未配置」，得单独填一个官方 key。
    */
-  import { api } from "../lib/api";
+  import { api, errText } from "../lib/api";
 
   type Config = {
     /** 走的是哪家（核心那边是常量，不是用户可选的） */
@@ -23,7 +23,7 @@
     try {
       cfg = await api<Config>("/api/websearch/config");
     } catch (e) {
-      err = String(e).replace(/^Error: /, "");
+      err = errText(e);
     }
   }
 

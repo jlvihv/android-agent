@@ -35,7 +35,7 @@
   import { models, type Group, type Model } from "../lib/models.svelte.ts";
   import { EFFORTS, effortLabel } from "../lib/effort";
   import { PAGE_MS } from "../lib/drag";
-  import { post } from "../lib/api";
+  import { errText, post } from "../lib/api";
   import type { Peek } from "../lib/overlay";
 
   let {
@@ -201,7 +201,7 @@
       models.setProvider(provider);
       await store.reloadHealth();
     } catch (e) {
-      models.err = String(e);
+      models.err = errText(e);
     } finally {
       busy = false;
     }

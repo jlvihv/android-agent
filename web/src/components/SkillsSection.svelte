@@ -5,7 +5,7 @@
    * 文件夹。索引会进系统提示词，AI 遇到对应的事会先读 SKILL.md（见 core/src/skills.rs）。
    */
   import Switch from "./Switch.svelte";
-  import { api, post } from "../lib/api";
+  import { api, errText, post } from "../lib/api";
 
   type Skill = {
     name: string;
@@ -27,7 +27,7 @@
       skills = d.skills;
       dir = d.dir;
     } catch (e) {
-      err = String(e);
+      err = errText(e);
     }
   }
 
@@ -42,7 +42,7 @@
       await post("/api/skills/enabled", { name: s.dir, enabled });
       await load();
     } catch (e) {
-      err = String(e);
+      err = errText(e);
     }
   }
 </script>

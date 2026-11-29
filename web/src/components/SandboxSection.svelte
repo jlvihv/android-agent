@@ -8,7 +8,7 @@
    *
    * 宿主模式（桌面）没有 Alpine，`available: false`，整栏不显示。
    */
-  import { api, post } from "../lib/api";
+  import { api, errText, post } from "../lib/api";
 
   type Job = {
     state: "idle" | "running" | "done" | "failed";
@@ -41,7 +41,7 @@
       st = await api<Status>(`/api/alpine${check ? "?check=1" : ""}`);
       err = "";
     } catch (e) {
-      err = String(e);
+      err = errText(e);
     }
   }
 
@@ -62,7 +62,7 @@
       await post("/api/alpine/upgrade", st?.latest ? { to: st.latest } : {});
       await load();
     } catch (e) {
-      err = String(e);
+      err = errText(e);
     }
     starting = false;
   }

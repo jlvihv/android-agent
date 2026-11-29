@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errText } from "../lib/api";
   /**
    * 查看器里的 Markdown 文件（`.md` / `.markdown` / `.mkd`）。
    *
@@ -58,7 +59,7 @@
           text = body;
         }
       } catch (e) {
-        if (!dead) err = String(e);
+        if (!dead) err = errText(e);
       }
     })();
     return () => {

@@ -54,7 +54,7 @@
   import StatusSection from "./StatusSection.svelte";
   import UsageSection from "./UsageSection.svelte";
   import { store } from "../lib/store.svelte.ts";
-  import { api } from "../lib/api";
+  import { api, errText } from "../lib/api";
 
   let { onclose }: { onclose: () => void } = $props();
 
@@ -69,7 +69,7 @@
       rows = (await api<{ providers: ProviderRow[] }>("/api/providers"))
         .providers;
     } catch (e) {
-      err = String(e);
+      err = errText(e);
     }
   }
 

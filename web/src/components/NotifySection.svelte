@@ -11,7 +11,7 @@
    */
   import Switch from "./Switch.svelte";
   import { store } from "../lib/store.svelte.ts";
-  import { api, post } from "../lib/api";
+  import { api, errText, post } from "../lib/api";
 
   type Config = {
     /** 这个平台会不会发系统通知（手机上恒 false） */
@@ -31,7 +31,7 @@
     try {
       cfg = await api<Config>("/api/notify");
     } catch (e) {
-      err = String(e).replace(/^Error: /, "");
+      err = errText(e);
     }
   }
 
@@ -47,7 +47,7 @@
       await post("/api/notify", { enabled: next });
       await load();
     } catch (e) {
-      err = String(e).replace(/^Error: /, "");
+      err = errText(e);
     } finally {
       busy = false;
     }

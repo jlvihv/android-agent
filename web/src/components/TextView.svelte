@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errText } from "../lib/api";
   /**
    * 沙箱里的文本文件（.sh / .py / .json / .toml / 无后缀的…）。
    *
@@ -45,7 +46,7 @@
           text = body;
         }
       } catch (e) {
-        if (!dead) err = String(e);
+        if (!dead) err = errText(e);
       }
     })();
     return () => {

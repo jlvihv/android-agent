@@ -5,7 +5,7 @@
    * （可能只是这会儿没网）。
    */
   import Page from "./Page.svelte";
-  import { post } from "../lib/api";
+  import { errText, post } from "../lib/api";
   import type { McpServer } from "./McpSection.svelte";
 
   let {
@@ -61,7 +61,7 @@
       if (res.ok) page?.dismiss();
       else warn = `已保存，但现在连不上：${res.error ?? ""}`;
     } catch (e) {
-      err = String(e).replace(/^Error: /, "");
+      err = errText(e);
     } finally {
       busy = false;
     }
@@ -76,7 +76,7 @@
       await onchange();
       page?.dismiss();
     } catch (e) {
-      err = String(e).replace(/^Error: /, "");
+      err = errText(e);
     } finally {
       busy = false;
     }

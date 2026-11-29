@@ -6,7 +6,7 @@
   import Icon from "./Icon.svelte";
   import Page from "./Page.svelte";
   import type { ApiStyle, ProviderRow } from "./Settings.svelte";
-  import { del, post } from "../lib/api";
+  import { del, errText, post } from "../lib/api";
 
   let {
     provider,
@@ -45,7 +45,7 @@
       await onchange();
       page?.dismiss();
     } catch (e) {
-      err = String(e).replace(/^Error: /, "");
+      err = errText(e);
     } finally {
       busy = false;
     }
@@ -76,7 +76,7 @@
       style = v;
       await onchange();
     } catch (e) {
-      err = String(e).replace(/^Error: /, "");
+      err = errText(e);
     } finally {
       busy = false;
     }
@@ -90,7 +90,7 @@
       await onchange();
       page?.dismiss();
     } catch (e) {
-      err = String(e).replace(/^Error: /, "");
+      err = errText(e);
     } finally {
       busy = false;
     }
