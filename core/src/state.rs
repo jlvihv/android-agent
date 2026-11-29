@@ -1075,6 +1075,23 @@ impl AppState {
         )
     }
 
+    /// 当前凭据的 token。
+    ///
+    /// 给鉴权中间件用：它是**每个 `/api/*` 请求都走**的热路径，而 `auth()` 会
+    /// 把两个 `String` 都深拷一遍（`Auth` 里两个字段）。这里只拿要的那个。
+    pub fn token(&self) -> Option<String> {
+        self.auth.read().ok().and_then(|g| g.token.clone())
+    }
+
+    /// 沙箱路径钥匙（`/sandbox/<key>/…`）。
+    ///
+    /// 同 `token`：`auth()` 会把两个字段都拷一遍，而这条路只需要钥匙。
+    pub fn sandbox_key(&self) -> String {
+        self.auth
+            .read()
+            .map_or_else(|_| random_secret(), |g| g.sandbox_key.clone())
+    }
+
     /// 桌面开发用：`AGENT_TOKEN` 设了就要求凭据，没设就不设防。
     pub fn set_token(&self, token: Option<String>) {
         if let Ok(mut g) = self.auth.write() {
