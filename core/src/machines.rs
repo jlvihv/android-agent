@@ -357,13 +357,15 @@ impl Machines {
                 online: presence.get(&m.id).copied(),
             });
         }
-        out.sort_by(|a, b| {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        out
+        // 按名字排（同名再按 id）。**先把小写名算好**，不要放在比较函数里 ——
+        // 那样每比一次就分配两个 `String`（`O(n log n)` 次）。名单小于 20 条，
+        // 实测无所谓，但这儿跟 `list()` 在同一个函数里，读的人会以为它是热路径。
+        let mut keyed: Vec<(String, Panel)> = out
+            .into_iter()
+            .map(|p| (p.name.to_lowercase(), p))
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        keyed.into_iter().map(|(_, p)| p).collect()
     }
 
     /// 问中继：经它连的那几台现在在不在线（`panel` 的 `online`）。
