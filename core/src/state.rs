@@ -1148,10 +1148,16 @@ impl AppState {
         self.notify_turn();
     }
 
+    /// 有没有回合在跑。只判空的时候用它 —— `busy_sessions()` 会把所有 sid 都
+    /// clone 成一个 `Vec`（每回合起止各一次，纯浪费）。
+    pub fn has_busy(&self) -> bool {
+        self.turns.lock().is_ok_and(|g| !g.is_empty())
+    }
+
     /// 把“还有没有回合在跑”告诉壳（前台服务跟这个走）。
     fn notify_turn(&self) {
         self.emit(Event::TurnActive {
-            active: !self.busy_sessions().is_empty(),
+            active: self.has_busy(),
         });
     }
 
@@ -1174,7 +1180,7 @@ impl AppState {
     /// 只补**在跑的**：完事的那一条是一次性的消息，重放就是重复通知。
     pub fn turn_snapshot(&self) -> Vec<Event> {
         let mut out = vec![Event::TurnActive {
-            active: !self.busy_sessions().is_empty(),
+            active: self.has_busy(),
         }];
         if let Ok(g) = self.turn_status.lock() {
             out.extend(g.values().cloned().map(|status| Event::Turn { status }));
@@ -1738,7 +1744,7 @@ impl AppState {
     ///
     /// 判定结果会落盘，下次启动直接读，不用再联网。
     pub async fn supports_images_for(&self, provider: &Provider) -> bool {
-        let key = vision_key(provider);
+        let key = cap_key(provider);
         if let Some((k, v)) = cow_take(&self.vision) {
             if k == key {
                 return v;
@@ -1760,7 +1766,7 @@ impl AppState {
         }
         // 判定要联网（最多十几秒），这期间用户可能已经换了模型：只在当前
         // provider 还是**这一个**时才落盘，否则会把旧模型的能力写到新模型头上。
-        if resolved.is_some() && self.llm().is_some_and(|cur| vision_key(&cur) == key) {
+        if resolved.is_some() && self.llm().is_some_and(|cur| cap_key(&cur) == key) {
             self.set_supports_images(vision);
         }
         vision
@@ -1772,7 +1778,7 @@ impl AppState {
     /// 和视觉能力同一个套路，但 PDF 默认关：没法确定时**不显示**文件入口，
     /// 总好过发一个保证 400 的请求。
     pub async fn supports_files_for(&self, provider: &Provider) -> bool {
-        let key = files_key(provider);
+        let key = cap_key(provider);
         if let Some((k, v)) = cow_take(&self.files) {
             if k == key {
                 return v;
@@ -1792,7 +1798,7 @@ impl AppState {
         if let Ok(mut g) = self.files.write() {
             *g = Some((key.clone(), files));
         }
-        if resolved.is_some() && self.llm().is_some_and(|cur| files_key(&cur) == key) {
+        if resolved.is_some() && self.llm().is_some_and(|cur| cap_key(&cur) == key) {
             self.set_supports_files(files);
         }
         files
@@ -1800,7 +1806,7 @@ impl AppState {
 
     /// 只看缓存/已存的值（同步，给组装请求和工具用，不做网络）。
     pub fn cached_supports_images(&self, provider: &Provider) -> bool {
-        let key = vision_key(provider);
+        let key = cap_key(provider);
         if let Some((k, v)) = cow_take(&self.vision) {
             if k == key {
                 return v;
@@ -1811,7 +1817,7 @@ impl AppState {
 
     /// 同 `cached_supports_images`，但看的是 PDF / 文档输入。
     pub fn cached_supports_files(&self, provider: &Provider) -> bool {
-        let key = files_key(provider);
+        let key = cap_key(provider);
         if let Some((k, v)) = cow_take(&self.files) {
             if k == key {
                 return v;
@@ -1833,7 +1839,7 @@ impl AppState {
                 p.reasoning_effort = rec.reasoning_effort;
                 // 恢复出来的值先当已知（不用等下一次请求再联网）
                 if let Ok(mut g) = self.vision.write() {
-                    *g = Some((vision_key(&p), rec.supports_images));
+                    *g = Some((cap_key(&p), rec.supports_images));
                 }
                 // 刻意**不**给 `files` 填缓存：老配置里没有这个字段，
                 // 填了就会把「从未判定过」当成「已判定为 false」，界面就一直
@@ -1980,13 +1986,15 @@ impl Turn {
     }
 }
 
-/// 视觉判定的缓存键：base_url + 模型名。任一变了就重算。
-fn vision_key(p: &Provider) -> String {
-    format!("{}|{}", p.base_url.trim_end_matches('/'), p.model)
-}
-
-/// 文档输入判定的缓存键，和视觉那套分开存。
-fn files_key(p: &Provider) -> String {
+/// 能力判定（视觉 / 文档输入）的缓存键：base_url + 模型名。任一变了就重算。
+///
+/// 两种能力**共用同一个键**、存在两个字段里（`vision` / `files`）：它们判定的
+/// 输入完全一样（同一个 provider、同一个模型、同一份 models.dev 目录），分别
+/// 维护两份一模一样的 `format!` 只会让以后改键格式时漏掉一处。
+///
+/// `llm.rs` 里的 `responses_key` 也是同一个形状，但那个是另一件事（端点能力），
+/// 刻意不复用 —— 以后其中一边要加字段时不该被另一边拖着改。
+fn cap_key(p: &Provider) -> String {
     format!("{}|{}", p.base_url.trim_end_matches('/'), p.model)
 }
 

@@ -445,7 +445,7 @@ async fn post_command(
             }
         )
     };
-    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+    plain(text)
 }
 
 #[derive(Deserialize)]
@@ -777,6 +777,35 @@ fn no_store() -> Response {
         .into_response()
 }
 
+/// 「要带 session」那句 400。
+///
+/// 服务端**没有**「当前会话」这个概念（那归前端地址栏 / 抽屉），所以每个
+/// 需要会话 id 的接口都得自己拒绝一次「没带」。这句以前在 4 个 handler 里
+/// 各写了一遍，`/api/chat`、`/api/stop`、`/api/session`、`/api/debug/request`
+/// 说的却是同一件事 —— 改一处漏一处，模型和调试脚本就会看到两种说法。
+///
+/// `what` 是「session」还是「id」：有的接口参数叫 `?id=`，有的叫 `session`。
+fn need_session(what: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        format!("要带 {what}：服务端不再有「当前会话」这个概念"),
+    )
+        .into_response()
+}
+
+/// 回一段 `text/plain; charset=utf-8`。
+///
+/// 沙箱里的 `agent` 命令（wget / curl）吃的是正文，不解析 JSON；这一族接口
+/// 有十来个，以前每一处都把那个 header 元组抄一遍 —— 抄错一个字就是「正文
+/// 能看、但被当成 latin-1 解码」，中文全变问号。
+fn plain(text: impl Into<String>) -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        text.into(),
+    )
+        .into_response()
+}
+
 fn bad_request(why: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": why }))).into_response()
 }
@@ -925,14 +954,7 @@ async fn list_procs(State(st): State<Arc<AppState>>, Query(q): Query<ProcsQuery>
         if !text.ends_with('\n') {
             text.push('\n');
         }
-        return (
-            [(
-                axum::http::header::CONTENT_TYPE,
-                "text/plain; charset=utf-8",
-            )],
-            text,
-        )
-            .into_response();
+        return plain(text);
     }
     Json(json!({
         "ok": true,
@@ -964,7 +986,7 @@ async fn browser_action(State(st): State<Arc<AppState>>, Json(body): Json<Value>
         Ok(v) => browser_text(&v),
         Err(e) => format!("错误：{e:#}"),
     };
-    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+    plain(text)
 }
 
 /// 浏览器回包 → 纯文本。
@@ -1043,7 +1065,7 @@ async fn device_command(State(st): State<Arc<AppState>>, Json(body): Json<Device
             format!("错误：{e:#}（{code}）")
         }
     };
-    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+    plain(text)
 }
 
 /// 壳的回包（`phone::normalize_reply` 收敛过的 `{ok, data}` / `{ok:false, error}`）→ 文字。
@@ -1075,7 +1097,7 @@ fn device_text(v: &Value) -> String {
 async fn shizuku_run(State(st): State<Arc<AppState>>, Json(body): Json<ShizukuBody>) -> Response {
     let core = Core::from(st);
     let text = core.shizuku(&body.argv).await;
-    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+    plain(text)
 }
 
 #[derive(Deserialize)]
@@ -1139,7 +1161,7 @@ async fn weather_run(Json(body): Json<WeatherBody>) -> Response {
         Ok(v) => crate::plain::render(&v["data"]),
         Err(e) => format!("错误：{e:#}"),
     };
-    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+    plain(text)
 }
 
 /// `agent readable` 一次最多收多大的 HTML。正常文章页几百 KB，带内联脚本的大站
@@ -1165,7 +1187,7 @@ async fn readable_run(body: axum::body::Body) -> Response {
             }
         }
     };
-    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+    plain(text)
 }
 
 #[derive(Deserialize)]
@@ -1194,7 +1216,7 @@ async fn mcp_run(State(st): State<Arc<AppState>>, Json(body): Json<McpBody>) -> 
         Ok(t) => t,
         Err(e) => format!("错误：{e:#}"),
     };
-    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+    plain(text)
 }
 
 /// `agent mcp add`：**先试连，连得上才存** —— 模型接错了地址 / token 的话当场知道，
@@ -1532,16 +1554,7 @@ async fn list_skills(State(st): State<Arc<AppState>>) -> Json<Value> {
 async fn web_search(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
     let as_text = body.get("format").and_then(|v| v.as_str()) == Some("text");
-    let text = |s: String| {
-        (
-            [(
-                axum::http::header::CONTENT_TYPE,
-                "text/plain; charset=utf-8",
-            )],
-            s,
-        )
-            .into_response()
-    };
+    let text = plain;
     if query.trim().is_empty() {
         return if as_text {
             text("缺少 query（用法：agent search <检索意图> [条数]）".into())
@@ -1694,6 +1707,19 @@ struct ChatBody {
     id: Option<String>,
 }
 
+/// 沙箱正在升级 Alpine 时（`sandbox_maintenance()`），想开回合的请求得到那一句。
+///
+/// **一句人话只写一遍**：以前这句在 `chat` 的两条分支里各写了一份，改一处漏一处
+/// 就会出现「同一个原因、两种说法」。（`linux.rs` 里那句是另一个场景 —— 那是
+/// 「不能跑命令」，不是「不能开回合」，措辞本来就该不同。）
+const SANDBOX_BUSY: &str =
+    "沙箱正在升级 Alpine（设置 → Linux 沙箱），这期间不能开新回合；几分钟后再试";
+
+/// 503 + 那句人话。
+fn sandbox_busy() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, SANDBOX_BUSY).into_response()
+}
+
 /// `POST /api/chat` → AI SDK UI Message Stream。
 ///
 /// 配了 provider 就跑真实 agent loop（`agent.rs`），否则回退到脚本演示流。
@@ -1703,11 +1729,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<ChatBody>) -> Re
     // `begin_turn` 里也有同一道门（在 `turns` 锁里，和 `begin_upgrade` 互斥），
     // 这里提前一步是为了给一个能看懂的回包，而不是莫名其妙地“排队”。
     if st.sandbox_maintenance() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "沙箱正在升级 Alpine（设置 → Linux 沙箱），这期间不能开新回合；几分钟后再试",
-        )
-            .into_response();
+        return sandbox_busy();
     }
 
     // 运行时配置优先（安卓），回退环境变量（桌面）
@@ -1725,13 +1747,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<ChatBody>) -> Re
             Some(id) => {
                 return (StatusCode::NOT_FOUND, format!("没有这个会话: {id}")).into_response()
             }
-            None => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "要带 session：服务端不再有「当前会话」这个概念",
-                )
-                    .into_response()
-            }
+            None => return need_session("session"),
         }
     };
 
@@ -1799,11 +1815,7 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<ChatBody>) -> Re
                 // 不要把它排进队里白等：附件还回去，直接 503。
                 if st.sandbox_maintenance() {
                     st.restore_pending(attachments);
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "沙箱正在升级 Alpine（设置 → Linux 沙箱），这期间不能开新回合；几分钟后再试",
-                    )
-                        .into_response();
+                    return sandbox_busy();
                 }
                 let id = body.id.clone().unwrap_or_else(new_id);
                 let queued = st.enqueue(
@@ -2070,11 +2082,7 @@ async fn stop_turn(State(st): State<Arc<AppState>>, body: Option<Json<StopBody>>
     // **必须带 session**：服务端不再有「当前会话」（见 `POST /api/chat` 那段）。
     // 前端总是知道自己停的是哪一条 —— 它连着那条流。
     let Some(sid) = body.and_then(|Json(b)| b.session) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "要带 session：服务端不再有「当前会话」这个概念",
-        )
-            .into_response();
+        return need_session("session");
     };
     let running = st.request_abort(&sid);
     if running {
@@ -2579,11 +2587,7 @@ async fn get_session(State(st): State<Arc<AppState>>, Query(q): Query<SessionQue
             .map(|s| s.id.clone())
     };
     let Some(id) = id else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "要带 id：服务端不再有「当前会话」这个概念",
-        )
-            .into_response();
+        return need_session("id");
     };
 
     // 往前翻一页（用户往上滚）：只要那一窗消息
@@ -2909,11 +2913,7 @@ async fn debug_request(
     // **要带 session**：服务端没有「当前会话」了（见 `POST /api/chat` 那段）。
     // 调提示词的人（`agentctl`）本来就知道自己在看哪条。
     let Some(sid) = q.session.filter(|s| !s.is_empty()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "要带 session：服务端不再有「当前会话」这个概念",
-        )
-            .into_response();
+        return need_session("session");
     };
     let exists = st.chat.read().await.get(&sid).is_some();
     if !exists {
@@ -3072,11 +3072,9 @@ async fn list_sessions(
 
 /// `GET /api/search?q=…` → 跨会话搜消息正文。
 ///
-/// 侧边栏顶上那个搜索框就靠它。命中回 `{ id, title, active, role, snippet }`，
-/// 点一下就是普通的切会话（纯前端动作：改地址 + 按 id 拉消息，不通知服务端）。
-///
-/// `active` 字段还在，但它只是「服务端的默认会话」，界面**不再拿它打勾** ——
-/// 当前看的是哪条由地址栏决定（见 `web/src/lib/route.ts`）。
+/// 侧边栏顶上那个搜索框就靠它。命中回 `{ id, title, role, snippet, updatedAt }`
+/// （见 `SessionStore::search`），点一下就是普通的切会话（纯前端动作：改地址 +
+/// 按 id 拉消息，不通知服务端 —— 服务端根本没有「当前会话」这个概念）。
 #[derive(Deserialize)]
 struct SearchQuery {
     #[serde(default)]

@@ -169,14 +169,6 @@ impl ChatMessage {
         matches!(self, ChatMessage::User { .. })
     }
 
-    /// 用户消息的正文（非用户消息返回 None）。
-    pub fn user_text(&self) -> Option<&str> {
-        match self {
-            ChatMessage::User { text, .. } => Some(text),
-            _ => None,
-        }
-    }
-
     /// 转成 Chat Completions 的一条消息。
     ///
     /// 带附件的用户消息正常路径由 `build_messages` 处理（它知道模型
@@ -783,7 +775,9 @@ impl SearchPlan {
             let hits = match row.hits {
                 Some(h) => h,
                 None => {
-                    let Some(messages) = load(&row.id) else { continue };
+                    let Some(messages) = load(&row.id) else {
+                        continue;
+                    };
                     scan_messages(
                         &messages,
                         &self.needle,
@@ -1378,19 +1372,15 @@ pub fn session_view_range(sess: &ChatSession, from: usize, upto: usize) -> Vec<V
 /// 全文只在点开面板时才看。所以首屏把 96% 的字节传了过去，屏幕上根本没有。
 ///
 /// 400 字够放下摘要行 + 面板里的开头一段；剩下的点开时再取（见 `part_full`）。
+///
+/// 工具**输出**是例外：**一个字都不给**（前端从不显示它的正文，工具行只有
+/// 图标 + 摘要，全文只在点开面板时才看）。所以首屏只发 `chars` 和 `failed`，
+/// 见 `session_view_range_clipped` 里那段。
+///
+/// 「截断版」和「全文版」由 `cap` 区分（`cap == usize::MAX` = 不截）：以前还有
+/// 一个恒为 `false` 的编译期开关 `OUTPUT_ON_WIRE` 在这之上叠着，三个条件才决定
+/// 给不给 output，读的人得同时看三处。
 pub const PART_PREVIEW_CHARS: usize = 400;
-
-/// 工具**输出**首屏一个字都不给。
-///
-/// 它在前端**从不显示**：工具行只有图标 + 摘要（摘要读的是 `input` 的
-/// `command`/`path`），输出全文只在点开面板时才看。所以「留前 400 字」纯属浪费
-/// —— 反正点开要重新请求一次，那 400 字一行也用不上。
-///
-/// 唯一从 output 里读出来的东西是「这一行要不要标红」（`failed`：开头
-/// `错误：` 或末尾 `[exit N]`，N≠0）。那个在服务端算好，作为 `failed: true`
-/// 一起发 —— 比传 400 字再让前端截尾判一遍省得多，也不会因为截断把
-/// 末尾的 `[exit 1]` 切掉而误判成功（这个坑真踩过）。
-pub const OUTPUT_ON_WIRE: bool = false;
 
 /// 工具**参数**（`input`）在首屏最多序列化成这么多字符。
 ///
@@ -1412,7 +1402,7 @@ const LONG_FIELD_CHARS: usize = 200;
 
 /// 这次工具调用算不算失败 —— 和前端 `lib/toolview.ts` 的 `failed()` **同一套判定**。
 ///
-/// 放在服务端算的理由：首屏不再传 output 正文（见 [`OUTPUT_ON_WIRE`]），
+/// 放在服务端算的理由：首屏不再传 output 正文（见 [`PART_PREVIEW_CHARS`]），
 /// 而工具行要不要标红就看这个。传一个布尔比传 400 字让前端自己截尾判便宜，
 /// 而且不会因为把末尾的 `[exit 1]` 切掉而误判成成功（这个坑真踩过：一条
 /// 400 字之后才输出 `[exit 1]` 的命令，界面不标红）。
@@ -1616,12 +1606,12 @@ pub fn session_view_range_clipped(
                     // Svelte 那一轮更新整个打断 —— 切回一个工具正跑着的会话，界面停在上一个
                     // 会话的内容上、没有停止键，直到那个工具跑完。
                     if let Some(o) = output {
-                        // **首屏不带 output 正文**（见 `OUTPUT_ON_WIRE`）：
+                        // **首屏不带 output 正文**：
                         //   - 截断版（界面那条路，cap != MAX）：一个字都不给，
                         //     只给 `failed` 和 `chars`（面板里显示「原文 N 字」用）；
                         //   - 不截断版（调试脚本 / 老客户端）：原样给全文。
                         part["chars"] = json!(o.chars().count());
-                        if !OUTPUT_ON_WIRE && cap != usize::MAX {
+                        if cap != usize::MAX {
                             part["failed"] = json!(tool_failed(o));
                             part["output"] = json!("");
                         } else {
@@ -3726,8 +3716,17 @@ mod tests {
         assert_eq!(roles, vec!["user", "assistant"], "按会话里的顺序返回");
 
         // 每个会话只回一条时，第二条不该出现
-        assert_eq!(store.search("needle", 1, 60).finish(1, 60, |_| None).len(), 1);
-        assert!(store.search("   ", 3, 60).finish(3, 60, |_| None).is_empty(), "空查询");
+        assert_eq!(
+            store.search("needle", 1, 60).finish(1, 60, |_| None).len(),
+            1
+        );
+        assert!(
+            store
+                .search("   ", 3, 60)
+                .finish(3, 60, |_| None)
+                .is_empty(),
+            "空查询"
+        );
     }
 
     /// 两阶段合并后的顺序 / 名额要和「一把梭」一样。
