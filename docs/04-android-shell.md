@@ -418,7 +418,7 @@ cancel 那行是用 `input motionevent DOWN/MOVE…/UP` 划出去再退回原处
 
 ```sh
 just android-assets      # 一次性：Alpine rootfs + proot 二进制
-just android-debug       # bindings → 交叉编译 → web → APK
+just android-release     # bindings → 交叉编译 → web → release APK
 ```
 
 两个 `cargo` 命令（`uniffi-bindgen` 和 `cargo ndk`）**必须 cwd 在 crate 目录里** ——

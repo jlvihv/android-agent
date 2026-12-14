@@ -132,7 +132,7 @@ adb shell cat /proc/net/tcp | awk -v u="$uid" '$4=="0A" && $8==u && $2 ~ /^01000
 ```sh
 just emu start     # 起（无窗口，KVM 加速；20 秒开机）
 just emu wait      # 等开机完成
-just emu-install   # 装 **debug** 包（WebView DevTools + run-as 都开着）
+just emu-install   # 装 **release** 包
 just emu stop
 ```
 
@@ -180,7 +180,7 @@ AVD 是 `agent-x86`（1080×2400 / density 420 / 4G RAM）。为什么要它：
 | 会话 / 持久化                  | ✅        | `/sessions`，或 `run-as … cat files/sessions.db` 拉下来看                     |
 | 前端界面                       | ✅        | `just open` → 桌面浏览器 + 真 DevTools；审 DOM 层级用 `just dom-audit`（§11） |
 | 模型查看/操作自己              | ✅        | 沙箱里的 `agent` 命令（见 §8）                                                |
-| 改 Rust / 装包                 | ⚠️ 要重装 | `just android-install`                                                        |
+| 改 Rust / 装包                 | ⚠️ 要重装 | `just android-install-release`                                                        |
 | 无障碍服务开关、存储权限       | ❌        | 只能在手机屏幕上点                                                            |
 | 切后台保活 / force-stop 后恢复 | ❌        | 手机上手动（核心的会话库可以直接看）                                          |
 | 触屏手势本身                   | ❌        | 只能靠 `/dev` 里的坐标点击间接验证                                            |

@@ -227,8 +227,8 @@ App 随时被杀都没关系。
 | `just test`                       | Rust 测试                                                                                                                                                                |
 | `just smoke`                      | 端到端：一句话 → 工具执行 → 复述                                                                                                                                         |
 | `just android-assets`             | 一次性：取 Alpine rootfs + proot 二进制                                                                                                                                  |
-| `just android-debug`              | 完整 Android 构建 → APK                                                                                                                                                  |
-| `just android-install`            | 构建 + 装到连着的手机                                                                                                                                                    |
+| `just android-release`            | 完整 Android 构建 → release APK                                                                                                                                          |
+| `just android-install-release`    | 构建 + 装到连着的手机                                                                                                                                                    |
 | `python3 scripts/agentctl.py "…"` | 给 agent 一句话并打印转录；不带参数进交互模式（`--json` 机器可读）                                                                                                       |
 | `scripts/restart-core.sh`         | **重启电脑上那个核心**（改完核心代码要生效时）：先编译 → 等回合答完 → `launchctl kickstart` / `systemctl --user restart` → 验健康。从 agent 里跑会自己脱离会话；不碰手机 |
 
@@ -248,8 +248,8 @@ App 随时被杀都没关系。
 
 ```sh
 just android-assets     # 一次性
-just android-debug      # → android/app/build/outputs/apk/debug/app-debug.apk
-just android-install     # 或 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+just android-release     # → android/app/build/outputs/apk/release/app-release.apk
+just android-install-release  # 或 adb install -r android/app/build/outputs/apk/release/app-release.apk
 just android-log        # 看 agent 的日志
 ```
 

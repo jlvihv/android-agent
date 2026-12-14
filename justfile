@@ -354,25 +354,10 @@ android-assets:
 # 反过来装上去的永远是上一次的前端。
 # assemble 前删掉上一版 APK / 中间产物：AGP 增量打包在 .so 变动时会留一块全零
 # 空洞（实测 9.0MB → 12.6MB），从零打一遍不到 1 秒。
-android-debug: android-bindings (web "build") android-libs
-    #!/usr/bin/env bash
-    set -eu
-    . scripts/jdk.sh
-    rm -rf {{and}}/app/build/outputs/apk/debug {{and}}/app/build/intermediates/apk/debug
-    cd {{and}} && ./gradlew :app:assembleDebug
-    echo "APK: {{and}}/app/build/outputs/apk/debug/app-debug.apk"
-
-android-install: android-debug
-    #!/usr/bin/env bash
-    set -eu
-    . scripts/jdk.sh
-    cd {{and}} && ./gradlew :app:installDebug
-
-# release APK：R8 混淆/压缩 + 签名（见 app/build.gradle.kts 里的 signingConfigs）。
+#
+# 只出 release 包：R8 混淆/压缩 + 签名（见 app/build.gradle.kts 里的 signingConfigs）。
 # 原生核心也是 release（thin LTO，见 core/Cargo.toml），区别只在
 # Kotlin/dex 那层和签名。
-#
-# assemble 前同样删一遍（理由见 android-debug 上面那段）。
 android-release: android-bindings (web "build") android-libs
     #!/usr/bin/env bash
     set -eu
@@ -397,7 +382,6 @@ android-log:
 emu *ARGS:
     scripts/emu.sh {{ARGS}}
 
-# 装 debug 包：WebView DevTools 开着（能用 CDP 精确驱动），`run-as` 也能读私有文件。
 emu-install:
     #!/usr/bin/env bash
     set -eu
@@ -405,9 +389,9 @@ emu-install:
     scripts/emu.sh wait
     export AGENT_ABIS=arm64-v8a,x86_64
     export ANDROID_SERIAL="$(scripts/emu.sh serial)"
-    just android-debug
+    just android-release
     . scripts/jdk.sh
-    cd {{and}} && ./gradlew :app:installDebug
+    cd {{and}} && ./gradlew :app:installRelease
     "$ANDROID_HOME/platform-tools/adb" -s "$ANDROID_SERIAL" shell am start -n dev.vihv.agent/.MainActivity >/dev/null
     echo "装好了：export ANDROID_SERIAL=$ANDROID_SERIAL"
 
