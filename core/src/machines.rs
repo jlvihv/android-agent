@@ -806,8 +806,15 @@ impl Machines {
 /// 返回 `Ok(())` = 对端把流关了（该重连）；`Err` = 连不上（同样该重连，只是记个日志）。
 async fn watch_turns(port: u16, token: &str, db: Option<&crate::db::Db>) -> Result<(), String> {
     // reqwest 已经在依赖里（llm 用它），流式响应也开着 —— 不必自己拼一回 hyper。
+    // 只设 connect_timeout + read_timeout（不设总 timeout）：
+    // - 总 timeout 会在 1 小时整把健康的 SSE 长连接强行掐断；
+    // - 没有 read_timeout 时，网络静默断开（合盖、换网、NAT 过期）会卡死到总超时，
+    //   这期间所有完成通知都会悄悄丢掉。
+    // 对端 KeepAlive 默认 15 秒一次，45 秒收不到任何字节（和手机壳 TurnStream.kt 一致）
+    // 就判定断连，外层循环会自动重连。
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_hours(1)) // 长连接：一小时没动静就算死了
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(45))
         .build()
         .map_err(|e| format!("建不了客户端：{e}"))?;
     let res = client

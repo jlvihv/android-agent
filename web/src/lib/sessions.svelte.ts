@@ -164,4 +164,12 @@ export class SessionList {
       this.moreBusy = false;
     }
   }
+
+  /** 按会话 id 直接更新侧边栏的运行态标记；未命中时返回 false 以便调用方按需补拉 */
+  setBusy(sid: string, busy: boolean): boolean {
+    const item = this.items.find((s) => s.id === sid);
+    if (!item) return false;
+    if (Boolean(item.busy) !== busy) item.busy = busy;
+    return true;
+  }
 }

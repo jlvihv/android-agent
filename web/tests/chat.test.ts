@@ -206,4 +206,37 @@ describe("事件：新会话什么时候进侧边栏", () => {
     expect(n).toBe(1);
     chat.close();
   });
+
+  test("syncSession reloads remote session and emits ended when no longer busy", async () => {
+    let busy = true;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          session: "a",
+          messages: [],
+          queued: [],
+          rev: busy ? "a:0:1:1" : "a:0:2:2",
+          busy,
+          from: 0,
+          hasMore: false,
+        }),
+        { status: 200 },
+      )) as unknown as typeof fetch;
+
+    const chat = new Chat();
+    const endedSids: string[] = [];
+    chat.on("ended", (live) => endedSids.push(live.sid));
+
+    const live = chat.live("a");
+    await live.load();
+    expect(live.kind).toBe("remote");
+
+    busy = false;
+    chat.syncSession("a");
+    await wait(30);
+
+    expect(live.kind).toBe("idle");
+    expect(endedSids).toEqual(["a"]);
+    chat.close();
+  });
 });

@@ -289,27 +289,34 @@ object AgentNotifications {
             .setStyle(Notification.BigTextStyle().bigText(body))
             .setContentIntent(openIntent(ctx))
             .setAutoCancel(true)
-            .setOnlyAlertOnce(true)
             .setShowWhen(true)
             .setWhen(s.finishedAtMs ?: System.currentTimeMillis())
             .setCategory(Notification.CATEGORY_MESSAGE)
             .build()
+        val tag = s.sid.ifBlank { "default" }
         try {
-            nm.notify(ID_DONE, n)
+            // 按会话 sid 打 tag：多个会话相继跑完时各自保留一条完成通知，
+            // 不会互相覆盖，也不受 setOnlyAlertOnce 静音影响。
+            nm.notify(tag, ID_DONE, n)
         } catch (t: Throwable) {
             Log.w(TAG, "完成通知发不出去（${t.javaClass.simpleName}: ${t.message}）")
         }
     }
 
     /**
-     * 把「完成」那条清掉。App 回到前台时调（`MainActivity.onResume`）——
-     * 人都打开 App 看到结果了，通知栏里那条就没用了。
+     * 把「完成」那几条清掉。App 回到前台时调（`MainActivity.onResume`）——
+     * 人都打开 App 看到结果了，通知栏里那些就没用了。
      *
-     * 只清自己那一个 id：`cancelAll()` 会把前台服务那条也一起端掉。
+     * 只清 `ID_DONE`：`cancelAll()` 会把前台服务那条（`ID_LIVE`）也一起端掉。
      */
     fun clearDone(ctx: Context) {
-        runCatching { ctx.getSystemService(NotificationManager::class.java)?.cancel(ID_DONE) }
-            .onFailure { Log.w(TAG, "清完成通知失败: ${it.message}") }
+        runCatching {
+            val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+            nm.cancel(ID_DONE)
+            for (n in nm.activeNotifications) {
+                if (n.id == ID_DONE) nm.cancel(n.tag, n.id)
+            }
+        }.onFailure { Log.w(TAG, "清完成通知失败: ${it.message}") }
     }
 
     // —— 文案与图标 ----------------------------------------------------------

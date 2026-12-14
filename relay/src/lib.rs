@@ -41,7 +41,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 /// 协议版本（握手第一行的开头）。改了握手就换一个。
 pub const MAGIC: &str = "AGR1";
@@ -63,6 +63,8 @@ const LINE_MAX: usize = 2048;
 const ONLINE_MAX: usize = 32;
 /// 同时最多有多少条「电脑还没接」的拨号。防有密钥的一方（或 bug）把内存撑爆。
 const PENDING_MAX: usize = 256;
+/// 同时最多接受多少条连接（控制连接 + 拨号 + 搬字节）。防扫端口或异常连接打爆 FD/任务。
+const CONN_MAX: usize = 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -371,11 +373,16 @@ impl Relay {
 
     /// 接客，直到进程结束。
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        let limit = Arc::new(Semaphore::new(CONN_MAX));
         loop {
+            let Ok(permit) = limit.clone().acquire_owned().await else {
+                return Ok(());
+            };
             // 出错（文件描述符用光这类）就歇一下再接：返回的话整个中继进程就退出了
             let (s, peer) = match listener.accept().await {
                 Ok(c) => c,
                 Err(e) => {
+                    drop(permit);
                     eprintln!("accept: {e}");
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     continue;
@@ -384,6 +391,7 @@ impl Relay {
             let _ = s.set_nodelay(true);
             let me = self.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(e) = me.handle(s).await {
                     // 握手失败多半是扫端口的；只记一行，不刷屏
                     eprintln!("{peer}: {e}");
@@ -450,7 +458,7 @@ impl Relay {
         eprintln!("上线：{id}（在线 {} 台）", self.online());
 
         let (mut r, mut w) = s.into_split();
-        let mut ping = tokio::time::interval(PING_EVERY);
+        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
         let reader = async {
             loop {
                 match tokio::time::timeout(DEAD_AFTER, read_line(&mut r)).await {
@@ -506,10 +514,18 @@ impl Relay {
             write_line(&mut phone, "ERR 中继太忙了，稍后再试").await?;
             return Ok(());
         }
-        if host_tx.send(format!("CONNECT {ticket}")).await.is_err() {
-            self.forget(&ticket);
-            write_line(&mut phone, "ERR 那台电脑刚刚断开了").await?;
-            return Ok(());
+        match tokio::time::timeout(ACCEPT_WAIT, host_tx.send(format!("CONNECT {ticket}"))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.forget(&ticket);
+                write_line(&mut phone, "ERR 那台电脑刚刚断开了").await?;
+                return Ok(());
+            }
+            Err(_) => {
+                self.forget(&ticket);
+                write_line(&mut phone, "ERR 那台电脑没有应答").await?;
+                return Ok(());
+            }
         }
         let mut host = match tokio::time::timeout(ACCEPT_WAIT, rx).await {
             Ok(Ok(h)) => h,

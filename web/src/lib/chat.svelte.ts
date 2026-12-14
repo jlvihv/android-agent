@@ -225,7 +225,9 @@ export class Live {
       // 服务端说这个会话在不在跑。**只在本地没连着流时才认**：连着流的时候
       // 本地那份更新（`run` 收完流会自己落到 `idle`），拿一个路上算好的旧值
       // 盖上去只会让停止键闪一下。
+      const wasRemote = this.kind === "remote";
       if (!this.busy) this.setKind(d.busy ? "remote" : "idle");
+      if (wasRemote && !d.busy) this.chat.ended(this);
       // 排队那几条按服务端**整份重来**（`unchanged` 时也要）：它们的变化不进
       // `rev`（那是消息的版本号），光看 rev 看不出「排队里少了一条」。
       const sid = d.session ?? this.sid;
@@ -725,6 +727,12 @@ export class Chat {
    */
   syncAll(): void {
     for (const live of this.#all()) void live.load();
+  }
+
+  /** 按 sid 对账一条热会话（收到该会话的 `turn` 事件时用，不用全表轮一遍） */
+  syncSession(sid: string): void {
+    const live = this.#map.get(sid);
+    if (live) void live.load();
   }
 
   /**

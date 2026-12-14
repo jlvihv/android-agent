@@ -293,32 +293,35 @@ async fn serve(sock: TcpStream, sh: Arc<Shared>, mut stopped: tokio::sync::watch
 
 /// 一个请求：钥匙换 cookie / 查凭据 / 选上游转发。
 async fn handle(sh: &Shared, req: hyper::Request<Incoming>) -> hyper::Response<Body> {
-    // 1. 持钥匙那一步：`/?k=<钥匙>` → 换成 cookie 再回首页。地址里的钥匙因此只出现一次
-    //    （不落进 history 深处，也不进 JS 能读的地方）。
-    if let Some(k) = query(req.uri(), "k") {
-        if !same_secret(k, &sh.key) {
-            return page(
-                StatusCode::FORBIDDEN,
-                "钥匙不对",
-                "这个地址的钥匙不对（隧道每次连接都不一样）。",
-                req,
-            )
-            .await;
+    let path = req.uri().path();
+    // 1. 持钥匙那一步：`/?k=<钥匙>` 或 `/auth?t=…&k=<钥匙>` → 换成 cookie 再回首页。
+    //    地址里的钥匙因此只出现一次（不落进 history 深处，也不进 JS 能读的地方）。
+    //    只拦首页和 `/auth`：别把 `/sandbox/…` 或 `/api/…` 自己带的 `?k=` 误当成隧道钥匙。
+    if matches!(path, "/" | "/auth") {
+        if let Some(k) = query(req.uri(), "k") {
+            if !same_secret(k, &sh.key) {
+                return page(
+                    StatusCode::FORBIDDEN,
+                    "钥匙不对",
+                    "这个地址的钥匙不对（隧道每次连接都不一样）。",
+                    req,
+                )
+                .await;
+            }
+            return hyper::Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, "/")
+                .header(
+                    header::SET_COOKIE,
+                    format!("{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict", sh.key),
+                )
+                .body(Body::empty())
+                .expect("固定的合法响应");
         }
-        return hyper::Response::builder()
-            .status(StatusCode::FOUND)
-            .header(header::LOCATION, "/")
-            .header(
-                header::SET_COOKIE,
-                format!("{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict", sh.key),
-            )
-            .body(Body::empty())
-            .expect("固定的合法响应");
     }
 
     // 2. `/api/*` 要凭据（和本机核心一个规矩）。页面、js/css、沙箱文件不设防 ——
     //    它们本来就是公开的代码，沙箱文件另有一把路径上的钥匙。
-    let path = req.uri().path();
     if path.starts_with("/api/") && !credential_ok(req.headers(), &sh.key, &sh.t.token) {
         return page(
             StatusCode::UNAUTHORIZED,

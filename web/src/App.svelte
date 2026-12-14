@@ -306,9 +306,28 @@
   $effect(() => {
     // 只为了盯住这个位：回合起 / 止各变一次，一变就把**所有热会话**对一遍
     //（以前只有眼前这条 —— 别的会话在跑时界面完全不知道，见上面那段）。
-    void store.turnActive;
-    void untrack(() => chat.syncAll());
+    const active = store.turnActive;
+    void untrack(() => {
+      chat.syncAll();
+      if (!active && !justBooted()) void loadSessions();
+    });
   });
+
+  // 按会话粒度的 `turn` 事件：多会话并发时，某一条先跑完不会触发全局 `turnActive`
+  // 从 true 变 false；靠这里立刻灭掉侧边栏红点、刷新列表并同步该会话最新消息。
+  $effect(() =>
+    store.onTurn((status) => {
+      const found = list.setBusy(status.sid, status.active);
+      if (!status.active) {
+        chat.syncSession(status.sid);
+        void loadSessions(true);
+      } else {
+        if (!found) void loadSessions();
+        const live = chat.get(status.sid);
+        if (live && !live.running) void live.load();
+      }
+    }),
+  );
 
   // WS 重新连上 → 也同步一次。
   //
@@ -321,6 +340,7 @@
       // 首屏那一轮刚拉过就别再来一遍（这条在挂载后几毫秒就会响）
       if (justBooted()) return;
       chat.syncAll();
+      void loadSessions(true);
     });
   });
 

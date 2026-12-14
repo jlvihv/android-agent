@@ -10,7 +10,7 @@
  * 还白占内存（以前就是这么烂掉的）。
  */
 
-import type { AgentEvent } from "./types";
+import type { AgentEvent, TurnStatus } from "./types";
 
 /** WebSocket 退避重连：起始间隔（ms），每次翻倍，封顶 `RETRY_MAX_MS` */
 const RETRY_BASE_MS = 500;
@@ -18,7 +18,7 @@ const RETRY_MAX_MS = 8000;
 /** 解析不了的事件，日志里只留前这么多字符 */
 const LOG_SNIPPET = 120;
 
-class AgentStore {
+export class AgentStore {
   connected = $state(false);
   /**
    * 这个核心跑在哪台机器上（`/api/health` 的 `computer`）。
@@ -96,6 +96,15 @@ class AgentStore {
   #retry = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
+  #turnSubs: ((status: TurnStatus) => void)[] = [];
+
+  onTurn(fn: (status: TurnStatus) => void): () => void {
+    this.#turnSubs.push(fn);
+    return () => {
+      const i = this.#turnSubs.indexOf(fn);
+      if (i >= 0) this.#turnSubs.splice(i, 1);
+    };
+  }
 
   connect(): void {
     this.#closed = false;
@@ -142,7 +151,7 @@ class AgentStore {
         );
         return;
       }
-      this.#dispatch(ev);
+      this.handleEvent(ev);
     };
   }
 
@@ -175,7 +184,7 @@ class AgentStore {
     }
   }
 
-  #dispatch(ev: AgentEvent): void {
+  handleEvent(ev: AgentEvent): void {
     switch (ev.type) {
       // `hello` / `device` 页面不显示（平台看 `/api/health` 的 `platform`，
       // 设备连接状态只在手机壳的通知栏里用）。以前把它们攒进 `$state` 就再没有
@@ -196,10 +205,12 @@ class AgentStore {
         this.turnActive = ev.active;
         break;
 
-      // 逐条状态（`turn`）只喂通知栏那一行，页面不吃：正文和消息列表有自己的路
-      // （正在跑的那条流 / 轮询）。这里置个位就够。
+      // 逐条状态（`turn`）：既喂通知栏，也告诉前端具体是哪条会话开始/结束。
+      // 只在 `active` 为 true 时置 `turnActive = true`（`active: false` 只代表
+      // 这条会话结束，可能还有别的会话在跑，全局位交给 `turn_active` 管）。
       case "turn":
-        this.turnActive = true;
+        if (ev.status.active) this.turnActive = true;
+        for (const fn of this.#turnSubs) fn(ev.status);
         break;
     }
   }

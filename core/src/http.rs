@@ -1384,9 +1384,11 @@ async fn set_skill_enabled(
     State(st): State<Arc<AppState>>,
     Json(b): Json<EnabledBody>,
 ) -> Response {
-    match st.set_skill_enabled(&b.name, b.enabled) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    let r = tokio::task::spawn_blocking(move || st.set_skill_enabled(&b.name, b.enabled)).await;
+    match r {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
     }
 }
 
@@ -1421,9 +1423,10 @@ fn favorites_payload(st: &AppState) -> Result<Value, String> {
 
 /// `GET /api/favorites` → 收藏的页面，最近收的在前。
 async fn list_favorites(State(st): State<Arc<AppState>>) -> Response {
-    match favorites_payload(&st) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    match tokio::task::spawn_blocking(move || favorites_payload(&st)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
     }
 }
 
@@ -1462,16 +1465,16 @@ async fn save_favorite(
     } else {
         title.chars().take(FAVORITE_TITLE_MAX).collect()
     };
-    if let Err(e) = db.set_favorite(&path, Some(&title)) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("存不进去：{e:#}"),
-        )
-            .into_response();
-    }
-    match favorites_payload(&st) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    let r = tokio::task::spawn_blocking(move || {
+        db.set_favorite(&path, Some(&title))
+            .map_err(|e| format!("存不进去：{e:#}"))?;
+        favorites_payload(&st)
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
     }
 }
 
@@ -1488,12 +1491,17 @@ async fn delete_favorite(
     let Some(db) = st.db() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "这台机器没有库").into_response();
     };
-    if let Err(e) = db.set_favorite(body.path.trim(), None) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, format!("删不掉：{e:#}")).into_response();
-    }
-    match favorites_payload(&st) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    let path = body.path.trim().to_string();
+    let r = tokio::task::spawn_blocking(move || {
+        db.set_favorite(&path, None)
+            .map_err(|e| format!("删不掉：{e:#}"))?;
+        favorites_payload(&st)
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
     }
 }
 
@@ -1597,9 +1605,16 @@ async fn web_search(State(st): State<Arc<AppState>>, Json(body): Json<Value>) ->
 /// `reason` 是给人看的一句，设置页直接显示它。
 async fn notify_config(State(st): State<Arc<AppState>>) -> Json<Value> {
     let available = crate::notify::available();
+    let enabled = if available {
+        tokio::task::spawn_blocking(move || crate::notify::enabled(st.db().as_deref()))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
     Json(json!({
         "available": available,
-        "enabled": available && crate::notify::enabled(st.db().as_deref()),
+        "enabled": enabled,
         "reason": if available {
             Value::Null
         } else {
@@ -1620,9 +1635,15 @@ async fn set_notify_config(State(st): State<Arc<AppState>>, Json(b): Json<Notify
     if !crate::notify::available() {
         return (StatusCode::BAD_REQUEST, "这台机器不发系统通知").into_response();
     }
-    match crate::notify::set_enabled(st.db().as_deref(), b.enabled) {
-        Ok(()) => Json(json!({ "enabled": b.enabled })).into_response(),
-        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response(),
+    let enabled = b.enabled;
+    let r = tokio::task::spawn_blocking(move || {
+        crate::notify::set_enabled(st.db().as_deref(), enabled)
+    })
+    .await;
+    match r {
+        Ok(Ok(())) => Json(json!({ "enabled": enabled })).into_response(),
+        Ok(Err(e)) => (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
     }
 }
 
@@ -2271,9 +2292,10 @@ async fn set_api_style(
         }
     };
     let keep = (style != crate::providers::default_api_style(&id)).then_some(style);
-    match st.set_api_style(&id, keep) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    match tokio::task::spawn_blocking(move || st.set_api_style(&id, keep)).await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
     }
 }
 
@@ -3691,7 +3713,7 @@ async fn turns_stream(State(st): State<Arc<AppState>>) -> Response {
                 return;
             }
         }
-        loop {
+        'stream: loop {
             match rx.recv().await {
                 // 只转发回合状态。这条流不是事件总线，日志/设备事件不捎带
                 Ok(ev @ (Event::Turn { .. } | Event::TurnActive { .. })) => {
@@ -3700,8 +3722,14 @@ async fn turns_stream(State(st): State<Arc<AppState>>) -> Response {
                     }
                 }
                 Ok(_) => {}
-                // 慢了：状态本来就是「最新一份覆盖旧的」，丢了就丢了
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                // 慢了可能正好丢掉 turn(active:false) / turn_active(false)：补一份快照对齐状态
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    for ev in st.turn_snapshot() {
+                        if send_turn(&tx, &ev).await.is_err() {
+                            break 'stream;
+                        }
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -3736,8 +3764,14 @@ async fn ws_loop(mut socket: WebSocket, st: Arc<AppState>) {
     if send_event(&mut socket, &hello).await.is_err() {
         return;
     }
+    // 刚连上（含断线重连）补一份当前回合快照，避免重连窗口里错过的开始/结束事件卡死前端状态
+    for ev in st.turn_snapshot() {
+        if send_event(&mut socket, &ev).await.is_err() {
+            return;
+        }
+    }
 
-    loop {
+    'ws: loop {
         tokio::select! {
             // Rust → 前端
             ev = rx.recv() => match ev {
@@ -3748,6 +3782,11 @@ async fn ws_loop(mut socket: WebSocket, st: Arc<AppState>) {
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!("ws subscriber lagged {n} events");
+                    for ev in st.turn_snapshot() {
+                        if send_event(&mut socket, &ev).await.is_err() {
+                            break 'ws;
+                        }
+                    }
                 }
                 Err(_) => break,
             },

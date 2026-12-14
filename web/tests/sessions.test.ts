@@ -136,4 +136,22 @@ describe("more（游标分页）", () => {
     expect(calls.length).toBe(2);
     expect(list.items.map((s) => s.id)).toEqual(["a"]);
   });
+
+  test("setBusy updates existing session busy state and returns whether found", async () => {
+    fakeApi([
+      {
+        sessions: [
+          { ...row("a"), busy: true },
+          { ...row("b"), busy: false },
+        ],
+      },
+    ]);
+    const list = new SessionList();
+    await list.load();
+
+    expect(list.setBusy("a", false)).toBe(true);
+    expect(list.items.find((s) => s.id === "a")?.busy).toBe(false);
+    expect(list.setBusy("a", false)).toBe(true);
+    expect(list.setBusy("missing", true)).toBe(false);
+  });
 });
