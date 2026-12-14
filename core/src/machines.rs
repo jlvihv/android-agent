@@ -656,13 +656,21 @@ impl Machines {
                 if me.current_id().is_some() {
                     continue;
                 }
-                let Some(n) = crate::notify::compose(&status) else {
+                let Some(mut n) = crate::notify::compose(&status) else {
                     continue;
                 };
                 // 开关关着就不发。**在 compose 之后**判：compose 是纯函数不值钱，
                 // 而绑定数据库的查询留到真要发的时候（还在跑的回合根本走不到这儿）
                 if !crate::notify::enabled(me.db()) {
                     continue;
+                }
+                if let Some(port) = me
+                    .state
+                    .upgrade()
+                    .map(|s| s.port.load(std::sync::atomic::Ordering::Relaxed))
+                    .filter(|&p| p != 0)
+                {
+                    n = n.with_base_url(&format!("http://127.0.0.1:{port}"));
                 }
                 notify_in_background(n);
             }
@@ -842,7 +850,7 @@ async fn watch_turns(port: u16, token: &str, db: Option<&crate::db::Db>) -> Resu
         buf.push(&chunk);
         while let Some(frame) = buf.next_frame() {
             let frame = String::from_utf8_lossy(frame);
-            handle_sse_frame_with(&frame, db);
+            handle_sse_frame_with(&frame, port, db);
         }
         // 一条状态最多几 KB：一直攒着说明对面没在发空行，丢了重来
         if buf.pending_len() > 1 << 20 {
@@ -883,12 +891,15 @@ fn notice_of_frame(raw: &str) -> Option<crate::notify::Notice> {
 ///
 /// **先解析、后查库**：这条 SSE 每条状态帧都会进来（一个回合上千帧），而
 /// `enabled` 是一次 SQLite 查询。`watch_own_turns` 也是这个顺序（见那里的注释）。
-fn handle_sse_frame_with(raw: &str, db: Option<&crate::db::Db>) {
-    let Some(n) = notice_of_frame(raw) else {
+fn handle_sse_frame_with(raw: &str, port: u16, db: Option<&crate::db::Db>) {
+    let Some(mut n) = notice_of_frame(raw) else {
         return;
     };
     if !crate::notify::enabled(db) {
         return;
+    }
+    if port != 0 {
+        n = n.with_base_url(&format!("http://localhost:{port}"));
     }
     notify_in_background(n);
 }

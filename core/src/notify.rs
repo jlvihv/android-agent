@@ -36,6 +36,23 @@ use crate::text;
 pub struct Notice {
     pub title: String,
     pub body: String,
+    /// 所属会话 id（用来按会话分组，避免多个对话完成通知互相覆盖）
+    pub sid: String,
+    /// 点击通知要打开的页面地址（由发送端按本机或隧道端口补齐）
+    pub url: Option<String>,
+}
+
+impl Notice {
+    /// 补上点击通知要打开的对话地址（有 `sid` 就直达 `/s/<sid>`，否则回首页 `/`）。
+    pub fn with_base_url(mut self, base: &str) -> Self {
+        let base = base.trim_end_matches('/');
+        self.url = Some(if self.sid.is_empty() {
+            format!("{base}/")
+        } else {
+            format!("{base}/s/{}", self.sid)
+        });
+        self
+    }
 }
 
 /// 标题 / 正文最多多少个字符。
@@ -76,6 +93,8 @@ pub fn compose(s: &Snapshot) -> Option<Notice> {
     Some(Notice {
         title: text::cap(&title, TITLE_MAX),
         body,
+        sid: s.sid.clone(),
+        url: None,
     })
 }
 
@@ -140,9 +159,8 @@ pub fn available() -> bool {
 
 /// 真发一条。返回 `Err` 是给人看的原因（设置页的「试一下」要显示它）。
 ///
-/// 都是系统自带的东西，没有额外依赖：
-///
-/// - macOS：`osascript -e 'display notification …'`（`terminal-notifier` 不保证有）
+/// - macOS：优先用 `terminal-notifier`（点击可直接打开对应对话、按会话分组、
+///   不会唤起脚本编辑器），未安装时自动退回系统自带的 `osascript`
 /// - Linux：`notify-send`（libnotify；桌面发行版基本都有）
 ///
 /// **不阻塞调用方**：这是收尾路径（回合刚结束），一条通知卡住不该拖住别的。但
@@ -150,15 +168,7 @@ pub fn available() -> bool {
 pub fn send(n: &Notice) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        // 用 osascript 拼 AppleScript 字符串：引号和反斜杠得转义，否则一句会话标题
-        // 里带个双引号就能把脚本拆成两句（`display notification` 之后跟任意命令）。
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            esc(&n.body),
-            esc(&n.title)
-        );
-        run(Proc::new("osascript").arg("-e").arg(script))
+        send_macos(n)
     }
     #[cfg(target_os = "linux")]
     {
@@ -175,20 +185,93 @@ pub fn send(n: &Notice) -> Result<(), String> {
     }
 }
 
-/// 跑一下，非零退出把 stderr 当原因带回去。
+/// `terminal-notifier` 把以 `-` 开头的值当成参数名解析，前面补一个反斜杠可转义。
+#[cfg(any(target_os = "macos", test))]
+fn escape_tn_value(s: &str) -> String {
+    if s.starts_with('-') {
+        format!("\\{s}")
+    } else {
+        s.to_string()
+    }
+}
+
+/// 拼 `terminal-notifier` 的命令行参数。
+#[cfg(any(target_os = "macos", test))]
+fn macos_tn_args(n: &Notice) -> Vec<String> {
+    let mut args = vec![
+        "-title".into(),
+        escape_tn_value(&n.title),
+        "-message".into(),
+        escape_tn_value(&n.body),
+    ];
+    if !n.sid.is_empty() {
+        args.push("-group".into());
+        args.push(format!("agent-{}", n.sid));
+    }
+    if let Some(url) = n.url.as_deref().filter(|u| !u.is_empty()) {
+        args.push("-open".into());
+        args.push(url.to_string());
+    }
+    args
+}
+
+#[cfg(target_os = "macos")]
+fn send_macos(n: &Notice) -> Result<(), String> {
+    let args = macos_tn_args(n);
+    // 优先用 terminal-notifier：点通知可直接打开对应对话，且不会唤起脚本编辑器。
+    // 后台/launchd 启动时 PATH 里可能没有 Homebrew 目录，顺手兜底检查常见安装路径。
+    let candidates = [
+        "terminal-notifier",
+        "/opt/homebrew/bin/terminal-notifier",
+        "/usr/local/bin/terminal-notifier",
+    ];
+    for bin in candidates {
+        match run_checked(Proc::new(bin).args(&args)) {
+            Ok(()) => return Ok(()),
+            Err(RunErr::NotFound) => continue,
+            Err(RunErr::Failed(e)) => return Err(e),
+        }
+    }
+    // 没装 terminal-notifier 时退回系统自带的 osascript：引号和反斜杠得转义，
+    // 否则一句会话标题里带个双引号就能把脚本拆成两句。
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        esc(&n.body),
+        esc(&n.title)
+    );
+    run(Proc::new("osascript").arg("-e").arg(script))
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn run(cmd: &mut Proc) -> Result<(), String> {
+enum RunErr {
+    #[cfg(target_os = "macos")]
+    NotFound,
+    Failed(String),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_checked(cmd: &mut Proc) -> Result<(), RunErr> {
     let out = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("起不来 {}：{e}", cmd.get_program().to_string_lossy()))?;
+        .map_err(|e| {
+            #[cfg(target_os = "macos")]
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return RunErr::NotFound;
+            }
+            RunErr::Failed(format!(
+                "起不来 {}：{e}",
+                cmd.get_program().to_string_lossy()
+            ))
+        })?;
     if out.status.success() {
         return Ok(());
     }
     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    Err(if err.is_empty() {
+    Err(RunErr::Failed(if err.is_empty() {
         format!(
             "{} 失败（{}）",
             cmd.get_program().to_string_lossy(),
@@ -196,5 +279,86 @@ fn run(cmd: &mut Proc) -> Result<(), String> {
         )
     } else {
         err
+    }))
+}
+
+/// 跑一下，非零退出把 stderr 当原因带回去。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run(cmd: &mut Proc) -> Result<(), String> {
+    run_checked(cmd).map_err(|e| match e {
+        #[cfg(target_os = "macos")]
+        RunErr::NotFound => format!("找不到 {}", cmd.get_program().to_string_lossy()),
+        RunErr::Failed(msg) => msg,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::Phase;
+
+    fn done_snap(sid: &str, title: &str, detail: Option<&str>) -> Snapshot {
+        Snapshot {
+            sid: sid.into(),
+            title: title.into(),
+            phase: Phase::Done,
+            tool: None,
+            detail: detail.map(str::to_string),
+            started_at_ms: 1,
+            active: false,
+            finished_at_ms: Some(2),
+            ok: true,
+            stopped: false,
+        }
+    }
+
+    #[test]
+    fn compose_carries_sid_and_builds_session_url() {
+        let n = compose(&done_snap("s42", "修通知", Some("已经改好了")))
+            .expect("应该生成通知")
+            .with_base_url("origin/");
+        assert_eq!(n.sid, "s42");
+        assert_eq!(n.title, "完成 · 修通知");
+        assert_eq!(n.body, "已经改好了");
+        assert_eq!(n.url.as_deref(), Some("origin/s/s42"));
+
+        let empty_sid = compose(&done_snap("", "", None))
+            .expect("空 sid 也应生成通知")
+            .with_base_url("origin");
+        assert_eq!(empty_sid.url.as_deref(), Some("origin/"));
+    }
+
+    #[test]
+    fn compose_skips_active_and_stopped() {
+        let mut active = done_snap("s1", "t", None);
+        active.active = true;
+        assert!(compose(&active).is_none());
+
+        let mut stopped = done_snap("s1", "t", None);
+        stopped.stopped = true;
+        assert!(compose(&stopped).is_none());
+    }
+
+    #[test]
+    fn macos_tn_args_includes_group_open_and_escapes_leading_dash() {
+        let n = Notice {
+            title: "完成 · 测试".into(),
+            body: "- 第一条结果".into(),
+            sid: "sess-9".into(),
+            url: Some("origin/s/sess-9".into()),
+        };
+        assert_eq!(
+            macos_tn_args(&n),
+            vec![
+                "-title",
+                "完成 · 测试",
+                "-message",
+                "\\- 第一条结果",
+                "-group",
+                "agent-sess-9",
+                "-open",
+                "origin/s/sess-9",
+            ]
+        );
+    }
 }
