@@ -1071,8 +1071,16 @@ enum Mode {
     /// 安卓：proot + Alpine rootfs（**只有安卓**，Kotlin 注入 `SandboxConfig`）
     Proot(Box<SandboxConfig>),
     /// 桌面：直接跑在这台电脑上。`workspace` 是命令的 cwd，也是 `/workspace`
-    /// 这个别名的落点；rootfs 就是 `/`。
-    Native { workspace: PathBuf },
+    /// 这个别名的落点；rootfs 就是 `/`（支持运行时切换）。
+    Native {
+        workspace: std::sync::RwLock<PathBuf>,
+    },
+}
+
+fn native_workspace(lock: &std::sync::RwLock<PathBuf>) -> PathBuf {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// 我们自己的副产物落在哪。每项都是 `(宿主路径, 命令行 / 模型看到的写法)`：
@@ -1277,7 +1285,7 @@ fn native_cli_dir() -> PathBuf {
 }
 
 /// 当前用户的家目录（`HOME` 非空时）。
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var("HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -1532,7 +1540,9 @@ impl LinuxSandbox {
     /// 路径解析里（`resolve_path` 的挂载表）。`rootfs` 给 `/` —— 沙箱里的
     /// 绝对路径于是就是本机路径，`read` / `edit` 一路不用改。
     pub fn native(workspace: PathBuf) -> Self {
-        Self::with_mode(Mode::Native { workspace })
+        Self::with_mode(Mode::Native {
+            workspace: std::sync::RwLock::new(workspace),
+        })
     }
 
     /// 是不是桌面（桌面原生）。系统提示词、预装工具都看它。
@@ -1596,11 +1606,11 @@ impl LinuxSandbox {
     ///
     /// 没有 proot、没有 rootfs、没有开关 —— 桌面上只有原生这一种形态，沙箱是
     /// Android 独有的（Kotlin 用 `set_linux_sandbox` 注入 `SandboxConfig`，见 docs/02）。
-    /// cwd（也就是 `/workspace` 的落点）就是进程的当前目录。
+    /// cwd（也就是 `/workspace` 的落点）默认是用户家目录，可在前端切换。
     pub fn desktop() -> Self {
-        let ws = std::env::current_dir()
-            .or_else(|_| std::env::var("HOME").map(PathBuf::from))
-            .unwrap_or_else(|_| PathBuf::from("/"));
+        let ws = home_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
         let sb = Self::native(ws);
         if let Some(ws) = sb.workspace() {
             tracing::info!("桌面：直接在 {} 上跑（没有沙箱）", ws.display());
@@ -1639,7 +1649,7 @@ impl LinuxSandbox {
     pub fn prepare_rootfs(&self) -> anyhow::Result<()> {
         match &self.mode {
             Mode::Proot(cfg) => Self::prepare_proot(cfg)?,
-            Mode::Native { workspace } => Self::prepare_native(workspace)?,
+            Mode::Native { workspace } => Self::prepare_native(&native_workspace(workspace))?,
         }
         self.install_builtin_skills();
         Ok(())
@@ -1741,11 +1751,36 @@ impl LinuxSandbox {
     }
 
     /// 挂到 `/workspace` 的那个宿主目录（配了才有；桌面下就是命令的 cwd）。
-    pub fn workspace(&self) -> Option<&Path> {
+    pub fn workspace(&self) -> Option<PathBuf> {
         match &self.mode {
-            Mode::Proot(cfg) => cfg.workspace.as_deref(),
-            Mode::Native { workspace } => Some(workspace),
+            Mode::Proot(cfg) => cfg.workspace.clone(),
+            Mode::Native { workspace } => Some(native_workspace(workspace)),
         }
+    }
+
+    /// 当前环境的家目录（桌面是 `$HOME`，沙箱是 `/root`）。
+    pub fn home_dir(&self) -> Option<PathBuf> {
+        match &self.mode {
+            Mode::Proot(_) => Some(PathBuf::from("/root")),
+            Mode::Native { .. } => home_dir(),
+        }
+    }
+
+    /// 切换工作目录（只支持桌面原生模式）。
+    pub fn set_workspace(&self, dir: PathBuf) -> anyhow::Result<PathBuf> {
+        let Mode::Native { workspace } = &self.mode else {
+            anyhow::bail!("只有桌面原生模式支持切换工作目录");
+        };
+        anyhow::ensure!(dir.is_dir(), "目录不存在或不是目录: {}", dir.display());
+        let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+        {
+            let mut g = workspace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *g = canon.clone();
+        }
+        self.stop_resident();
+        Ok(canon)
     }
 
     /// 内置的 skill（`create-skill`：教模型怎么新建 / 安装 skill）写进 skill 目录。
@@ -2265,9 +2300,10 @@ impl LinuxSandbox {
                 Resident::start(&argv, &self.guest_env(cfg), None, &marker)?
             }
             Mode::Native { workspace } => {
+                let ws = native_workspace(workspace);
                 let bash = native_bash().ok_or_else(|| anyhow::anyhow!("这台机器上没有 bash"))?;
                 let argv = tail(bash.display().to_string());
-                Resident::start(&argv, &self.host_env(), Some(workspace), &marker)?
+                Resident::start(&argv, &self.host_env(), Some(&ws), &marker)?
             }
         };
         let r = Arc::new(r);
@@ -2288,8 +2324,9 @@ impl LinuxSandbox {
     fn job_env(&self, cwd: &str) -> Vec<(String, String)> {
         let mut env = match &self.mode {
             Mode::Native { workspace } => {
+                let ws = native_workspace(workspace);
                 let mut e = self.host_env();
-                e.push(("AGENT_WORKDIR".into(), workspace.display().to_string()));
+                e.push(("AGENT_WORKDIR".into(), ws.display().to_string()));
                 e
             }
             Mode::Proot(_) => vec![("AGENT_WORKDIR".into(), cwd.to_string())],
@@ -2333,7 +2370,7 @@ impl LinuxSandbox {
         // 桌面下 `session_cwd` 给的是沙箱里的名字（`/workspace`）—— 老路是拿宿主上
         // 的真目录直接当子进程的 cwd，这里也得是真目录
         let cwd = match &self.mode {
-            Mode::Native { workspace } => workspace.display().to_string(),
+            Mode::Native { workspace } => native_workspace(workspace).display().to_string(),
             Mode::Proot(_) => self.session_cwd(session),
         };
         let mut env = self.job_env(&cwd);
@@ -2455,13 +2492,14 @@ impl LinuxSandbox {
         cmd.args(args);
         match &self.mode {
             Mode::Native { workspace } => {
+                let ws = native_workspace(workspace);
                 // cwd 就是 workspace（桌面不分会话目录，见 `session_cwd`），
                 // 环境是**宿主的**（见 `host_env`）
-                cmd.current_dir(workspace);
+                cmd.current_dir(&ws);
                 cmd.envs(self.host_env());
                 // 命令自己看「我在哪个目录」：设备命令（比如 `agent screenshot`）
                 // 靠它决定东西往哪落。桌面下给的是真路径
-                cmd.env("AGENT_WORKDIR", workspace);
+                cmd.env("AGENT_WORKDIR", &ws);
             }
             Mode::Proot(cfg) => {
                 cmd.env_clear();
@@ -2786,7 +2824,8 @@ impl LinuxSandbox {
             Mode::Proot(cfg) => cfg.shared.as_deref(),
             Mode::Native { .. } => None,
         };
-        let mounts = [(SHARED, shared), (WORKSPACE, self.workspace())];
+        let ws = self.workspace();
+        let mounts = [(SHARED, shared), (WORKSPACE, ws.as_deref())];
         for (at, host) in mounts {
             let Some(host) = host else { continue };
             if let Ok(rest) = g.strip_prefix(at) {
@@ -3948,5 +3987,32 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_defaults_to_home_and_can_switch_workspace() {
+        let sb = LinuxSandbox::desktop();
+        if let Some(home) = home_dir() {
+            assert_eq!(sb.workspace(), Some(home.clone()));
+            assert_eq!(sb.home_dir(), Some(home));
+        }
+
+        let t = TempRoot::new("switchws");
+        let sub = t.dir.join("subproj");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let sb2 = LinuxSandbox::native(t.dir.clone());
+        let changed = sb2.set_workspace(sub.clone()).unwrap();
+        let canon_sub = std::fs::canonicalize(&sub).unwrap();
+        assert_eq!(changed, canon_sub);
+        assert_eq!(sb2.workspace(), Some(canon_sub.clone()));
+        assert_eq!(sb2.resolve_path("a.txt").unwrap(), canon_sub.join("a.txt"));
+
+        let r = sb2.run("pwd", Duration::from_secs(10), None).await.unwrap();
+        let pwd = std::fs::canonicalize(r.stdout.trim()).unwrap();
+        assert_eq!(pwd, canon_sub);
+
+        assert!(sb2.set_workspace(t.dir.join("nonexistent")).is_err());
+        assert!(t.sandbox().set_workspace(sub).is_err());
     }
 }

@@ -39,6 +39,7 @@
     | "imagebroken"
     | "file"
     | "newfile"
+    | "folder"
     | "check"
     | "globe"
     | "star"
@@ -450,6 +451,16 @@
       stroke="currentColor"
       stroke-width="1.8"
       stroke-linecap="round"
+    />
+  </svg>
+{:else if name === "folder"}
+  <!-- 文件夹：外框 14.4×11.6（墨迹 16.2×13.4，跟 terminal / image 同档）。 -->
+  <svg width={size} height={size} viewBox="0 0 20 20" fill="none" class={cls}>
+    <path
+      d="M2.8 6.2a1.6 1.6 0 0 1 1.6-1.6h3.5l1.6 1.8h6.1a1.6 1.6 0 0 1 1.6 1.6v6.6a1.6 1.6 0 0 1-1.6 1.6H4.4a1.6 1.6 0 0 1-1.6-1.6V6.2Z"
+      stroke="currentColor"
+      stroke-width="1.8"
+      stroke-linejoin="round"
     />
   </svg>
 {:else if name === "close"}

@@ -26,6 +26,7 @@
   import Drawer, { type Session } from "./components/Drawer.svelte";
   import MachineSheet from "./components/MachineSheet.svelte";
   import ModelSheet from "./components/ModelSheet.svelte";
+  import WorkdirSheet from "./components/WorkdirSheet.svelte";
   import Settings from "./components/Settings.svelte";
   import Viewer from "./components/Viewer.svelte";
   import { viewer } from "./lib/viewer.svelte.ts";
@@ -71,6 +72,16 @@
   let sheet = $state(false);
   /** 「选择机器」面板（侧栏底栏那个机器标签点开的，见 MachineSheet） */
   let machineSheet = $state(false);
+  /** 「选择工作目录」面板（仅桌面原生模式显示入口） */
+  let workdirSheet = $state(false);
+  const shortWorkdir = $derived.by(() => {
+    const wd = store.workdir;
+    if (!wd) return "";
+    const home = store.workdirHome;
+    if (home && wd === home) return "~";
+    if (home && wd.startsWith(home + "/")) return "~" + wd.slice(home.length);
+    return wd;
+  });
   /** 壳在不在（能在手机核心 / 电脑核心之间切）。桌面浏览器、手机浏览器里没有壳 */
   /**
    * 底栏那个机器标签点开「选择机器」（面板那份数据是本机核心答的，见 docs/05 的 4.5）。
@@ -613,20 +624,34 @@
 
     <!-- 头部浮在内容上 -->
     <header
-      class="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between
+      class="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2
              px-4 pb-1 pt-[calc(0.25rem+env(safe-area-inset-top))]"
     >
-      <!-- 窄屏：开抽屉；宽屏：收 / 展侧边栏（两个宽度下都在） -->
-      <button
-        onclick={toggleSidebar}
-        aria-label="菜单"
-        title={wide.on ? "收起 / 展开侧边栏" : "菜单"}
-        class="tap-y pointer-events-auto p-1 text-fg"
-      >
-        <Icon name="menu" size={20} />
-      </button>
+      <div class="pointer-events-auto flex min-w-0 items-center gap-2">
+        <!-- 窄屏：开抽屉；宽屏：收 / 展侧边栏（两个宽度下都在） -->
+        <button
+          onclick={toggleSidebar}
+          aria-label="菜单"
+          title={wide.on ? "收起 / 展开侧边栏" : "菜单"}
+          class="tap-y shrink-0 p-1 text-fg"
+        >
+          <Icon name="menu" size={20} />
+        </button>
+        {#if store.workdirConfigurable && shortWorkdir}
+          <button
+            onclick={() => (workdirSheet = true)}
+            aria-label="选择工作目录"
+            title={`工作目录：${store.workdir}`}
+            class="tap-y flex min-w-0 max-w-[52vw] items-center gap-1.5 rounded-full bg-surface
+                   px-2.5 py-1 text-code text-muted sm:max-w-[280px]"
+          >
+            <Icon name="folder" size={14} class="shrink-0 text-faint" />
+            <span class="truncate font-mono">{shortWorkdir}</span>
+          </button>
+        {/if}
+      </div>
       <!-- 右上角 = 新对话（对齐 Claude 移动端：左边菜单，右边开新会话）。 -->
-      <div class="pointer-events-auto ml-auto flex items-center gap-1">
+      <div class="pointer-events-auto ml-auto flex shrink-0 items-center gap-1">
         <!-- agent 的浏览器：它自己在后台开了网页时，用户可以看看它在干什么、
              也能自己接着操作（壳里那块是**同一只** WebView）。
              **只在它真开着页面时才出现** —— 没开过页面时点它只会弹一句
@@ -682,6 +707,8 @@
   />{/if}
 
 {#if machineSheet}<MachineSheet onclose={() => (machineSheet = false)} />{/if}
+
+{#if workdirSheet}<WorkdirSheet onclose={() => (workdirSheet = false)} />{/if}
 
 {#if settings}<Settings onclose={closeSettings} />{/if}
 

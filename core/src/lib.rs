@@ -326,8 +326,21 @@ impl Core {
         // 界面上配好的打回去。删了。新库第一次启动没有 provider：界面会引导去设置里填，
         // `/api/chat` 直接回「还没有配置 LLM」。
 
-        core.state
-            .set_linux(Arc::new(linux::LinuxSandbox::desktop()));
+        let sb = linux::LinuxSandbox::desktop();
+        if let Some(db) = core.state.db() {
+            if let Ok(Some(saved)) = db.get_meta("workdir") {
+                let p = std::path::PathBuf::from(&saved);
+                if p.is_dir() {
+                    match sb.set_workspace(p) {
+                        Ok(ws) => tracing::info!("恢复上次的工作目录: {}", ws.display()),
+                        Err(e) => tracing::warn!("恢复工作目录失败（{saved}）: {e:#}"),
+                    }
+                } else {
+                    tracing::warn!("上次保存的工作目录已不存在（{saved}），改用家目录");
+                }
+            }
+        }
+        core.state.set_linux(Arc::new(sb));
 
         // 桌面：浏览器 = 无头 Chrome + CDP（`AGENT_CDP`，默认 127.0.0.1:9222）。
         // 这里是**懒连接**：Chrome 没起来也能启动核心，第一次动作用到它时报错

@@ -80,6 +80,12 @@ export class AgentStore {
    * 从 `/api/health` 拿（那个接口要凭据，别的 App 拿不到）。
    */
   sandboxKey = $state("");
+  /** 当前工作目录（`/api/health` 的 `linux.workspace`） */
+  workdir = $state<string | null>(null);
+  /** 当前家目录（`/api/health` 的 `linux.home`），用于显示 `~` 缩写 */
+  workdirHome = $state<string | null>(null);
+  /** 是否支持在前端切换工作目录（桌面原生模式为 true） */
+  workdirConfigurable = $state(false);
   /**
    * **有没有回合在跑**（总线上的 `turn_active`；全局的，不分会话）。
    *
@@ -172,6 +178,11 @@ export class AgentStore {
         platform?: string;
         computer?: string | null;
         id?: string;
+        linux?: {
+          host?: boolean;
+          workspace?: string | null;
+          home?: string | null;
+        } | null;
       };
       this.llm = h.llm ?? null;
       if (h.sandboxKey) this.sandboxKey = h.sandboxKey;
@@ -179,9 +190,17 @@ export class AgentStore {
       if (h.platform) this.platform = h.platform;
       this.computer = h.computer ?? null;
       if (h.id) this.instance = h.id;
+      this.workdirConfigurable = Boolean(h.linux?.host);
+      this.workdir = h.linux?.workspace ?? null;
+      this.workdirHome = h.linux?.home ?? null;
     } catch {
       // health 失败不影响主流程
     }
+  }
+
+  setWorkdir(path: string, home?: string | null): void {
+    this.workdir = path;
+    if (home !== undefined) this.workdirHome = home;
   }
 
   handleEvent(ev: AgentEvent): void {

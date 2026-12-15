@@ -29,6 +29,8 @@ use crate::Core;
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/workdir", get(workdir_get).post(workdir_set))
+        .route("/api/workdir/list", get(workdir_list))
         .route("/api/command", post(post_command))
         .route("/api/linux", post(bash_run))
         .route("/api/procs", get(list_procs))
@@ -374,6 +376,7 @@ async fn health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
             "host": s.is_native(),
             // 宿主模式下 rootfs 是 `/`，有信息量的是命令的 cwd
             "workspace": s.workspace().map(|w| w.display().to_string()),
+            "home": s.home_dir().map(|h| h.display().to_string()),
         })),
         // 浏览器后端是谁（手机上=壳里的 WebView，桌面上=CDP + 调试端口）
         "browser": st.browser().map(|b| b.describe()),
@@ -406,6 +409,162 @@ async fn health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
 /// （`desktop::computer_name`），三处显示的是同一台机器。
 fn computer_name() -> Option<String> {
     (std::env::consts::OS != "android").then(crate::desktop::computer_name)
+}
+
+fn expand_tilde(raw: &str, home: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("路径不能为空".into());
+    }
+    if s == "~" {
+        return home
+            .map(std::path::Path::to_path_buf)
+            .ok_or_else(|| "无法展开 ~：未设置家目录".into());
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        return home
+            .map(|h| h.join(rest))
+            .ok_or_else(|| "无法展开 ~：未设置家目录".into());
+    }
+    Ok(std::path::PathBuf::from(s))
+}
+
+/// `GET /api/workdir` → 当前工作目录、家目录与是否支持切换。
+async fn workdir_get(State(st): State<Arc<AppState>>) -> Response {
+    let Some(sb) = st.linux() else {
+        return Json(json!({
+            "configurable": false,
+            "current": Value::Null,
+            "home": Value::Null,
+        }))
+        .into_response();
+    };
+    Json(json!({
+        "configurable": sb.is_native(),
+        "current": sb.workspace().map(|w| w.display().to_string()),
+        "home": sb.home_dir().map(|h| h.display().to_string()),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct WorkdirBody {
+    path: String,
+}
+
+/// `POST /api/workdir { path }` → 切换桌面工作目录并持久化。
+async fn workdir_set(State(st): State<Arc<AppState>>, Json(body): Json<WorkdirBody>) -> Response {
+    let Some(sb) = st.linux() else {
+        return bad_request("Linux 环境尚未就绪");
+    };
+    if !sb.is_native() {
+        return bad_request("只有桌面原生模式支持切换工作目录");
+    }
+    let home = sb.home_dir();
+    let target = match expand_tilde(&body.path, home.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return bad_request(&e),
+    };
+    let db = st.db();
+    let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let canon = sb.set_workspace(target).map_err(|e| format!("{e:#}"))?;
+        let s = canon.display().to_string();
+        if let Some(db) = db {
+            if let Err(e) = db.set_meta("workdir", &s) {
+                tracing::warn!("保存工作目录失败: {e:#}");
+            }
+        }
+        Ok(s)
+    })
+    .await;
+    match res {
+        Ok(Ok(current)) => {
+            st.log("info", format!("工作目录已切换为 {current}"));
+            Json(json!({
+                "ok": true,
+                "current": current,
+                "home": home.map(|h| h.display().to_string()),
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => bad_request(&e),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkdirListQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    hidden: Option<u8>,
+}
+
+/// `GET /api/workdir/list?path=...&hidden=0|1` → 列出指定路径下的子目录（用于前端目录选择器）。
+async fn workdir_list(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WorkdirListQuery>,
+) -> Response {
+    let Some(sb) = st.linux() else {
+        return bad_request("Linux 环境尚未就绪");
+    };
+    if !sb.is_native() {
+        return bad_request("只有桌面原生模式支持浏览目录");
+    }
+    let home = sb.home_dir();
+    let target = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match expand_tilde(raw, home.as_deref()) {
+            Ok(p) => p,
+            Err(e) => return bad_request(&e),
+        },
+        None => sb
+            .workspace()
+            .or_else(|| home.clone())
+            .unwrap_or_else(|| std::path::PathBuf::from("/")),
+    };
+    let show_hidden = q.hidden == Some(1);
+    let home_str = home.map(|h| h.display().to_string());
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        if !target.is_dir() {
+            return Err(format!("目录不存在或不是目录: {}", target.display()));
+        }
+        let canon = std::fs::canonicalize(&target).unwrap_or(target);
+        let parent = canon.parent().map(|p| p.display().to_string());
+        let rd = std::fs::read_dir(&canon)
+            .map_err(|e| format!("无法读取目录 {}: {e}", canon.display()))?;
+        let mut dirs: Vec<(String, String)> = Vec::new();
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push((name, path.display().to_string()));
+            }
+        }
+        dirs.sort_by(|a, b| {
+            a.0.to_lowercase()
+                .cmp(&b.0.to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let items: Vec<Value> = dirs
+            .into_iter()
+            .map(|(name, path)| json!({ "name": name, "path": path }))
+            .collect();
+        Ok(json!({
+            "path": canon.display().to_string(),
+            "parent": parent,
+            "home": home_str,
+            "dirs": items,
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => bad_request(&e),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -4408,5 +4567,135 @@ mod tests {
         assert!(body.contains("前半"), "{body}");
         assert!(body.contains("后半"), "{body}");
         assert!(body.contains("data: [DONE]"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn workdir_api_lists_and_switches_directory() {
+        use tower::ServiceExt;
+
+        let root = std::env::temp_dir().join(format!("agent-workdir-{}", uuid::Uuid::now_v7()));
+        let sub_a = root.join("Alpha");
+        let sub_b = root.join("beta");
+        let sub_hidden = root.join(".secret");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::create_dir_all(&sub_hidden).unwrap();
+        std::fs::write(root.join("file.txt"), "hi").unwrap();
+
+        let st = crate::state::AppState::new();
+        st.set_linux(std::sync::Arc::new(crate::linux::LinuxSandbox::native(
+            root.clone(),
+        )));
+        let app = super::router(st.clone());
+
+        // GET /api/workdir
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/workdir")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["configurable"], serde_json::json!(true));
+        assert_eq!(v["current"], serde_json::json!(root.display().to_string()));
+
+        // GET /api/workdir/list (default hides dotfiles)
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/workdir/list")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = v["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Alpha", "beta"]);
+
+        // GET /api/workdir/list?hidden=1 includes dotfiles
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/workdir/list?hidden=1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = v["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&".secret"), "{names:?}");
+
+        // POST /api/workdir switches directory
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/workdir")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({ "path": sub_a.display().to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let canon_a = std::fs::canonicalize(&sub_a).unwrap();
+        assert_eq!(st.linux().unwrap().workspace(), Some(canon_a));
+
+        // Invalid dir returns 400
+        let r = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/workdir")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({ "path": root.join("missing").display().to_string() })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 400);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
