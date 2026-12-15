@@ -27,6 +27,7 @@
   import MachineSheet from "./components/MachineSheet.svelte";
   import ModelSheet from "./components/ModelSheet.svelte";
   import WorkdirSheet from "./components/WorkdirSheet.svelte";
+  import ScheduleSheet from "./components/ScheduleSheet.svelte";
   import Settings from "./components/Settings.svelte";
   import Viewer from "./components/Viewer.svelte";
   import { viewer } from "./lib/viewer.svelte.ts";
@@ -74,6 +75,8 @@
   let machineSheet = $state(false);
   /** 「选择工作目录」面板（仅桌面原生模式显示入口） */
   let workdirSheet = $state(false);
+  /** 「定时任务」面板（侧栏底栏时钟图标点开） */
+  let scheduleSheet = $state(false);
   const shortWorkdir = $derived.by(() => {
     const wd = store.workdir;
     if (!wd) return "";
@@ -567,6 +570,10 @@
     ondelete={deleteSession}
     onrename={renameSession}
     onsettings={() => (settings = true)}
+    onschedules={() => {
+      drawer = false;
+      scheduleSheet = true;
+    }}
     machine={store.machine}
     onmachine={openMachines}
     onmore={loadMoreSessions}
@@ -709,6 +716,16 @@
 {#if machineSheet}<MachineSheet onclose={() => (machineSheet = false)} />{/if}
 
 {#if workdirSheet}<WorkdirSheet onclose={() => (workdirSheet = false)} />{/if}
+
+{#if scheduleSheet}<ScheduleSheet
+    onclose={() => (scheduleSheet = false)}
+    {sessions}
+    currentSessionId={sessionId}
+    onopenSession={(id) => {
+      scheduleSheet = false;
+      switchSession(id);
+    }}
+  />{/if}
 
 {#if settings}<Settings onclose={closeSettings} />{/if}
 

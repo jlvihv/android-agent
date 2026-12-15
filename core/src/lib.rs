@@ -56,6 +56,7 @@ pub(crate) mod reader;
 pub mod remote;
 pub(crate) mod resident;
 pub(crate) mod responses;
+pub(crate) mod schedule;
 pub(crate) mod search;
 pub(crate) mod shizuku;
 pub(crate) mod shizuku_parse;
@@ -901,6 +902,8 @@ impl Core {
         // 后台补一次模型能力判定（models.dev）。库里老配置里的 PDF 能力可能过期，
         // 界面靠它决定要不要显示「文件」入口；目录有磁盘缓存，大多不联网。
         tokio::spawn(refresh_capabilities(self.state.clone()));
+        // 后台定时任务调度循环：按时间唤醒已有会话或新建会话执行。
+        tokio::spawn(schedule::run_loop(self.clone()));
 
         let app = http::router(self.state.clone());
         let st = self.state.clone();

@@ -2375,6 +2375,9 @@ impl LinuxSandbox {
         };
         let mut env = self.job_env(&cwd);
         env.push(("AGENT_RUN_ID".into(), id.clone()));
+        if let Some(sid) = session {
+            env.push(("AGENT_SESSION_ID".into(), sid.to_string()));
+        }
         std::fs::write(status.extra("sh"), script)?;
         std::fs::write(
             status.extra("run"),
@@ -2509,6 +2512,9 @@ impl LinuxSandbox {
                     let _ = std::fs::create_dir_all(tmp);
                 }
             }
+        }
+        if let Some(sid) = session {
+            cmd.env("AGENT_SESSION_ID", sid);
         }
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
@@ -3930,7 +3936,7 @@ mod tests {
 
         let r = sb
             .run(
-                "pwd; echo WORKDIR=$AGENT_WORKDIR; touch 落在这里.txt",
+                "pwd; echo WORKDIR=$AGENT_WORKDIR; echo SID=$AGENT_SESSION_ID; touch 落在这里.txt",
                 Duration::from_secs(10),
                 Some(sid),
             )
@@ -3943,6 +3949,7 @@ mod tests {
         // 设备命令（截图那些）靠它决定东西往哪落：桌面给真路径
         let workdir = lines.next().unwrap().trim_start_matches("WORKDIR=");
         assert_eq!(std::fs::canonicalize(workdir).unwrap(), root);
+        assert_eq!(lines.next().unwrap(), format!("SID={sid}"));
         assert!(t.dir.join("落在这里.txt").is_file());
         assert!(
             !t.dir.join(session_dir_name(sid)).exists(),

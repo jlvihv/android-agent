@@ -251,6 +251,13 @@ fn subcommands() -> Vec<Sub> {
             KILL_BODY,
         ),
         sub(
+            "schedule",
+            ALL,
+            "`agent schedule <list|add|toggle|delete|run>`（定时任务：按时间自动唤醒会话或新建会话执行）",
+            SCHEDULE_HELP,
+            SCHEDULE_BODY,
+        ),
+        sub(
             "debug",
             ALL,
             "",
@@ -686,6 +693,15 @@ const KILL_BODY: &str = r#"    case "${2:-}" in
       exit 1
     fi
     echo "已强杀 $pid""#;
+
+const SCHEDULE_HELP: &str = "  agent schedule list                 查看全部定时任务\n\
+  agent schedule add --name <名> --prompt <内容> (--in <30m> | --at <时间> | --every <30m> | --daily <HH:MM> | --weekly <1,3,5> <HH:MM> | --cron <5段>) [--session <id> | --new-session]\n\
+  agent schedule toggle <id> [on|off] 启用或停用定时任务\n\
+  agent schedule run <id>             立即执行一次定时任务\n\
+  agent schedule delete <id>          删除定时任务";
+
+const SCHEDULE_BODY: &str = r#"    shift || true
+    say "$(post /api/schedule "{\"argv\":$(json_args "$@"),\"session\":\"$(esc "${AGENT_SESSION_ID:-}")\"}")""#;
 
 const DEBUG_BODY: &str = r#"    case "${2:-}" in
       state)    get /api/debug/state | fmt ;;

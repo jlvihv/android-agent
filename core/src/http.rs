@@ -31,6 +31,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health))
         .route("/api/workdir", get(workdir_get).post(workdir_set))
         .route("/api/workdir/list", get(workdir_list))
+        .route("/api/schedules", get(list_schedules).post(create_schedule))
+        .route(
+            "/api/schedules/{id}",
+            post(update_schedule).delete(delete_schedule),
+        )
+        .route("/api/schedules/{id}/toggle", post(toggle_schedule))
+        .route("/api/schedules/{id}/run", post(run_schedule_now))
+        .route("/api/schedule", post(schedule_cli))
         .route("/api/command", post(post_command))
         .route("/api/linux", post(bash_run))
         .route("/api/procs", get(list_procs))
@@ -564,6 +572,91 @@ async fn workdir_list(
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => bad_request(&e),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+    }
+}
+
+async fn list_schedules(State(st): State<Arc<AppState>>) -> Response {
+    match crate::schedule::list_views(&st).await {
+        Ok(schedules) => Json(serde_json::json!({ "schedules": schedules })).into_response(),
+        Err(e) => bad_request(&e),
+    }
+}
+
+async fn create_schedule(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<crate::schedule::ScheduleInput>,
+) -> Response {
+    match crate::schedule::create(&st, body).await {
+        Ok(schedule) => Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response(),
+        Err(e) => bad_request(&e),
+    }
+}
+
+async fn update_schedule(
+    State(st): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<crate::schedule::ScheduleInput>,
+) -> Response {
+    match crate::schedule::update(&st, &id, body).await {
+        Ok(schedule) => Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response(),
+        Err(e) => bad_request(&e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ToggleScheduleBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+async fn toggle_schedule(
+    State(st): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Option<Json<ToggleScheduleBody>>,
+) -> Response {
+    let enabled = body.and_then(|Json(b)| b.enabled);
+    match crate::schedule::toggle(&st, &id, enabled).await {
+        Ok(schedule) => Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response(),
+        Err(e) => bad_request(&e),
+    }
+}
+
+async fn delete_schedule(
+    State(st): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    match crate::schedule::delete(&st, &id).await {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "定时任务不存在" }))).into_response(),
+        Err(e) => bad_request(&e),
+    }
+}
+
+async fn run_schedule_now(
+    State(st): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    match crate::schedule::trigger_now(Core::from(st), &id).await {
+        Ok(schedule) => Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response(),
+        Err(e) => bad_request(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ScheduleCliBody {
+    #[serde(default)]
+    argv: Vec<String>,
+    #[serde(default)]
+    session: Option<String>,
+}
+
+async fn schedule_cli(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<ScheduleCliBody>,
+) -> Response {
+    match crate::schedule::cli_run(Core::from(st), body.argv, body.session).await {
+        Ok(out) => (StatusCode::OK, out).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("错误：{e}")).into_response(),
     }
 }
 
@@ -4697,5 +4790,108 @@ mod tests {
         assert_eq!(r.status().as_u16(), 400);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn schedules_api_crud_and_cli() {
+        use tower::ServiceExt;
+
+        let core = super::Core::new();
+        *core.state.db.write().unwrap() =
+            Some(std::sync::Arc::new(crate::db::Db::in_memory().unwrap()));
+        let sid = {
+            let mut g = core.state.chat.write().await;
+            let id = g.create();
+            g.get_mut(&id).unwrap().title = "测试会话".into();
+            id
+        };
+        let app = super::router(core.state.clone());
+
+        // 创建绑定当前会话的每日定时任务
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/schedules")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "name": "每日汇报",
+                            "prompt": "总结今天的进度",
+                            "kind": "daily",
+                            "spec": "09:00",
+                            "session_mode": "reuse",
+                            "session_id": sid,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let sch_id = v["schedule"]["id"].as_str().unwrap().to_string();
+        assert_eq!(v["schedule"]["session_title"], "测试会话");
+        assert!(v["schedule"]["next_run_ms"].as_u64().is_some());
+
+        // CLI list 能看到刚创建的任务
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/schedule")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({ "argv": ["list"], "session": sid }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let txt = String::from_utf8(
+            axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap().to_vec(),
+        )
+        .unwrap();
+        assert!(txt.contains(&sch_id));
+        assert!(txt.contains("每日汇报"));
+
+        // toggle 关闭再删除
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/schedules/{sch_id}/toggle"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["schedule"]["enabled"], false);
+        assert!(v["schedule"]["next_run_ms"].is_null());
+
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/schedules/{sch_id}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
     }
 }

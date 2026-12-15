@@ -164,6 +164,26 @@ CREATE TABLE IF NOT EXISTS http_cache (
   body       TEXT NOT NULL,
   fetched_at INTEGER NOT NULL
 );
+
+-- 定时任务（唤醒已有会话或新建会话按时执行）
+CREATE TABLE IF NOT EXISTS schedules (
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  prompt       TEXT NOT NULL,
+  kind         TEXT NOT NULL,
+  spec         TEXT NOT NULL,
+  session_mode TEXT NOT NULL,
+  session_id   TEXT,
+  enabled      INTEGER NOT NULL DEFAULT 1,
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL,
+  next_run_ms  INTEGER,
+  last_run_ms  INTEGER,
+  last_status  TEXT,
+  last_error   TEXT,
+  run_count    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_schedules_next ON schedules(enabled, next_run_ms);
 ";
 
 /// 当前在用的 LLM（`llm` 表那一行）。
@@ -212,6 +232,26 @@ pub struct UsageRow {
     pub reasoning: Option<u32>,
     pub finish: Option<String>,
     pub ms: u64,
+}
+
+/// `schedules` 表的一行（定时任务定义与执行状态）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScheduleRow {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub kind: String,
+    pub spec: String,
+    pub session_mode: String,
+    pub session_id: Option<String>,
+    pub enabled: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub next_run_ms: Option<u64>,
+    pub last_run_ms: Option<u64>,
+    pub last_status: Option<String>,
+    pub last_error: Option<String>,
+    pub run_count: u64,
 }
 
 struct Inner {
@@ -1185,6 +1225,97 @@ impl Db {
         })
     }
 
+    fn row_to_schedule(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
+        Ok(ScheduleRow {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            prompt: r.get(2)?,
+            kind: r.get(3)?,
+            spec: r.get(4)?,
+            session_mode: r.get(5)?,
+            session_id: r.get(6)?,
+            enabled: r.get::<_, i64>(7)? != 0,
+            created_at: r.get::<_, i64>(8)?.max(0) as u64,
+            updated_at: r.get::<_, i64>(9)?.max(0) as u64,
+            next_run_ms: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+            last_run_ms: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+            last_status: r.get(12)?,
+            last_error: r.get(13)?,
+            run_count: r.get::<_, i64>(14)?.max(0) as u64,
+        })
+    }
+
+    /// 列出全部定时任务（按创建时间倒序）。
+    pub fn schedules(&self) -> Result<Vec<ScheduleRow>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, name, prompt, kind, spec, session_mode, session_id, enabled,
+                        created_at, updated_at, next_run_ms, last_run_ms, last_status,
+                        last_error, run_count
+                 FROM schedules ORDER BY created_at DESC",
+            )?;
+            let rows = stmt
+                .query_map([], Self::row_to_schedule)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// 按 ID 读取单条定时任务。
+    pub fn get_schedule(&self, id: &str) -> Result<Option<ScheduleRow>> {
+        use rusqlite::OptionalExtension;
+        self.with(|c| {
+            c.query_row(
+                "SELECT id, name, prompt, kind, spec, session_mode, session_id, enabled,
+                        created_at, updated_at, next_run_ms, last_run_ms, last_status,
+                        last_error, run_count
+                 FROM schedules WHERE id = ?1",
+                params![id],
+                Self::row_to_schedule,
+            )
+            .optional()
+        })
+    }
+
+    /// 新增或更新一条定时任务。
+    pub fn put_schedule(&self, s: &ScheduleRow) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO schedules(
+                   id, name, prompt, kind, spec, session_mode, session_id, enabled,
+                   created_at, updated_at, next_run_ms, last_run_ms, last_status,
+                   last_error, run_count
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                params![
+                    s.id,
+                    s.name,
+                    s.prompt,
+                    s.kind,
+                    s.spec,
+                    s.session_mode,
+                    s.session_id,
+                    if s.enabled { 1i64 } else { 0i64 },
+                    s.created_at as i64,
+                    s.updated_at as i64,
+                    s.next_run_ms.map(|v| v as i64),
+                    s.last_run_ms.map(|v| v as i64),
+                    s.last_status,
+                    s.last_error,
+                    s.run_count as i64,
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// 删除一条定时任务，返回是否确实删除了行。
+    pub fn delete_schedule(&self, id: &str) -> Result<bool> {
+        self.with(|c| {
+            let n = c.execute("DELETE FROM schedules WHERE id = ?1", params![id])?;
+            Ok(n > 0)
+        })
+    }
+
     /// 清空全部会话（`/api/reset` 之外的重置用）
     ///
     /// 只清会话：`meta` 里还有 provider 配置和访问凭据，不能跟着没了。
@@ -1327,5 +1458,33 @@ mod tests {
         let back = db.load().unwrap();
         assert_eq!(back.sessions.len(), 2);
         assert!(!back.sessions.iter().any(|s| s.id == victim));
+    }
+
+    #[test]
+    fn schedule_crud_round_trip() {
+        let db = Db::in_memory().unwrap();
+        let row = ScheduleRow {
+            id: "sch_test_1".into(),
+            name: "早报".into(),
+            prompt: "汇报今日日程".into(),
+            kind: "daily".into(),
+            spec: "09:00".into(),
+            session_mode: "reuse".into(),
+            session_id: Some("sid_1".into()),
+            enabled: true,
+            created_at: 1000,
+            updated_at: 1000,
+            next_run_ms: Some(2000),
+            last_run_ms: None,
+            last_status: None,
+            last_error: None,
+            run_count: 0,
+        };
+        db.put_schedule(&row).unwrap();
+        assert_eq!(db.get_schedule("sch_test_1").unwrap(), Some(row.clone()));
+        assert_eq!(db.schedules().unwrap(), vec![row]);
+        assert!(db.delete_schedule("sch_test_1").unwrap());
+        assert!(!db.delete_schedule("sch_test_1").unwrap());
+        assert!(db.schedules().unwrap().is_empty());
     }
 }

@@ -66,6 +66,7 @@
     ondelete,
     onrename,
     onsettings,
+    onschedules,
     /** 宽屏：**并排**的一栏（不是抽屉）。见 lib/wide.svelte.ts */
     pinned = false,
     /**
@@ -103,6 +104,8 @@
     onrename: (id: string, title: string) => void;
     /** 左下角的齿轮 → 设置页 */
     onsettings: () => void;
+    /** 定时任务面板 */
+    onschedules: () => void;
     pinned?: boolean;
     peek?: number | null;
     machine: { name: string; phone: boolean };
@@ -590,7 +593,7 @@
   <div
     class="flex shrink-0 items-center gap-3 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
   >
-    <!-- 左下角 = 设置。图标本身说明用途。 -->
+    <!-- 左下角 = 设置与定时任务。图标本身说明用途。 -->
     <button
       type="button"
       onclick={onsettings}
@@ -599,6 +602,15 @@
       class="grid size-11 shrink-0 place-items-center rounded-full bg-hairline text-muted"
     >
       <Icon name="gear" size={20} />
+    </button>
+    <button
+      type="button"
+      onclick={onschedules}
+      aria-label="定时任务"
+      title="定时任务"
+      class="grid size-11 shrink-0 place-items-center rounded-full bg-hairline text-muted"
+    >
+      <Icon name="clock" size={20} />
     </button>
 
     <!-- 最右边 = 现在连的是哪台机器。整个侧栏就这一处能回答「我在跟谁说话」——

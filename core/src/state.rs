@@ -5,7 +5,7 @@
 //! Rust 只回传指令。所以这里所有跨边界类型都是 JSON 可序列化的。
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -405,6 +405,10 @@ pub struct AppState {
     ///
     /// `None` 也缓存（「这个会话一次都没调用过」）：不然没跑过的会话每次轮询都要查一次库。
     pub usage: Mutex<HashMap<String, Option<UsageStats>>>,
+    /// 定时任务变更唤醒器：增删改启停后立即唤醒后台调度循环重算下次等待时间。
+    pub schedule_notify: Arc<tokio::sync::Notify>,
+    /// 正在执行中的定时任务 ID 集合（防重入去重）。
+    pub schedule_running: Mutex<HashSet<String>>,
 }
 
 impl AppState {
@@ -450,7 +454,14 @@ impl AppState {
             files: RwLock::new(None),
             pending_attachments: Mutex::new(HashMap::new()),
             usage: Mutex::new(HashMap::new()),
+            schedule_notify: Arc::new(tokio::sync::Notify::new()),
+            schedule_running: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// 唤醒后台定时任务调度循环。
+    pub fn notify_schedules(&self) {
+        self.schedule_notify.notify_one();
     }
 
     /// 广播事件。没有订阅者时静默丢弃（这是正常状态，不是错误）。
