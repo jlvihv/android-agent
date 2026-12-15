@@ -3193,9 +3193,8 @@ async fn debug_state(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         },
         // 内存：`rss` 是内核看到的，`inUse` 是业务真在用的。两者差的那一大块
         // 是分配器攥着的碎片（不是泄漏）—— 只看 RSS 会去优化一个不存在的问题。
-        // 单位统一用 MB（留一位小数）。桌面是 musl，`inUse`/`free` 是 `null`
-        // （它没 arena 这层，问不到也不需问）；安卓同是 `null`（scudo 没有 mallinfo2）。
-        // 见 `mem` 模块。
+        // 单位统一用 MB（留一位小数）。glibc（桌面 Linux）上 `inUse`/`free` 都问得到；
+        // macOS / 安卓问不到，给 `null`。见 `mem` 模块。
         "memory": memory_json(),
     }))
 }
@@ -3589,34 +3588,30 @@ fn sse_from_subscription(sub: crate::turn_stream::Subscription) -> Response {
             }
         }
         if let Some(mut rx) = sub.live {
-            loop {
-                match rx.recv().await {
-                    Ok((seq, first)) => {
-                        let mut batch = Vec::new();
-                        if seq >= sub.snapshot_seq
-                            && (sub.include_base || !crate::turn_stream::is_stream_base(&first))
-                        {
-                            batch.push(first);
-                        }
-                        while let Ok((s, v)) = rx.try_recv() {
-                            if s >= sub.snapshot_seq
-                                && (sub.include_base || !crate::turn_stream::is_stream_base(&v))
-                            {
-                                batch.push(v);
-                            }
-                        }
-                        for v in coalesce(batch) {
-                            if out_tx
-                                .send(Ok(SseEvent::default().data(v.to_string())))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
+            // 慢客户端落后（Lagged）或回合结束（Closed）→ 退出循环，
+            // 补 [DONE] 让前端重连或对账
+            while let Ok((seq, first)) = rx.recv().await {
+                let mut batch = Vec::new();
+                if seq >= sub.snapshot_seq
+                    && (sub.include_base || !crate::turn_stream::is_stream_base(&first))
+                {
+                    batch.push(first);
+                }
+                while let Ok((s, v)) = rx.try_recv() {
+                    if s >= sub.snapshot_seq
+                        && (sub.include_base || !crate::turn_stream::is_stream_base(&v))
+                    {
+                        batch.push(v);
                     }
-                    // 慢客户端落后或回合结束：退出循环，补 [DONE] 让前端重连或对账
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) | Err(_) => break,
+                }
+                for v in coalesce(batch) {
+                    if out_tx
+                        .send(Ok(SseEvent::default().data(v.to_string())))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             }
         }

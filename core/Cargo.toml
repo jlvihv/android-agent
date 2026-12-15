@@ -199,6 +199,13 @@ unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 unreachable_pub = "allow"
 
+[lints.cargo]
+# `rust-embed` 只在 release 里用（`assets.rs` 的 `get` / `WebAssets` 是
+# `cfg(not(debug_assertions))`）—— dev / 测试构建里这个依赖看起来「没用到」，
+# cargo 会报 unused dependency。这是设计的（debug 故意从磁盘现读 `web/dist`，
+# 不必每次改前端都重编核心），不是漏接。
+unused_dependencies = "allow"
+
 [lints.clippy]
 dbg_macro = "deny"
 todo = "deny"

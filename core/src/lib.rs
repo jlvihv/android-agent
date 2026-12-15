@@ -66,10 +66,7 @@ pub(crate) mod sse;
 pub mod state;
 pub(crate) mod status;
 pub(crate) mod text;
-/// 把分配器攥着的空闲内存还给内核。**只在安卓上编**：桌面是 musl 静态二进制，
-/// 它本就没 arena 这层（`free` 即 `munmap`），不需要也不该跑这段 ——
-/// 两个调用点（`TurnGuard::drop`、落盘定时器）也跟着一起不编进去。见 `trim` 的文件头。
-#[cfg(target_os = "android")]
+/// 把分配器攥着的空闲内存还给内核（glibc 的 `malloc_trim` / 安卓的 `mallopt`）。
 pub(crate) mod trim;
 pub mod tunnel;
 pub(crate) mod turn_stream;
@@ -951,19 +948,12 @@ impl Core {
                 // （`agent::TurnGuard::drop`），两处一起覆盖了「内存刚变成垃圾」
                 // 的两个时刻；别的时候没有这种内存可还，定时去碰堆只是白付代价。
                 //
-                // **只在安卓上编**：桌面是 musl 静态二进制，`free` 即 `munmap`，
-                // 没有可还的东西。见 `trim` 的文件头。
-                //
                 // 不等它：这里是落盘定时器，没东西依赖「还完了」，`release_soon`
-                // 自己会丢给阻塞池（`mallopt` 要拿 scudo 的全局锁，不能坐 worker 上）。
-                #[cfg(target_os = "android")]
+                // 自己会先看账（可还的不到 2 MB 就不折腾）、再丢给阻塞池
+                // （`malloc_trim` / `mallopt` 要拿分配器的锁，不能坐 worker 上）。
                 if n > 0 {
                     tracing::debug!("{n} 个会话的消息已移出内存");
                     trim::release_soon();
-                }
-                #[cfg(not(target_os = "android"))]
-                if n > 0 {
-                    tracing::debug!("{n} 个会话的消息已移出内存");
                 }
             }
         });

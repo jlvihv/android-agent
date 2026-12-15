@@ -18,7 +18,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="$ROOT/core/target/x86_64-unknown-linux-musl/release/agent-dev"
+BIN="$ROOT/core/target/release/agent-dev"
 LABEL=dev.vihv.android-agent
 PLIST_SRC="$ROOT/scripts/launchd/$LABEL.plist"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"

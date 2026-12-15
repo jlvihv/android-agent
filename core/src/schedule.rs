@@ -964,9 +964,8 @@ async fn tick_once(core: &Core) -> Duration {
         let _ = db.put_schedule(&row);
 
         let core_bg = core.clone();
-        let id = row.id.clone();
         tokio::spawn(async move {
-            execute_schedule(core_bg, id).await;
+            execute_schedule(core_bg, row.id).await;
         });
     }
 
