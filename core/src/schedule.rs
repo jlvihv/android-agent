@@ -126,7 +126,14 @@ fn unix_secs_to_local(secs: i64) -> Option<LocalParts> {
     })
 }
 
-fn local_to_unix_secs(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<i64> {
+fn local_to_unix_secs(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+) -> Option<i64> {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_year = year - 1900;
     tm.tm_mon = month as i32 - 1;
@@ -135,7 +142,7 @@ fn local_to_unix_secs(year: i32, month: u32, day: u32, hour: u32, min: u32, sec:
     tm.tm_min = min as i32;
     tm.tm_sec = sec as i32;
     tm.tm_isdst = -1; // 让系统自动判断夏令时
-    // SAFETY: `tm` is a valid initialized `libc::tm` struct.
+                      // SAFETY: `tm` is a valid initialized `libc::tm` struct.
     let t = unsafe { libc::mktime(&mut tm) };
     if t == -1 {
         return None;
@@ -149,7 +156,11 @@ fn days_in_month(year: i32, month: u32) -> u32 {
         4 | 6 | 9 | 11 => 30,
         2 => {
             let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-            if leap { 29 } else { 28 }
+            if leap {
+                29
+            } else {
+                28
+            }
         }
         _ => 30,
     }
@@ -161,12 +172,8 @@ fn parse_hhmm(s: &str) -> Result<(u32, u32), String> {
     let (h, m) = s
         .split_once(':')
         .ok_or_else(|| format!("时间格式应为 HH:MM，收到：{s}"))?;
-    let hour: u32 = h
-        .parse()
-        .map_err(|_| format!("小时无效：{h}"))?;
-    let min: u32 = m
-        .parse()
-        .map_err(|_| format!("分钟无效：{m}"))?;
+    let hour: u32 = h.parse().map_err(|_| format!("小时无效：{h}"))?;
+    let min: u32 = m.parse().map_err(|_| format!("分钟无效：{m}"))?;
     if hour > 23 || min > 59 {
         return Err(format!("时间超出范围（00:00–23:59）：{s}"));
     }
@@ -213,7 +220,11 @@ pub fn parse_once_ms(spec: &str, now: u64) -> Result<u64, String> {
     // 纯数字：视为 Unix 毫秒（10 位视为秒并转毫秒）
     if s.chars().all(|c| c.is_ascii_digit()) {
         let v: u64 = s.parse().map_err(|_| format!("时间戳无效：{s}"))?;
-        let ms = if v < 10_000_000_000 { v.saturating_mul(1000) } else { v };
+        let ms = if v < 10_000_000_000 {
+            v.saturating_mul(1000)
+        } else {
+            v
+        };
         return Ok(ms);
     }
     // 仅 HH:MM：取今天该时刻，若已过则取明天
@@ -323,7 +334,12 @@ struct CronExpr {
     dow_wild: bool,
 }
 
-fn parse_cron_field(field: &str, min_v: u32, max_v: u32, is_dow: bool) -> Result<(u64, bool), String> {
+fn parse_cron_field(
+    field: &str,
+    min_v: u32,
+    max_v: u32,
+    is_dow: bool,
+) -> Result<(u64, bool), String> {
     let field = field.trim();
     if field.is_empty() {
         return Err("cron 字段不能为空".into());
@@ -332,9 +348,7 @@ fn parse_cron_field(field: &str, min_v: u32, max_v: u32, is_dow: bool) -> Result
     let mut mask = 0u64;
     for part in field.split(',') {
         let (range_part, step) = if let Some((r, st)) = part.split_once('/') {
-            let s: u32 = st
-                .parse()
-                .map_err(|_| format!("cron 步长无效：{part}"))?;
+            let s: u32 = st.parse().map_err(|_| format!("cron 步长无效：{part}"))?;
             if s == 0 {
                 return Err(format!("cron 步长不能为 0：{part}"));
             }
@@ -345,8 +359,12 @@ fn parse_cron_field(field: &str, min_v: u32, max_v: u32, is_dow: bool) -> Result
         let (start, end) = if range_part == "*" {
             (min_v, max_v)
         } else if let Some((a, b)) = range_part.split_once('-') {
-            let sa: u32 = a.parse().map_err(|_| format!("cron 范围起点无效：{part}"))?;
-            let sb: u32 = b.parse().map_err(|_| format!("cron 范围终点无效：{part}"))?;
+            let sa: u32 = a
+                .parse()
+                .map_err(|_| format!("cron 范围起点无效：{part}"))?;
+            let sb: u32 = b
+                .parse()
+                .map_err(|_| format!("cron 范围终点无效：{part}"))?;
             (sa, sb)
         } else {
             let v: u32 = range_part
@@ -682,9 +700,7 @@ async fn validate_input(
         }
         "new" => None,
         other => {
-            return Err(format!(
-                "不支持的会话模式：{other}（支持 reuse / new）"
-            ));
+            return Err(format!("不支持的会话模式：{other}（支持 reuse / new）"));
         }
     };
 
@@ -742,11 +758,7 @@ pub async fn create(st: &AppState, input: ScheduleInput) -> Result<ScheduleView,
     Ok(to_view(st, row).await)
 }
 
-pub async fn update(
-    st: &AppState,
-    id: &str,
-    input: ScheduleInput,
-) -> Result<ScheduleView, String> {
+pub async fn update(st: &AppState, id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
     let db = st.db().ok_or_else(|| "数据库未就绪".to_string())?;
     let mut existing = db
         .get_schedule(id)
@@ -891,21 +903,19 @@ async fn tick_once(core: &Core) -> Duration {
         // 补算缺失的 next_run_ms
         let due = match row.next_run_ms {
             Some(t) => t,
-            None => {
-                match compute_next_run(&row.kind, &row.spec, now) {
-                    Ok(Some(t)) => {
-                        row.next_run_ms = Some(t);
-                        let _ = db.put_schedule(&row);
-                        t
-                    }
-                    _ => {
-                        row.enabled = false;
-                        row.next_run_ms = None;
-                        let _ = db.put_schedule(&row);
-                        continue;
-                    }
+            None => match compute_next_run(&row.kind, &row.spec, now) {
+                Ok(Some(t)) => {
+                    row.next_run_ms = Some(t);
+                    let _ = db.put_schedule(&row);
+                    t
                 }
-            }
+                _ => {
+                    row.enabled = false;
+                    row.next_run_ms = None;
+                    let _ = db.put_schedule(&row);
+                    continue;
+                }
+            },
         };
 
         if due > now {
@@ -924,7 +934,10 @@ async fn tick_once(core: &Core) -> Duration {
             row.last_error = Some("已错过触发时间（超过 15 分钟）".to_string());
             row.updated_at = now;
             let _ = db.put_schedule(&row);
-            st.log("warn", format!("定时任务 [{}] 已错过触发时间，自动停用", row.name));
+            st.log(
+                "warn",
+                format!("定时任务 [{}] 已错过触发时间，自动停用", row.name),
+            );
             continue;
         }
 
@@ -1004,7 +1017,10 @@ async fn execute_schedule(core: Core, id: String) {
             return;
         };
         if !g.insert(id.clone()) {
-            st.log("info", format!("定时任务 {id} 上一次尚未结束，跳过本次触发"));
+            st.log(
+                "info",
+                format!("定时任务 {id} 上一次尚未结束，跳过本次触发"),
+            );
             return;
         }
     }
@@ -1048,27 +1064,13 @@ async fn execute_schedule(core: Core, id: String) {
 
     if row.session_mode == "reuse" {
         let Some(sid) = row.session_id.clone().filter(|s| !s.is_empty()) else {
-            update_status(
-                &st,
-                &id,
-                "error",
-                Some("未绑定目标会话".into()),
-                true,
-                true,
-            );
+            update_status(&st, &id, "error", Some("未绑定目标会话".into()), true, true);
             return;
         };
 
         let exists = st.chat.read().await.get(&sid).is_some();
         if !exists {
-            update_status(
-                &st,
-                &id,
-                "error",
-                Some("目标会话已删除".into()),
-                true,
-                true,
-            );
+            update_status(&st, &id, "error", Some("目标会话已删除".into()), true, true);
             st.log(
                 "warn",
                 format!("定时任务 [{}] 目标会话 {sid} 已删除，已自动停用", row.name),
@@ -1090,20 +1092,10 @@ async fn execute_schedule(core: Core, id: String) {
 
         if let Some(turn) = st.begin_turn(&sid) {
             update_status(&st, &id, "running", None, true, false);
-            st.log(
-                "info",
-                format!("定时任务 [{}] 唤醒会话 {sid}", row.name),
-            );
+            st.log("info", format!("定时任务 [{}] 唤醒会话 {sid}", row.name));
             match agent::run_turn(&core, &provider, &wake_text, vec![], &sid, turn).await {
                 Ok(()) => update_status(&st, &id, "ok", None, false, false),
-                Err(e) => update_status(
-                    &st,
-                    &id,
-                    "error",
-                    Some(e.to_string()),
-                    false,
-                    false,
-                ),
+                Err(e) => update_status(&st, &id, "error", Some(e.to_string()), false, false),
             }
         } else {
             // 会话正忙：排入该会话的消息队列，当前回合结束后自动接力执行
@@ -1119,7 +1111,10 @@ async fn execute_schedule(core: Core, id: String) {
                     update_status(&st, &id, "queued", None, true, false);
                     st.log(
                         "info",
-                        format!("定时任务 [{}] 目标会话 {sid} 正忙，已排入会话队列", row.name),
+                        format!(
+                            "定时任务 [{}] 目标会话 {sid} 正忙，已排入会话队列",
+                            row.name
+                        ),
                     );
                 }
                 Err(_) => {
@@ -1158,20 +1153,10 @@ async fn execute_schedule(core: Core, id: String) {
             return;
         };
         update_status(&st, &id, "running", None, true, false);
-        st.log(
-            "info",
-            format!("定时任务 [{}] 新建会话 {sid}", row.name),
-        );
+        st.log("info", format!("定时任务 [{}] 新建会话 {sid}", row.name));
         match agent::run_turn(&core, &provider, &wake_text, vec![], &sid, turn).await {
             Ok(()) => update_status(&st, &id, "ok", None, false, false),
-            Err(e) => update_status(
-                &st,
-                &id,
-                "error",
-                Some(e.to_string()),
-                false,
-                false,
-            ),
+            Err(e) => update_status(&st, &id, "error", Some(e.to_string()), false, false),
         }
     }
 }
@@ -1272,7 +1257,9 @@ pub async fn cli_run(
                         let dur = argv.get(i).ok_or("--in 缺少时长，如 30m")?;
                         let secs = parse_interval_secs(dur)?;
                         kind = "once".into();
-                        spec = now_ms().saturating_add(secs.saturating_mul(1000)).to_string();
+                        spec = now_ms()
+                            .saturating_add(secs.saturating_mul(1000))
+                            .to_string();
                     }
                     "--at" => {
                         i += 1;
@@ -1361,10 +1348,7 @@ pub async fn cli_run(
                 .map(format_local_ms)
                 .unwrap_or_else(|| "-".into());
             let mode_str = if view.session_mode == "reuse" {
-                format!(
-                    "唤醒会话 {}",
-                    view.session_id.as_deref().unwrap_or("")
-                )
+                format!("唤醒会话 {}", view.session_id.as_deref().unwrap_or(""))
             } else {
                 "每次新建会话".into()
             };
@@ -1374,7 +1358,9 @@ pub async fn cli_run(
             ))
         }
         "toggle" => {
-            let id = argv.get(1).ok_or("用法：agent schedule toggle <id> [on|off]")?;
+            let id = argv
+                .get(1)
+                .ok_or("用法：agent schedule toggle <id> [on|off]")?;
             let state = match argv.get(2).map(String::as_str) {
                 Some("on" | "enable" | "1" | "true") => Some(true),
                 Some("off" | "disable" | "0" | "false") => Some(false),
@@ -1382,7 +1368,11 @@ pub async fn cli_run(
                 Some(other) => return Err(format!("无效状态：{other}（请用 on 或 off）")),
             };
             let view = toggle(st, id, state).await?;
-            let status = if view.enabled { "已启用" } else { "已停用" };
+            let status = if view.enabled {
+                "已启用"
+            } else {
+                "已停用"
+            };
             Ok(format!("{status}定时任务 {} [{}]", view.id, view.name))
         }
         "delete" | "rm" => {
@@ -1436,14 +1426,18 @@ mod tests {
     #[test]
     fn cron_five_field_expression_finds_next_slot() {
         let now = now_ms();
-        let next = compute_next_run("cron", "*/15 * * * *", now).unwrap().unwrap();
+        let next = compute_next_run("cron", "*/15 * * * *", now)
+            .unwrap()
+            .unwrap();
         assert!(next > now);
         assert!(next - now <= 16 * 60 * 1000);
         let p = unix_secs_to_local((next / 1000) as i64).unwrap();
         assert_eq!(p.min % 15, 0);
 
         // 仅工作日 09:00
-        let wd_next = compute_next_run("cron", "0 9 * * 1-5", now).unwrap().unwrap();
+        let wd_next = compute_next_run("cron", "0 9 * * 1-5", now)
+            .unwrap()
+            .unwrap();
         assert!(wd_next > now);
         let p2 = unix_secs_to_local((wd_next / 1000) as i64).unwrap();
         assert!((1..=5).contains(&p2.weekday));

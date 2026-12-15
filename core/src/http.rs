@@ -587,7 +587,9 @@ async fn create_schedule(
     Json(body): Json<crate::schedule::ScheduleInput>,
 ) -> Response {
     match crate::schedule::create(&st, body).await {
-        Ok(schedule) => Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response(),
+        Ok(schedule) => {
+            Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response()
+        }
         Err(e) => bad_request(&e),
     }
 }
@@ -598,7 +600,9 @@ async fn update_schedule(
     Json(body): Json<crate::schedule::ScheduleInput>,
 ) -> Response {
     match crate::schedule::update(&st, &id, body).await {
-        Ok(schedule) => Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response(),
+        Ok(schedule) => {
+            Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response()
+        }
         Err(e) => bad_request(&e),
     }
 }
@@ -616,7 +620,9 @@ async fn toggle_schedule(
 ) -> Response {
     let enabled = body.and_then(|Json(b)| b.enabled);
     match crate::schedule::toggle(&st, &id, enabled).await {
-        Ok(schedule) => Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response(),
+        Ok(schedule) => {
+            Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response()
+        }
         Err(e) => bad_request(&e),
     }
 }
@@ -627,7 +633,11 @@ async fn delete_schedule(
 ) -> Response {
     match crate::schedule::delete(&st, &id).await {
         Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "定时任务不存在" }))).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "定时任务不存在" })),
+        )
+            .into_response(),
         Err(e) => bad_request(&e),
     }
 }
@@ -637,7 +647,9 @@ async fn run_schedule_now(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
     match crate::schedule::trigger_now(Core::from(st), &id).await {
-        Ok(schedule) => Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response(),
+        Ok(schedule) => {
+            Json(serde_json::json!({ "ok": true, "schedule": schedule })).into_response()
+        }
         Err(e) => bad_request(&e),
     }
 }
@@ -2134,7 +2146,8 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<ChatBody>) -> Re
             let sub = turn.stream.subscribe(false);
             tokio::spawn(async move {
                 // `run_turn` 的 TurnGuard 负责 end_turn，并在结束前关闭 `turn.stream`
-                let _ = crate::agent::run_turn(&core, &p, &body.text, attachments, &sid, turn).await;
+                let _ =
+                    crate::agent::run_turn(&core, &p, &body.text, attachments, &sid, turn).await;
             });
             sse_from_subscription(sub)
         }
@@ -4854,7 +4867,10 @@ mod tests {
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
         let txt = String::from_utf8(
-            axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap().to_vec(),
+            axum::body::to_bytes(r.into_body(), 1 << 16)
+                .await
+                .unwrap()
+                .to_vec(),
         )
         .unwrap();
         assert!(txt.contains(&sch_id));
@@ -4874,10 +4890,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
-        let v: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap(),
-        )
-        .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap())
+                .unwrap();
         assert_eq!(v["schedule"]["enabled"], false);
         assert!(v["schedule"]["next_run_ms"].is_null());
 

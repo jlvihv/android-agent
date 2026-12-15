@@ -351,10 +351,9 @@
     busyId = it.id;
     error = "";
     try {
-      const r = await fetch(
-        `/api/schedules/${encodeURIComponent(it.id)}/run`,
-        { method: "POST" },
-      );
+      const r = await fetch(`/api/schedules/${encodeURIComponent(it.id)}/run`, {
+        method: "POST",
+      });
       const data = (await r.json().catch(() => null)) as {
         ok?: boolean;
         error?: string;
@@ -402,7 +401,15 @@
   );
 </script>
 
-<Sheet title={editing ? (editing === "new" ? "新建定时任务" : "编辑定时任务") : "定时任务"} hug {onclose}>
+<Sheet
+  title={editing
+    ? editing === "new"
+      ? "新建定时任务"
+      : "编辑定时任务"
+    : "定时任务"}
+  hug
+  {onclose}
+>
   {#if error}
     <p class="mb-2.5 px-1 text-code text-bad">{error}</p>
   {/if}
@@ -411,7 +418,9 @@
     <!-- 顶部操作栏 -->
     <div class="mb-3 flex items-center justify-between gap-2">
       <span class="px-1 text-code text-muted">
-        {items.length ? `共 ${items.length} 个定时任务` : "按时间自动唤醒会话执行"}
+        {items.length
+          ? `共 ${items.length} 个定时任务`
+          : "按时间自动唤醒会话执行"}
       </span>
       <button
         type="button"
@@ -426,7 +435,9 @@
     <!-- 任务列表 -->
     <div class="max-h-[54dvh] space-y-2.5 overflow-y-auto overscroll-contain">
       {#if loading && items.length === 0}
-        <p class="rounded-2xl bg-surface px-4 py-8 text-center text-code text-faint">
+        <p
+          class="rounded-2xl bg-surface px-4 py-8 text-center text-code text-faint"
+        >
           载入中…
         </p>
       {:else if items.length === 0}
@@ -516,7 +527,9 @@
               <p class="mt-1.5 text-meta text-bad">{it.last_error}</p>
             {/if}
 
-            <div class="mt-2.5 flex items-center gap-2 border-t border-ink pt-2.5">
+            <div
+              class="mt-2.5 flex items-center gap-2 border-t border-ink pt-2.5"
+            >
               <button
                 type="button"
                 disabled={busyId === it.id || it.running}
@@ -556,7 +569,8 @@
       class="max-h-[62dvh] space-y-3 overflow-y-auto overscroll-contain pr-0.5"
     >
       <div class="rounded-2xl bg-surface p-3.5">
-        <label class="block text-meta text-muted" for="sch-name">任务名称</label>
+        <label class="block text-meta text-muted" for="sch-name">任务名称</label
+        >
         <input
           id="sch-name"
           type="text"
@@ -585,7 +599,8 @@
             <button
               type="button"
               onclick={() => (kind = opt.id)}
-              class="rounded-full px-3 py-1 text-meta font-medium {kind === opt.id
+              class="rounded-full px-3 py-1 text-meta font-medium {kind ===
+              opt.id
                 ? 'bg-active text-fg'
                 : 'bg-control text-muted'}"
             >

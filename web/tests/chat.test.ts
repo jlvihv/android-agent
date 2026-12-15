@@ -262,7 +262,9 @@ describe("远端会话自动附着流（/api/session/stream）", () => {
               c.enqueue(
                 enc.encode('data: {"type":"start","messageId":"m1"}\n\n'),
               );
-              c.enqueue(enc.encode('data: {"type":"text-start","id":"t1"}\n\n'));
+              c.enqueue(
+                enc.encode('data: {"type":"text-start","id":"t1"}\n\n'),
+              );
               c.enqueue(
                 enc.encode(
                   'data: {"type":"text-delta","id":"t1","delta":"流式续接"}\n\n',
@@ -294,7 +296,9 @@ describe("远端会话自动附着流（/api/session/stream）", () => {
             {
               id: "a1",
               role: "assistant",
-              parts: [{ type: "text", id: "t0", text: busy ? "旧步" : "流式续接" }],
+              parts: [
+                { type: "text", id: "t0", text: busy ? "旧步" : "流式续接" },
+              ],
               done: true,
             },
           ],

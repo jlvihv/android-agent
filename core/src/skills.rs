@@ -249,7 +249,8 @@ mod tests {
 
     #[test]
     fn scan_follows_symlinked_skill_directories() {
-        let base = std::env::temp_dir().join(format!("agent-skills-symlink-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("agent-skills-symlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let skills_root = base.join("skills");
         let real_skill = base.join("external/demo-skill");
@@ -266,7 +267,10 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "demo-skill");
         assert_eq!(found[0].dir, "demo-skill");
-        assert_eq!(found[0].path, "/Users/test/.agents/skills/demo-skill/SKILL.md");
+        assert_eq!(
+            found[0].path,
+            "/Users/test/.agents/skills/demo-skill/SKILL.md"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
