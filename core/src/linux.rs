@@ -1276,6 +1276,14 @@ fn native_cli_dir() -> PathBuf {
     crate::desktop::data_root().join("bin")
 }
 
+/// 当前用户的家目录（`HOME` 非空时）。
+fn home_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+}
+
 /// 桌面用哪个 bash：**PATH 里的第一个**，没有再退回 `/bin/bash`。
 ///
 /// 不能写死 `/bin/bash`：macOS 上那是 2007 年的 bash 3.2（GPLv3 之前的最后
@@ -1640,7 +1648,15 @@ impl LinuxSandbox {
     fn prepare_proot(cfg: &SandboxConfig) -> anyhow::Result<()> {
         let rootfs = &cfg.rootfs;
 
-        for d in ["root", "tmp", "var/tmp", "workspace", "sdcard"] {
+        for d in [
+            "root",
+            "root/.agents/tmp",
+            "root/.agents/skills",
+            "tmp",
+            "var/tmp",
+            "workspace",
+            "sdcard",
+        ] {
             std::fs::create_dir_all(rootfs.join(d))?;
         }
 
@@ -1717,6 +1733,9 @@ impl LinuxSandbox {
         } else {
             tracing::warn!("这台机器没有 setsid 也没有 /usr/bin/perl：`setsid … &` 会是 not found");
         }
+        if let Some(home) = home_dir() {
+            let _ = std::fs::create_dir_all(home.join(".agents/tmp"));
+        }
         tracing::debug!("桌面 agent 命令: {}", dir.join("agent").display());
         Ok(())
     }
@@ -1755,20 +1774,19 @@ impl LinuxSandbox {
 
     /// skill 放在哪：(磁盘上的目录, 模型看到的同一个目录)。见 `skills` 模块。
     ///
-    /// 沙箱里是 `/workspace/skills`（挂了存储就是手机内部存储的 Agent 文件夹，用户在
-    /// 文件管理器里看得到）；桌面下 workspace 是用户的项目，skill 不该跟着项目走，
-    /// 放我们自己的数据目录（路径就是宿主路径本身）。
+    /// 统一用所有 agent 共用的 `~/.agents/skills/`：
+    /// - 桌面：`<HOME>/.agents/skills`（取不到 HOME 时退回数据目录）；
+    /// - 沙箱：`HOME` 是 `/root`，对应 `<rootfs>/root/.agents/skills` 与 `/root/.agents/skills`。
     pub fn skills_dir(&self) -> (PathBuf, String) {
         match &self.mode {
-            Mode::Proot(cfg) => {
-                let ws = cfg
-                    .workspace
-                    .clone()
-                    .unwrap_or_else(|| cfg.rootfs.join(WORKSPACE.trim_start_matches('/')));
-                (ws.join("skills"), format!("{WORKSPACE}/skills"))
-            }
+            Mode::Proot(cfg) => (
+                cfg.rootfs.join("root/.agents/skills"),
+                "/root/.agents/skills".into(),
+            ),
             Mode::Native { .. } => {
-                let p = crate::desktop::data_root().join("skills");
+                let p = home_dir()
+                    .map(|h| h.join(".agents/skills"))
+                    .unwrap_or_else(|| crate::desktop::data_root().join("skills"));
                 let g = p.display().to_string();
                 (p, g)
             }
@@ -2740,6 +2758,17 @@ impl LinuxSandbox {
         // 先在沙箱的视角里归一化，再决定落到哪个宿主目录
         let abs = if guest.starts_with('/') {
             PathBuf::from(guest)
+        } else if guest == "~" || guest.starts_with("~/") {
+            let home = match &self.mode {
+                Mode::Proot(_) => PathBuf::from("/root"),
+                Mode::Native { .. } => {
+                    home_dir().ok_or_else(|| anyhow::anyhow!("无法展开 ~：未设置 HOME"))?
+                }
+            };
+            match guest.strip_prefix("~/") {
+                Some(rest) if !rest.is_empty() => home.join(rest),
+                _ => home,
+            }
         } else {
             Path::new(WORKSPACE).join(guest)
         };
@@ -3883,5 +3912,41 @@ mod tests {
         assert_eq!(sb.session_cwd(Some(sid)), WORKSPACE);
 
         let _ = std::fs::remove_dir_all(&t.dir);
+    }
+
+    #[test]
+    fn tilde_paths_and_skills_dir_use_agents_dir() {
+        let t = TempRoot::new("agentsdir");
+        let proot = t.sandbox();
+        assert_eq!(
+            proot.resolve_path("~/.agents/tmp/a.txt").unwrap(),
+            t.dir.join("root/.agents/tmp/a.txt")
+        );
+        assert_eq!(
+            proot.resolve_new_path("~/.agents/tmp/new.txt").unwrap(),
+            t.dir.join("root/.agents/tmp/new.txt")
+        );
+        assert_eq!(
+            proot.skills_dir(),
+            (
+                t.dir.join("root/.agents/skills"),
+                "/root/.agents/skills".to_string()
+            )
+        );
+
+        let native = LinuxSandbox::native(t.dir.clone());
+        if let Some(home) = home_dir() {
+            assert_eq!(
+                native.resolve_path("~/.agents/tmp/a.txt").unwrap(),
+                home.join(".agents/tmp/a.txt")
+            );
+            assert_eq!(
+                native.skills_dir(),
+                (
+                    home.join(".agents/skills"),
+                    home.join(".agents/skills").display().to_string()
+                )
+            );
+        }
     }
 }

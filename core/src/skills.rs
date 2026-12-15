@@ -19,10 +19,9 @@
 //! 变了的话 `ensure_system_prompt` 会把新版本追加进老会话，下一轮全价一次。所以索引
 //! 要**短**、要**稳**（按目录名排序，同样的目录永远拼出同样的字节）。
 //!
-//! 放在哪：手机上是 `/workspace/skills`（挂了存储就是内部存储的 Agent 文件夹，用户在
-//! 文件管理器里看得到、能自己往里放），电脑上是我们的数据目录下的 `skills`。见
-//! `LinuxSandbox::skills_dir`。装一个 skill 就是往里放一个目录（模型用 bash 就能
-//! `git clone`）。
+//! 放在哪：统一用所有 agent 共用的 `~/.agents/skills/`（桌面是 `<HOME>/.agents/skills`，
+//! 手机沙箱里 `HOME=/root` 对应 `/root/.agents/skills`）。见 `LinuxSandbox::skills_dir`。
+//! 装一个 skill 就是往里放一个目录或指向目录的符号链接（模型用 bash 就能 `git clone`）。
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -70,7 +69,8 @@ pub fn scan(host: &Path, guest: &str) -> Vec<Skill> {
     };
     let mut dirs: Vec<String> = rd
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // 用 path().is_dir() 而不是 file_type().is_dir()：~/.agents/skills/ 里常见符号链接目录
+        .filter(|e| e.path().is_dir())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| !n.starts_with('.'))
         .collect();
@@ -162,7 +162,7 @@ description: <一句话写清「什么时候该用它」>
 ## 安装别人写好的
 
 - 仓库本身就是一个 skill（根目录有 SKILL.md）：`git clone <地址> {dir}/<名字>`
-- 仓库里有好几个 skill（常见是 `skills/<名字>/SKILL.md`）：先 clone 到 /tmp，再把要的
+- 仓库里有好几个 skill（常见是 `skills/<名字>/SKILL.md`）：先 clone 到 ~/.agents/tmp/，再把要的
   那几个目录拷进 `{dir}/`
 - **原样拷进来，不要改它的文件**（frontmatter 里多出来的字段比如 license 不碍事，
   只认 name / description）；用户要你改才改
@@ -241,4 +241,33 @@ fn unquote(s: &str) -> &str {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_follows_symlinked_skill_directories() {
+        let base = std::env::temp_dir().join(format!("agent-skills-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let skills_root = base.join("skills");
+        let real_skill = base.join("external/demo-skill");
+        std::fs::create_dir_all(&skills_root).unwrap();
+        std::fs::create_dir_all(&real_skill).unwrap();
+        std::fs::write(
+            real_skill.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: 示例技能\n---\n正文\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real_skill, skills_root.join("demo-skill")).unwrap();
+
+        let found = scan(&skills_root, "/Users/test/.agents/skills");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "demo-skill");
+        assert_eq!(found[0].dir, "demo-skill");
+        assert_eq!(found[0].path, "/Users/test/.agents/skills/demo-skill/SKILL.md");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

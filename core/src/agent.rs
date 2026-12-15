@@ -3254,16 +3254,16 @@ fn timeout_hint(timeout: std::time::Duration, explicit: bool) -> String {
     } else {
         format!(
             "[{secs:.0}s 超时被终止，上面的输出可能不全（没给 timeout，用的是默认值）。长任务重跑时显式给 timeout（秒，上限 86400）；\
-             要一直跑的服务用 `setsid … > /tmp/x.log 2>&1 &` 放后台——注意刚被杀的那条连同它起的东西一起死了，要在改过的写法下重新起]"
+             要一直跑的服务用 `setsid … > ~/.agents/tmp/x.log 2>&1 &` 放后台——注意刚被杀的那条连同它起的东西一起死了，要在改过的写法下重新起]"
         )
     }
 }
 
 /// 相对路径按会话目录展开（`bash` 的 cwd 就是它）。
 ///
-/// 绝对路径原样返回 —— `resolve_path` 认得 `/workspace/…`、`/sdcard/…`、`/root/…`。
+/// 绝对路径和 `~` / `~/…` 原样返回 —— `resolve_path` 认得 `/workspace/…`、`/sdcard/…`、`/root/…` 和 `~/…`。
 fn in_cwd(path: &str, cwd: &str) -> String {
-    if path.starts_with('/') {
+    if path.starts_with('/') || path == "~" || path.starts_with("~/") {
         path.to_string()
     } else {
         format!("{}/{}", cwd.trim_end_matches('/'), path)
