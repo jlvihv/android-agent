@@ -1825,7 +1825,6 @@ pub async fn run_turn(
     attachments: Vec<Attachment>,
     sid: &str,
     turn: std::sync::Arc<crate::state::Turn>,
-    tx: mpsc::Sender<Value>,
 ) -> anyhow::Result<()> {
     run_turn_with(
         core,
@@ -1833,7 +1832,6 @@ pub async fn run_turn(
         vec![(user_text.to_string(), attachments)],
         sid,
         turn,
-        tx,
     )
     .await
 }
@@ -1849,9 +1847,9 @@ async fn run_turn_with(
     msgs: Vec<(String, Vec<Attachment>)>,
     sid: &str,
     turn: std::sync::Arc<crate::state::Turn>,
-    tx: mpsc::Sender<Value>,
 ) -> anyhow::Result<()> {
-    let res = turn_once(core, provider, msgs, sid, turn, tx).await;
+    let stream = turn.stream.clone();
+    let res = turn_once(core, provider, msgs, sid, turn).await;
     if let Err(e) = &res {
         core.state.set_turn_error(sid, format!("{e:#}"));
     }
@@ -1866,9 +1864,14 @@ async fn run_turn_with(
     // 出错时**不**接着跑：接着跑只会把队列一条条烧掉（key 失效、限流都一样）。
     // 那几条留在队列里（界面上还是「排队中」，能撤），下一次发消息时按原来的顺序
     // 先走（见 `http::chat`）。
+    //
+    // 顺序关键：先 `continue_with_queued`（同步 `begin_turn` 占好下一回合），再
+    // `stream.close()` 发出本回合的 `[DONE]` —— 这样旧流客户端收到 `[DONE]` 立刻
+    // 调 `/api/session` 时，一定已经看到下一回合的 `busy: true` 并无缝附着上去。
     if res.is_ok() {
         continue_with_queued(core, provider, sid);
     }
+    stream.close();
     res
 }
 
@@ -1882,7 +1885,6 @@ async fn turn_once(
     msgs: Vec<(String, Vec<Attachment>)>,
     sid: &str,
     turn: std::sync::Arc<crate::state::Turn>,
-    tx: mpsc::Sender<Value>,
 ) -> anyhow::Result<()> {
     let _guard = TurnGuard(core.clone(), sid.to_string());
     // 系统提示词可能被 /api/debug/system-prompt 覆盖过，所以不能直接用常量。
@@ -1890,13 +1892,25 @@ async fn turn_once(
     let system_prompt = core.state.system_prompt();
     // 不活跃的会话消息不在内存里，先从库里读回来（回合进行中不会被放掉，
     // 见 `AppState::evict_idle`）
-    core.state.ensure_loaded(sid).await?;
-    let title = {
+    if let Err(e) = core.state.ensure_loaded(sid).await {
+        send(&turn.stream, sse::error(&format!("{e:#}"))).await;
+        send(&turn.stream, sse::finish()).await;
+        return Err(e);
+    }
+    let (title, base_view_index) = {
         let mut store = core.state.chat.write().await;
         let Some(sess) = store.get_mut(sid) else {
-            anyhow::bail!("没有这个会话: {sid}");
+            let err = anyhow::anyhow!("没有这个会话: {sid}");
+            send(&turn.stream, sse::error(&format!("{err:#}"))).await;
+            send(&turn.stream, sse::finish()).await;
+            return Err(err);
         };
-        anyhow::ensure!(sess.resident(), "会话的消息没能读进来: {sid}");
+        if !sess.resident() {
+            let err = anyhow::anyhow!("会话的消息没能读进来: {sid}");
+            send(&turn.stream, sse::error(&format!("{err:#}"))).await;
+            send(&turn.stream, sse::finish()).await;
+            return Err(err);
+        }
         // 上一回合被打断（进程被杀）留下的半截工具调用，先补上结果
         close_dangling_tail(sess);
         // 历史里只追加两类东西：待补的系统提示词（见 `ensure_system_prompt`）
@@ -1911,15 +1925,19 @@ async fn turn_once(
             sess.messages.push(ChatMessage::User { text, attachments });
         }
         sess.updated_at = now_ms();
+        // 记下本段助手消息在完整视图里的下标（刚追加完 User 之后的视图长度），
+        // 供 `/api/session/stream` 迟到重连的客户端对齐、不产生重复气泡。
+        let base_view_index = session_view_count_before(sess, sess.messages.len());
         // 通知栏那一行要显示哪个会话在跑（标题刚定下来，顺手取走，
         // 后面播报的时候不必再回会话里查）
-        sess.title.clone()
+        (sess.title.clone(), base_view_index)
     };
+    turn.stream.begin_segment(base_view_index);
     core.state.mark_sessions_dirty();
     // 这个回合的实时状态播报器（通知栏那一行）。不接壳时它推的东西会被丢掉，
     // 所以桌面上、测试里都不用管它 —— 见 `status::Reporter`。
     let status = crate::status::Reporter::new(core.state.clone(), sid, &title);
-    let res = drive(core, provider, sid, &turn, &status, &tx).await;
+    let res = drive(core, provider, sid, &turn, &status).await;
     // 结束那一条**最后**推：壳收到它才去发「任务完成」通知（而 `TurnGuard` 那个
     // Drop 一落，前台服务就停了 —— 两条路谁先谁后都得能收场，见壳里的
     // `LiveTurnStatus`）。出错也要推：不推的话通知栏会停在最后一个工具上，
@@ -2010,8 +2028,8 @@ async fn drive(
     sid: &str,
     turn: &crate::state::Turn,
     status: &crate::status::Reporter,
-    tx: &mpsc::Sender<Value>,
 ) -> anyhow::Result<()> {
+    let tx = &turn.stream;
     let message_id = uuid::Uuid::now_v7().to_string();
     send(tx, sse::start(&message_id)).await;
     // 回合一开先说「在想」：这会儿在预填充，一个字都还没出来。
@@ -2184,7 +2202,7 @@ async fn drive(
 async fn deliver_queued(
     core: &Core,
     sid: &str,
-    tx: &mpsc::Sender<Value>,
+    tx: &crate::turn_stream::TurnStream,
     status: &crate::status::Reporter,
 ) -> bool {
     let msgs = core.state.drain_queued(sid);
@@ -2199,7 +2217,16 @@ async fn deliver_queued(
         };
         append(core, sid, msg).await;
     }
+    let base_view_index = {
+        let store = core.state.chat.read().await;
+        store
+            .get(sid)
+            .map(|s| session_view_count_before(s, s.messages.len()))
+    };
     send(tx, sse::queued_delivered(&ids)).await;
+    if let Some(idx) = base_view_index {
+        tx.begin_segment(idx);
+    }
     send(tx, sse::start(&uuid::Uuid::now_v7().to_string())).await;
     // 通知栏那行回到「正在想」（它可能还停在某个工具上）。这是新的一步，
     // 允许从「写」切回来。
@@ -2213,10 +2240,9 @@ async fn deliver_queued(
 /// 只发一条的话模型会先答一句，剩下的要等到新回合的下一个步边界，中间白白多出好
 /// 几轮输出。历史里它们仍然是各自独立的一条用户消息（界面上也是各自一个气泡）。
 ///
-/// 新回合**没有人订阅那条流**（`tx` 的那一半直接丢掉）：客户端不需要它 ——
-/// 它要么已经从上面那个 `data-queued` 知道这条排上了，要么靠 `/api/sessions`
-/// 的 `busy` + 轮询 `/api/session` 看结果。推给没人收的通道是浪费，`send` 也
-/// 本来就是尽力而为。
+/// 新回合自带 `turn.stream`（chunk 分发中心）：即便此刻还没有客户端订阅，所有 chunk
+/// 也会进入合并重放缓冲，前端通过 `GET /api/session/stream?id=<sid>` 附着后即可无缝
+/// 逐字流式接收，不再丢流。
 pub fn continue_with_queued(core: &Core, provider: &Provider, sid: &str) {
     if !core.state.has_queued(sid) {
         return;
@@ -2233,15 +2259,13 @@ pub fn continue_with_queued(core: &Core, provider: &Provider, sid: &str) {
         .map(|m| (m.text, m.attachments))
         .collect();
     if msgs.is_empty() {
+        turn.stream.close();
         core.state.end_turn(sid);
         return;
     }
     let (core, provider, sid) = (core.clone(), provider.clone(), sid.to_string());
     tokio::spawn(async move {
-        // 这个回合没有订阅者（见函数注释）：有界通道、容量小一点，推不进去就算了。
-        let (tx, rx) = mpsc::channel(1);
-        drop(rx);
-        if let Err(e) = run_turn_with(&core, &provider, msgs, &sid, turn, tx).await {
+        if let Err(e) = run_turn_with(&core, &provider, msgs, &sid, turn).await {
             tracing::warn!("接着跑排队的消息失败了（{sid}）: {e:#}");
         }
     });
@@ -2254,7 +2278,7 @@ pub fn continue_with_queued(core: &Core, provider: &Provider, sid: &str) {
 async fn stop_with_pending(
     core: &Core,
     sid: &str,
-    tx: &mpsc::Sender<Value>,
+    tx: &crate::turn_stream::TurnStream,
     pending: &[RecordedToolCall],
 ) -> anyhow::Result<()> {
     let stopped = ToolOutcome::error("用户已停止，这个工具没有执行完");
@@ -2558,7 +2582,7 @@ async fn stream_one(
     sid: &str,
     turn: &crate::state::Turn,
     status: &crate::status::Reporter,
-    tx: &mpsc::Sender<Value>,
+    tx: &crate::turn_stream::TurnStream,
 ) -> anyhow::Result<StepOutput> {
     // 这个模型能不能看图 / 吃 PDF：自动判定（models.dev，带缓存 + 落盘）。
     // 在拿会话锁之前算 —— 首次判定要联网，不能拖着锁。
@@ -2902,7 +2926,7 @@ enum Retry {
 /// 重试前：告诉前端在等什么（不然界面就是一段莫名其妙的停顿），然后退避。
 /// 等的时候按停止要立刻生效。返回 `false` = 用户停了。
 async fn backoff(
-    tx: &mpsc::Sender<Value>,
+    tx: &crate::turn_stream::TurnStream,
     turn: &crate::state::Turn,
     attempt: usize,
     why: &str,
@@ -3068,17 +3092,8 @@ impl BlockStream {
     }
 }
 
-async fn send(tx: &mpsc::Sender<Value>, v: Value) {
-    if v.get("preliminary").and_then(Value::as_bool) == Some(true) {
-        // 阶段性工具输出：前端对它是整份替换，满了直接丢（下一帧会覆盖）。
-        let _ = tx.try_send(v);
-        return;
-    }
-    // 通道有界（见 `http::CHUNK_QUEUE`）：正文/思考 delta 要保序，所以满了就等。
-    // 但客户端可能挂着连接**永远不读**（WebView 被挂起、连接半死）—— 等太久就
-    // 当这一帧丢了，回合照样往下跑；界面下一次 `/api/session` 会把历史补齐。
-    const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-    let _ = tokio::time::timeout(SEND_TIMEOUT, tx.send(v)).await;
+async fn send(tx: &crate::turn_stream::TurnStream, v: Value) {
+    tx.push(v);
 }
 
 /// 把 bash 的实时输出攒一攒推给前端。
@@ -3092,7 +3107,7 @@ async fn send(tx: &mpsc::Sender<Value>, v: Value) {
 /// 的进度，要的是「现在跑到哪了」。
 async fn pump_live_output(
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    tx: mpsc::Sender<Value>,
+    tx: std::sync::Arc<crate::turn_stream::TurnStream>,
     id: String,
 ) {
     const LIVE_EVERY: std::time::Duration = std::time::Duration::from_millis(120);
@@ -3107,8 +3122,7 @@ async fn pump_live_output(
 
     let flush = |text: &str| {
         // 跑到现在的输出，纯文本（「运行中」看 part 的 state，不用另带标记）。
-        // `try_send`：这是阶段性结果，客户端读不过来就丢掉这一帧（下一帧会覆盖）。
-        let _ = tx.try_send(sse::tool_output_preliminary(&id, json!(text)));
+        tx.push(sse::tool_output_preliminary(&id, json!(text)));
     };
 
     loop {
@@ -3324,7 +3338,7 @@ async fn execute_tool(
     core: &Core,
     name: &str,
     arguments: &str,
-    live: Option<(&mpsc::Sender<Value>, &str)>,
+    live: Option<(&std::sync::Arc<crate::turn_stream::TurnStream>, &str)>,
     sid: &str,
 ) -> ToolOutcome {
     let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));

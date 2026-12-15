@@ -41,6 +41,7 @@ import { QueueMirror, type Queued } from "./queue.svelte.ts";
 import {
   consume,
   isQueued,
+  parseUiStream,
   prepend,
   streamFrom,
   totalsOf,
@@ -148,6 +149,10 @@ export class Live {
 
   /** 本地正连着的那条流（身份，**不在 `$state` 里**，见 `Run` 的注释） */
   #run: Run | null = null;
+  /** 正在尝试附着 `/api/session/stream` 的请求（用于取消或防重入） */
+  #attaching: AbortController | null = null;
+  /** 附着失败后的退避截止时间（毫秒时间戳） */
+  #attachRetryAt = 0;
 
   constructor(
     readonly chat: Chat,
@@ -202,6 +207,8 @@ export class Live {
    * 表里那些）。下次进去按 `remote` 从服务端重拉 —— 和改造前切会话的行为一样。
    */
   evict(): void {
+    this.#attaching?.abort();
+    this.#attaching = null;
     if (this.kind === "live") {
       this.setKind("remote");
       this.#run?.controller.abort();
@@ -240,6 +247,89 @@ export class Live {
       this.usage = u?.last ? { last: u.last, total: totalsOf(u) } : null;
       if (d.turnError) this.showTurnError(d.turnError);
     });
+    // 服务端仍在跑：自动附着到它的回合流（`/api/session/stream`），升级为逐字流式
+    if (this.kind === "remote") void this.maybeAttach();
+  }
+
+  /**
+   * 附着到服务端当前正在跑的回合流（`GET /api/session/stream?id=<sid>`）。
+   *
+   * 用于 `continue_with_queued` 续跑、刷新、切后台恢复、LRU 淘汰重进、多端查看等场景：
+   * 让 `remote` 会话自动升级为逐字流式（`live`），不再只能靠 1.5s 轮询等整步落库。
+   */
+  async maybeAttach(): Promise<void> {
+    if (
+      this.kind !== "remote" ||
+      this.fresh ||
+      this.#run !== null ||
+      this.#attaching !== null ||
+      Date.now() < this.#attachRetryAt ||
+      this.chat.get(this.sid) !== this
+    ) {
+      return;
+    }
+    const sid = this.sid;
+    const ctrl = new AbortController();
+    this.#attaching = ctrl;
+    try {
+      const res = await fetch(
+        `/api/session/stream?id=${encodeURIComponent(sid)}`,
+        { signal: ctrl.signal },
+      );
+      if (
+        !res.ok ||
+        res.headers.get("x-vercel-ai-ui-message-stream") !== "v1"
+      ) {
+        this.#attachRetryAt = Date.now() + 2000;
+        return;
+      }
+      const stream = parseUiStream(res);
+      let first = (await stream.next()).value ?? null;
+      if (ctrl.signal.aborted) return;
+      if (first === null) {
+        // 服务端回合已经结束（只回了 [DONE]）：不插空消息，立刻对账拿到最终历史
+        void this.load();
+        return;
+      }
+      if (
+        this.#run !== null ||
+        this.kind !== "remote" ||
+        this.sid !== sid ||
+        this.chat.get(sid) !== this
+      ) {
+        ctrl.abort();
+        return;
+      }
+      let viewIndex: number | undefined;
+      if (first.type === "data-stream-base") {
+        const idx = (first.data as { viewIndex?: unknown } | undefined)
+          ?.viewIndex;
+        if (typeof idx === "number") viewIndex = idx;
+        first = null;
+      }
+      this.#attaching = null;
+      const msg = beginStreaming();
+      this.page.sent++;
+      const localIdx =
+        viewIndex !== undefined ? viewIndex - this.page.windowFrom : -1;
+      if (
+        localIdx >= 0 &&
+        localIdx === this.messages.length - 1 &&
+        this.messages[localIdx]?.role === "assistant"
+      ) {
+        // `/api/session` 已经带回了这一段已落库的步：原地替换，避免重复助手气泡
+        this.messages[localIdx] = msg;
+      } else {
+        this.messages.push(msg);
+      }
+      await this.#runStream({ controller: ctrl }, msg, prepend(first, stream));
+    } catch {
+      if (!ctrl.signal.aborted) {
+        this.#attachRetryAt = Date.now() + 2000;
+      }
+    } finally {
+      if (this.#attaching === ctrl) this.#attaching = null;
+    }
   }
 
   /**
@@ -389,7 +479,10 @@ export class Live {
       return;
     }
 
-    // 开跑了：那条虚线气泡翻进正文（换了个 id 的影子都没有 —— 就是同一个 id）
+    // 开跑了：取消任何还在路上的附着请求，避免与本流竞争
+    this.#attaching?.abort();
+    this.#attaching = null;
+    // 那条虚线气泡翻进正文（换了个 id 的影子都没有 —— 就是同一个 id）
     this.chat.queue.remove(id);
     this.page.sent++;
     // 第一帧到了 = 服务端那边这条用户消息和标题已经落库 → 它现在才**真的**
@@ -413,6 +506,8 @@ export class Live {
       void post("/api/stop", { session: this.sid }).catch(() => {
         /* 停不下来也得把本地的流断掉（下面照样 abort） */
       });
+    this.#attaching?.abort();
+    this.#attaching = null;
     const r = this.#run;
     // 点了停止：先按「没在跑」画出来（服务端那边 300ms 内会确认），
     // 拉回来的那份要是还在跑，`load` 会再翻成 `remote`

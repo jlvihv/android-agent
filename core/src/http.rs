@@ -85,6 +85,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/stop", post(stop_turn))
         .route("/api/chat", post(chat))
         .route("/api/session", get(get_session))
+        .route("/api/session/stream", get(session_stream))
         .route("/api/debug/state", get(debug_state))
         .route("/api/debug/request", get(debug_request))
         .route("/api/debug/tools", get(debug_tools))
@@ -1871,26 +1872,22 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<ChatBody>) -> Re
         None => None,
     };
 
-    // 有界通道（见 `agent::send`）：客户端读得慢时背压在发送方，而不是让
-    // 无界队列把内存一直涨上去（手机上一条长命令的输出是实时推的）。
-    let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(CHUNK_QUEUE);
     let core = Core::from(st.clone());
 
     match provider.zip(turn) {
         Some((p, turn)) => {
             st.log("info", format!("chat → {} / {}", p.name, p.model));
+            // 必须先订阅再 spawn：否则回合里前面几帧可能在订阅前就发完了。
+            // `include_base = false`：POST /api/chat 保持纯 AI SDK 协议，不带 `data-stream-base`。
+            let sub = turn.stream.subscribe(false);
             tokio::spawn(async move {
-                let txc = tx.clone();
-                // `run_turn` 的 TurnGuard 负责 end_turn
-                let r = crate::agent::run_turn(&core, &p, &body.text, attachments, &sid, turn, txc)
-                    .await;
-                if let Err(e) = r {
-                    let _ = tx.send(sse::error(&format!("{e:#}"))).await;
-                }
-                // tx 在这里 drop → 转发任务会补上 [DONE]
+                // `run_turn` 的 TurnGuard 负责 end_turn，并在结束前关闭 `turn.stream`
+                let _ = crate::agent::run_turn(&core, &p, &body.text, attachments, &sid, turn).await;
             });
+            sse_from_subscription(sub)
         }
         None => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(CHUNK_QUEUE);
             st.log("debug", format!("chat (demo): {}", body.text));
             tokio::spawn(async move {
                 for chunk in crate::demo::scripted(&body.text) {
@@ -1900,10 +1897,9 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<ChatBody>) -> Re
                     tokio::time::sleep(Duration::from_millis(35)).await;
                 }
             });
+            sse_response(rx)
         }
     }
-
-    sse_response(rx)
 }
 
 #[derive(Deserialize)]
@@ -2630,6 +2626,39 @@ async fn get_session(State(st): State<Arc<AppState>>, Query(q): Query<SessionQue
     Json(v).into_response()
 }
 
+#[derive(Deserialize)]
+struct SessionStreamQuery {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// `GET /api/session/stream?id=<sid>` → 附着到某个会话当前正在跑的回合流。
+///
+/// 用于：
+/// - `continue_with_queued` 续跑的回合（没有原始 `POST /api/chat` 连接订阅）；
+/// - 刷新页面、切后台回来、LRU 淘汰后重新切回、或多设备同时看同一会话。
+///
+/// 如果该会话当前没有活跃回合，返回 200 SSE 并立即发 `[DONE]`，由前端调用
+/// `/api/session` 对齐最终历史状态。
+async fn session_stream(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<SessionStreamQuery>,
+) -> Response {
+    let Some(id) = q.id.filter(|s| !s.is_empty()) else {
+        return need_session("id");
+    };
+    match st.active_turn(&id) {
+        Some(turn) => sse_from_subscription(turn.stream.subscribe(true)),
+        None => sse_from_subscription(crate::turn_stream::Subscription {
+            base_view_index: None,
+            replay: Vec::new(),
+            snapshot_seq: 0,
+            live: None,
+            include_base: false,
+        }),
+    }
+}
+
 /// 往前翻一页的正文（`?before=<from>`）：`before` 是客户端手上那窗的起点。
 ///
 /// 只回 `messages` / `from` / `hasMore` —— 排队、用量、rev 那些是**当前**的事，
@@ -3255,6 +3284,77 @@ fn sse_response(mut rx: tokio::sync::mpsc::Receiver<serde_json::Value>) -> Respo
             }
         }
         // 上游通道关闭 = 回合结束
+        let _ = out_tx.send(Ok(SseEvent::default().data(sse::DONE))).await;
+    });
+
+    let mut res = Sse::new(ReceiverStream::new(out_rx))
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    res.headers_mut().insert(
+        sse::STREAM_HEADER,
+        HeaderValue::from_static(sse::STREAM_HEADER_VALUE),
+    );
+    res
+}
+
+/// 把 `TurnStream::subscribe` 拿到的「快照 + 实时广播」包成 SSE 响应，结束时补 `[DONE]`。
+fn sse_from_subscription(sub: crate::turn_stream::Subscription) -> Response {
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(64);
+
+    tokio::spawn(async move {
+        if sub.include_base {
+            if let Some(idx) = sub.base_view_index {
+                let base = sse::data_part("stream-base", json!({ "viewIndex": idx }));
+                if out_tx
+                    .send(Ok(SseEvent::default().data(base.to_string())))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+        for v in sub.replay {
+            if out_tx
+                .send(Ok(SseEvent::default().data(v.to_string())))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        if let Some(mut rx) = sub.live {
+            loop {
+                match rx.recv().await {
+                    Ok((seq, first)) => {
+                        let mut batch = Vec::new();
+                        if seq >= sub.snapshot_seq
+                            && (sub.include_base || !crate::turn_stream::is_stream_base(&first))
+                        {
+                            batch.push(first);
+                        }
+                        while let Ok((s, v)) = rx.try_recv() {
+                            if s >= sub.snapshot_seq
+                                && (sub.include_base || !crate::turn_stream::is_stream_base(&v))
+                            {
+                                batch.push(v);
+                            }
+                        }
+                        for v in coalesce(batch) {
+                            if out_tx
+                                .send(Ok(SseEvent::default().data(v.to_string())))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    // 慢客户端落后或回合结束：退出循环，补 [DONE] 让前端重连或对账
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) | Err(_) => break,
+                }
+            }
+        }
         let _ = out_tx.send(Ok(SseEvent::default().data(sse::DONE))).await;
     });
 
@@ -4231,5 +4331,82 @@ mod tests {
         assert_eq!(len2, len, "长度一样");
         assert_ne!(epoch2, epoch, "长度一样也必须在 rev 里看出整段换过");
         assert_ne!(before, after);
+    }
+
+    #[tokio::test]
+    async fn session_stream_returns_done_when_idle_and_replays_plus_streams_when_busy() {
+        use tower::ServiceExt;
+
+        let st = crate::state::AppState::new();
+        let sid = st.chat.write().await.create();
+        let app = super::router(st.clone());
+
+        // 空闲会话：直接 200 SSE + [DONE]
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/session/stream?id={sid}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        assert_eq!(
+            r.headers()
+                .get(crate::sse::STREAM_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(crate::sse::STREAM_HEADER_VALUE)
+        );
+        let body = String::from_utf8(
+            axum::body::to_bytes(r.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("data: [DONE]"), "{body}");
+
+        // 活跃会话：先发一段进 replay，订阅后再推实时帧并关闭
+        let turn = st.begin_turn(&sid).expect("begin_turn");
+        turn.stream.begin_segment(1);
+        turn.stream.push(crate::sse::start("m1"));
+        turn.stream.push(crate::sse::text_start("t1"));
+        turn.stream.push(crate::sse::text_delta("t1", "前半"));
+
+        let turn_bg = turn.clone();
+        let st_bg = st.clone();
+        let sid_bg = sid.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            turn_bg.stream.push(crate::sse::text_delta("t1", "后半"));
+            turn_bg.stream.push(crate::sse::finish());
+            turn_bg.stream.close();
+            st_bg.end_turn(&sid_bg);
+        });
+
+        let r = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/session/stream?id={sid}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let body = String::from_utf8(
+            axum::body::to_bytes(r.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("data-stream-base"), "{body}");
+        assert!(body.contains("\"viewIndex\":1"), "{body}");
+        assert!(body.contains("前半"), "{body}");
+        assert!(body.contains("后半"), "{body}");
+        assert!(body.contains("data: [DONE]"), "{body}");
     }
 }

@@ -240,3 +240,143 @@ describe("事件：新会话什么时候进侧边栏", () => {
     chat.close();
   });
 });
+
+describe("远端会话自动附着流（/api/session/stream）", () => {
+  test("remote 会话加载后自动附着流，并按 data-stream-base 原地替换避免重复气泡", async () => {
+    let busy = true;
+    const enc = new TextEncoder();
+    let streamCalls = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/api/session/stream")) {
+        streamCalls++;
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(
+                enc.encode(
+                  'data: {"type":"data-stream-base","data":{"viewIndex":1}}\n\n',
+                ),
+              );
+              c.enqueue(
+                enc.encode('data: {"type":"start","messageId":"m1"}\n\n'),
+              );
+              c.enqueue(enc.encode('data: {"type":"text-start","id":"t1"}\n\n'));
+              c.enqueue(
+                enc.encode(
+                  'data: {"type":"text-delta","id":"t1","delta":"流式续接"}\n\n',
+                ),
+              );
+              c.enqueue(enc.encode('data: {"type":"text-end","id":"t1"}\n\n'));
+              c.enqueue(enc.encode('data: {"type":"finish"}\n\n'));
+              c.enqueue(enc.encode("data: [DONE]\n\n"));
+              busy = false;
+              c.close();
+            },
+          }),
+          {
+            status: 200,
+            headers: { "x-vercel-ai-ui-message-stream": "v1" },
+          },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          session: "s1",
+          messages: [
+            {
+              id: "u0",
+              role: "user",
+              parts: [{ type: "text", id: "u", text: "你好" }],
+              done: true,
+            },
+            {
+              id: "a1",
+              role: "assistant",
+              parts: [{ type: "text", id: "t0", text: busy ? "旧步" : "流式续接" }],
+              done: true,
+            },
+          ],
+          queued: [],
+          rev: busy ? "s1:0:2:1" : "s1:0:2:2",
+          busy,
+          from: 0,
+          hasMore: false,
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const chat = new Chat();
+    const live = chat.live("s1");
+    await live.load();
+    await wait(50);
+
+    expect(streamCalls).toBe(1);
+    // 原地替换而非追加：仍然是 2 条消息（user + assistant），没有重复气泡
+    expect(live.messages.length).toBe(2);
+    expect(live.messages[1].role).toBe("assistant");
+    expect(live.messages[1].parts[0]).toMatchObject({
+      type: "text",
+      text: "流式续接",
+    });
+    expect(live.kind).toBe("idle");
+    chat.close();
+  });
+
+  test("附着时服务端已收尾（仅返回 [DONE]）：不插空助手消息并触发对账", async () => {
+    let busy = true;
+    const enc = new TextEncoder();
+    let sessionCalls = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/api/session/stream")) {
+        busy = false;
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(enc.encode("data: [DONE]\n\n"));
+              c.close();
+            },
+          }),
+          {
+            status: 200,
+            headers: { "x-vercel-ai-ui-message-stream": "v1" },
+          },
+        );
+      }
+      sessionCalls++;
+      return new Response(
+        JSON.stringify({
+          session: "s2",
+          messages: [
+            {
+              id: "u0",
+              role: "user",
+              parts: [{ type: "text", id: "u", text: "问" }],
+              done: true,
+            },
+          ],
+          queued: [],
+          rev: busy ? "s2:0:1:1" : "s2:0:1:2",
+          busy,
+          from: 0,
+          hasMore: false,
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const chat = new Chat();
+    const live = chat.live("s2");
+    await live.load();
+    await wait(50);
+
+    expect(sessionCalls).toBeGreaterThanOrEqual(2);
+    expect(live.messages.length).toBe(1);
+    expect(live.kind).toBe("idle");
+    chat.close();
+  });
+});

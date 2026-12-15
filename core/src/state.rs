@@ -1192,6 +1192,11 @@ impl AppState {
         self.turns.lock().is_ok_and(|g| g.contains_key(sid))
     }
 
+    /// 取这个会话正在跑的回合句柄（供 `/api/session/stream` 订阅它的实时流）。
+    pub fn active_turn(&self, sid: &str) -> Option<Arc<Turn>> {
+        self.turns.lock().ok()?.get(sid).cloned()
+    }
+
     // ---- 排队等着交给模型的用户消息（见 `queued` 字段） --------------------
 
     /// 排队等着交给模型的那些消息（`/api/session` 报给界面看）。
@@ -1957,6 +1962,8 @@ pub struct Turn {
     /// 停止要等到「这一步流完 / 这条命令跑完」才生效 —— 而 bash 的超时
     /// 可以是 24 小时。
     notify: tokio::sync::Notify,
+    /// 这个回合的 chunk 分发中心：发起连接和所有重连客户端都从它订阅。
+    pub stream: Arc<crate::turn_stream::TurnStream>,
 }
 
 impl Turn {
