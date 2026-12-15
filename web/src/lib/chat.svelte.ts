@@ -88,7 +88,11 @@ export type Kind = "idle" | "fresh" | "live" | "remote";
  * 于是流正常收尾时那个「还是我这条吗」的判断恒不成立，`kind` 停在 `live`，
  * 停止键永远亮着（真实踩过，见 `tests/view.test.ts`）。
  */
-export type Run = { controller: AbortController };
+export type Run = {
+  controller: AbortController;
+  /** 这条流正在写的那条助手消息（被后一条流顶掉时按它撤掉半截气泡） */
+  msg?: Message;
+};
 
 /**
  * 一条空的助手消息（聊天流从这里开始写）。
@@ -364,7 +368,22 @@ export class Live {
     msg: Message,
     stream: AsyncGenerator<UiChunk, void, undefined>,
   ): Promise<void> {
+    // **一条会话同时只能有一条在收的流。**
+    //
+    // 刷新 / 重连后的自动附着（`maybeAttach`，走 `/api/session/stream`）和
+    // `deliver`（`POST /api/chat`）订阅的是**同一个回合的同一个广播**：前者先
+    // 连上、`deliver` 后到的话，以前两边各推一条助手消息、各写各的 delta ——
+    // 界面上就是同一个回合「同时出现两个流式气泡」。谁后接手以谁为准，上一条
+    // 掐掉、它写了一半的那条气泡也撤掉（服务端那份是权威，新流很快补回来）。
+    const prev = this.#run;
+    if (prev && prev !== me) {
+      prev.controller.abort();
+      const old = prev.msg;
+      const i = old ? this.messages.indexOf(old) : -1;
+      if (i >= 0) this.messages.splice(i, 1);
+    }
     this.#run = me;
+    me.msg = msg;
     this.setKind("live");
     let cur = msg;
     try {
@@ -372,6 +391,7 @@ export class Live {
         onRestart: (prev) => {
           prev.done = true;
           cur = beginStreaming();
+          me.msg = cur;
           this.messages.push(cur);
           return cur;
         },

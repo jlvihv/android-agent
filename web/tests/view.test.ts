@@ -224,6 +224,118 @@ describe("切走再切回，流不断", () => {
   });
 });
 
+describe("刷新后自动附着 + 发消息撞上：一条会话同时只能有一条流", () => {
+  /**
+   * 真实踩到（2026-12）：刷新页面时上一轮还在跑 → `load()` 看到 `busy` →
+   * `maybeAttach()` 连上 `/api/session/stream`；紧接着用户发消息，`deliver()`
+   * 又订阅 `/api/chat` —— 两边拿到的是**同一个回合的同一个广播**。以前两边
+   * 各推一条助手消息、各写各的 delta，界面上同一个回合同时出现**两个流式气泡**。
+   */
+  test("附着的流先连上、deliver 后到：旧流被掐掉，只留一条助手消息", async () => {
+    const encoder = new TextEncoder();
+    type Ctrl = ReadableStreamDefaultController<Uint8Array>;
+    const mk = () => {
+      let ctrl: Ctrl | null = null;
+      let closed = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          ctrl = c;
+        },
+        cancel() {
+          closed = true;
+        },
+      });
+      return {
+        body,
+        push(o: unknown) {
+          if (!closed)
+            ctrl?.enqueue(encoder.encode(`data: ${JSON.stringify(o)}\n\n`));
+        },
+        closed: () => closed,
+        wire: (init?: RequestInit) => {
+          init?.signal?.addEventListener("abort", () => {
+            if (closed) return;
+            closed = true;
+            try {
+              ctrl?.error(new DOMException("aborted", "AbortError"));
+            } catch {
+              /* 已经关了就算了 */
+            }
+          });
+        },
+      };
+    };
+
+    let attach = mk();
+    let chatStream = mk();
+    globalThis.fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const url = String(input);
+      if (url.startsWith("/api/session/stream")) {
+        attach.wire(init);
+        // 迟到订阅的第一帧：本段助手消息在完整视图里的下标 + 重放
+        attach.push({ type: "data-stream-base", data: { viewIndex: 1 } });
+        attach.push({ type: "start", messageId: "am1" });
+        return new Response(attach.body, {
+          status: 200,
+          headers: { "x-vercel-ai-ui-message-stream": "v1" },
+        });
+      }
+      if (url.startsWith("/api/chat")) {
+        chatStream.wire(init);
+        chatStream.push({ type: "start", messageId: "m2" });
+        return new Response(chatStream.body, { status: 200 });
+      }
+      // `/api/session`：服务端说这个回合还在跑 → 前端会去自动附着
+      return new Response(
+        JSON.stringify({
+          messages: [],
+          from: 0,
+          rev: "r1",
+          busy: true,
+          queued: [],
+          session: "s1",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const chat = new Chat();
+    chat.show("s1");
+    await settle();
+    await settle();
+    const s1 = chat.get("s1")!;
+    // 附着已经连上、已经在往一条助手消息里写了
+    expect(s1.kind).toBe("live");
+    attach.push({ type: "text-start", id: "r1" });
+    attach.push({ type: "text-delta", id: "r1", delta: "旧流" });
+    await settle();
+    expect(s1.messages.filter((m) => m.role === "assistant").length).toBe(1);
+
+    // 用户发消息：`deliver` 的 `/api/chat` 后到
+    void chat.send("你好", []);
+    await settle();
+    await settle();
+
+    const assistants = s1.messages.filter((m) => m.role === "assistant");
+    expect(assistants.length).toBe(1); // 半截气泡撤掉了，不是两条
+    expect(attach.closed()).toBe(true); // 旧的那条流被掐了
+    expect(chatStream.closed()).toBe(false);
+
+    // 新流接着写：只写这一条
+    chatStream.push({ type: "text-start", id: "t2" });
+    chatStream.push({ type: "text-delta", id: "t2", delta: "新流" });
+    await settle();
+    expect(s1.messages.filter((m) => m.role === "assistant").length).toBe(1);
+    expect(s1.messages.at(-1)!.parts).toEqual([
+      { type: "text", id: "t2", text: "新流" },
+    ]);
+    chat.close();
+  });
+});
+
 describe("两路并发：用量 / 排队不串会话", () => {
   /**
    * 以前用量和「排队交出去了」走的是 `lib/sse.ts` 里的**全局** sink

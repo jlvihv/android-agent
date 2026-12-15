@@ -658,12 +658,18 @@ const PHONE_BODY: &str = r#"    _name="$cmd"; shift || true
     if [ "$_name" = "screenshot" ] && [ $# -eq 0 ] && [ -n "${AGENT_WORKDIR:-}" ]; then
       set -- --path "${AGENT_WORKDIR}/screenshots/shot-$(date +%Y%m%d-%H%M%S).png"
     fi
-    say "$(post /api/device "{\"cmd\":\"$_name\",\"argv\":$(json_args "$@")}")""#;
+    _body="{\"cmd\":\"$_name\",\"argv\":$(json_args "$@")}"
+    say "$(post /api/device "$_body")""#;
 
 // 工具回的图片落在当前目录下（`$AGENT_WORKDIR`，核心那边见 `http::mcp_run`）。
 // 出错时核心回的文字以「错误：」开头 —— 变成非 0 退出码，`&&` 链才会断。
+//
+// 拼好的 JSON 先落变量再交给 `say`：`say "$(post … "…$(…)" …)"` 这种里外三层的
+// 引号在 macOS 的老 bash（/bin/sh 3.2）里会被拆词，body 从逗号处断成两截，
+// 核心只看到 `"argv":[…]` 和 `"workdir":…` 两段，报 invalid type: string。
 const MCP_BODY: &str = r#"    shift || true
-    say "$(post /api/mcp "{\"argv\":$(json_args "$@"),\"workdir\":\"$(esc "${AGENT_WORKDIR:-}")\"}")""#;
+    _body="{\"argv\":$(json_args "$@"),\"workdir\":\"$(esc "${AGENT_WORKDIR:-}")\"}"
+    say "$(post /api/mcp "$_body")""#;
 
 const FILES_BODY: &str = r#"    shift || true
     say "$(post /api/files "{\"path\":\"$(esc "${1:-/workspace}")\"}")""#;
@@ -701,7 +707,8 @@ const SCHEDULE_HELP: &str = "  agent schedule list                 查看全部�
   agent schedule delete <id>          删除定时任务";
 
 const SCHEDULE_BODY: &str = r#"    shift || true
-    say "$(post /api/schedule "{\"argv\":$(json_args "$@"),\"session\":\"$(esc "${AGENT_SESSION_ID:-}")\"}")""#;
+    _body="{\"argv\":$(json_args "$@"),\"session\":\"$(esc "${AGENT_SESSION_ID:-}")\"}"
+    say "$(post /api/schedule "$_body")""#;
 
 const DEBUG_BODY: &str = r#"    case "${2:-}" in
       state)    get /api/debug/state | fmt ;;
@@ -795,5 +802,73 @@ mod tests {
                 assert_eq!(help.contains(s), proot, "{m:?}：{s} 该不该列");
             }
         }
+    }
+
+    /// 脚本发给核心的 JSON body 必须是**一整段合法 JSON**。
+    ///
+    /// 踩过的坑：`say "$(post … "…$(…)" …)"` 这样里外三层引号，在 macOS 的
+    /// /bin/sh（bash 3.2）里会被拆词 —— body 从逗号处断成两截（`"argv":[…]`
+    /// 和 `"workdir":…` 各发一次请求），核心回 `invalid type: string "argv"`，
+    /// `agent schedule …` 和 `agent mcp …` 整个不能用。
+    #[test]
+    fn request_bodies_are_one_valid_json() {
+        let dir = std::env::temp_dir().join(format!("agent-cli-curl-{}", uuid::Uuid::now_v7()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // 假 curl：不联网，只把 `-d` 的 body 原样吐到 stdout（= 核心看到的那段）
+        let fake = bin.join("curl");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-d\" ]; then shift; printf '%s' \"$1\"; exit 0; fi\n  shift\ndone\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = dir.join("agent");
+        std::fs::write(&path, script(Machine::Host)).unwrap();
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let cases: [(&[&str], serde_json::Value); 3] = [
+            (
+                &["schedule", "list"],
+                serde_json::json!({"argv": ["list"], "session": "sess-1"}),
+            ),
+            (
+                &["mcp", "list"],
+                serde_json::json!({"argv": ["list"], "workdir": "/wd"}),
+            ),
+            (
+                &["weather", "current", "--lat", "1", "--lon", "2"],
+                serde_json::json!({"argv": ["current", "--lat", "1", "--lon", "2"]}),
+            ),
+        ];
+        for (args, want) in cases {
+            let out = std::process::Command::new("sh")
+                .arg(&path)
+                .args(args)
+                .env("PATH", &path_env)
+                .env("AGENT_PORT", "1")
+                .env("AGENT_TOKEN", "t")
+                .env("AGENT_SESSION_ID", "sess-1")
+                .env("AGENT_WORKDIR", "/wd")
+                .output()
+                .expect("跑不了 sh");
+            let body = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let got: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| {
+                panic!(
+                    "agent {} 拼出来的 body 不是一整段合法 JSON：{e}\nbody=[{body}]",
+                    args.join(" ")
+                )
+            });
+            assert_eq!(got, want, "agent {} 的 body 不对：{body}", args.join(" "));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
