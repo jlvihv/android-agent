@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const DEFAULT_GEOMETRY: &str = "1920x1080";
-const INSTALL_HINT: &str = "未检测到 Xtigervnc 或 Xvfb，无头 Linux 无法自动启动虚拟桌面。安装建议：sudo apt install -y tigervnc-standalone-server openbox";
+const INSTALL_HINT: &str = "未检测到 Xvnc / Xtigervnc 或 Xvfb，无头 Linux 无法自动启动虚拟桌面。安装建议：Arch 用 sudo pacman -S --needed tigervnc openbox；Debian/Ubuntu 用 sudo apt install -y tigervnc-standalone-server openbox";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VirtualDesktopStatus {
@@ -88,8 +88,9 @@ impl VirtualDesktop {
         };
         let display = format!(":{display_num}");
 
-        if let Some(xtigervnc) = find_in_path("Xtigervnc") {
-            if let Some(vd) = Self::try_xtigervnc(&xtigervnc, display_num, &display, geometry) {
+        // Debian/Ubuntu 叫 Xtigervnc，Arch 等上游发行版叫 Xvnc
+        if let Some(xvnc) = find_in_path("Xtigervnc").or_else(|| find_in_path("Xvnc")) {
+            if let Some(vd) = Self::try_xtigervnc(&xvnc, display_num, &display, geometry) {
                 return vd;
             }
         }
@@ -126,6 +127,11 @@ impl VirtualDesktop {
         geometry: &str,
     ) -> Option<Self> {
         let port = find_free_port()?;
+        let bin_name = bin
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Xvnc")
+            .to_string();
         let mut child = Command::new(bin)
             .args([
                 display,
@@ -134,7 +140,6 @@ impl VirtualDesktop {
                 "-depth",
                 "24",
                 "-localhost",
-                "yes",
                 "-SecurityTypes",
                 "None",
                 "-rfbport",
@@ -145,17 +150,25 @@ impl VirtualDesktop {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .ok()?;
 
         if !wait_for_tcp(port, &mut child, Duration::from_secs(3)) {
             let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(out) = child.wait_with_output() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let err = err.trim();
+                if !err.is_empty() {
+                    tracing::warn!("{bin_name} 启动失败: {err}");
+                }
+            }
             return None;
         }
+        // 释放 stderr 管道，避免子进程后续写满管道缓冲区阻塞
+        drop(child.stderr.take());
 
-        // Wait briefly for the X11 unix socket as well (best-effort; Xtigervnc creates it alongside RFB).
+        // Wait briefly for the X11 unix socket as well (best-effort; Xvnc/Xtigervnc creates it alongside RFB).
         let _ = wait_for_x_socket(display_num, &mut child, Duration::from_millis(500));
 
         let mut children = vec![child];
@@ -167,7 +180,7 @@ impl VirtualDesktop {
                 display: Some(display.to_string()),
                 vnc: true,
                 geometry: Some(geometry.to_string()),
-                backend: Some("Xtigervnc".to_string()),
+                backend: Some(bin_name),
                 wm,
                 hint: None,
             },
