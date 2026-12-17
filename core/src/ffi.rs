@@ -378,9 +378,8 @@ impl AgentCore {
     /// 页面里注入的 JS（`kind` 见 `browser_js::KINDS`，`params` 是 JSON 对象）。
     ///
     /// **手机上那份 JS 不在 Kotlin 里**：动作级的页面逻辑（骨架、正文、点击、
-    /// 输入、按键、滚动、找元素、DOM 指纹、页面信息、`target=_blank` 修正）只有
-    /// 核心这一份，桌面（CDP）用的是同一个 `build`。各写一份就会漂 ——
-    /// 漂了的表现是「点不动 / 抽不出正文」，只有真机上才看得出来。
+    /// 输入、按键、滚动、找元素、DOM 指纹、页面信息、`target=_blank` 修正）收在
+    /// 核心这一份 `browser_js::build` 里，避免 Kotlin 侧重复维护。
     // `redundant_clone` 误报：`e` 是 `anyhow::Error`，`to_string()` 这里就是要
     // 把根因拍平成一条消息给 Kotlin（跨 FFI 没法传错误链）。
     #[allow(clippy::redundant_clone)]

@@ -16,16 +16,15 @@
 pub mod agent;
 pub(crate) mod alpine;
 pub(crate) mod assets;
-/// 页面里注入的 JS：**只有一份**，手机（Kotlin 的 WebView）和桌面（CDP）都从
-/// 这儿取（见 `browser_js` 的模块说明）。
+/// 页面里注入的 JS：手机（Kotlin 的 WebView）从这儿取（见 `browser_js` 的模块说明）。
 pub(crate) mod browser_js;
 /// 浏览器动作的结果 → 人话（标签表 / readable / 沙箱地址改写 / 取消钩子）。
 /// 见模块说明：这一块和 `Core` 的生命周期无关，单独一个文件。
 pub(crate) mod browser_reply;
-/// 桌面（Linux）上的浏览器：无头 Chrome + CDP。安卓那边是壳里的 WebView
-/// （`BrowserController.kt`），用不到这个模块 —— 别把它编进 .so。
+/// 桌面上的浏览器：本机真实 Chrome（通过 `ai-browser-pilot` 本地 Bridge）。
+/// 安卓那边是壳里的 WebView（`BrowserController.kt`），用不到这个模块 —— 别把它编进 .so。
 #[cfg(not(target_os = "android"))]
-pub(crate) mod cdp;
+pub(crate) mod pilot;
 pub(crate) mod cli;
 pub(crate) mod db;
 pub(crate) mod demo;
@@ -268,7 +267,7 @@ async fn write_attachment(
 /// 账：`1`（跑 runtime 的那个线程：桌面上是 main，安卓上是 `agent-core-rt`）、
 /// `WORKERS`（worker）、`BLOCKING`（阻塞池上限）三项加起来不超过
 /// `RUNTIME_THREAD_BUDGET`，还留一个余量。阻塞池里的活是 sqlite 落盘/加载、
-/// 附件写入、图片解码、`read`、bash 工具、CDP —— 同时占满不太可能（一个回合里
+/// 附件写入、图片解码、`read`、bash 工具、浏览器桥接 —— 同时占满不太可能（一个回合里
 /// 工具是串行跑的、落盘 2 秒一次），真占满了就排队，不会出错。
 pub const RUNTIME_THREAD_BUDGET: usize = 10;
 const WORKERS: usize = 4;
@@ -327,9 +326,8 @@ impl Core {
         let sb = linux::LinuxSandbox::desktop();
         core.state.set_linux(Arc::new(sb));
 
-        // 桌面：浏览器 = 无头 Chrome + CDP（`AGENT_CDP`，默认 127.0.0.1:9222）。
-        // 这里是**懒连接**：Chrome 没起来也能启动核心，第一次动作用到它时报错
-        // 并告诉人怎么办（见 `cdp::Conn::connect`）。
+        // 桌面：浏览器 = 本机真实 Chrome（`ai-browser-pilot` Bridge，默认 127.0.0.1:18792）。
+        // 懒连接：Bridge 没起来也能启动核心，第一次动作用到它时给出明确提示。
         #[cfg(not(target_os = "android"))]
         {
             let shots = core.state.linux().map_or_else(
@@ -342,8 +340,8 @@ impl Core {
                 },
                 |l| l.shot_dir(),
             );
-            if let Some(b) = cdp::CdpBrowser::from_env(shots) {
-                tracing::info!("浏览器后端: CDP（{}）", b.endpoint());
+            if let Some(b) = pilot::PilotBrowser::from_env(shots) {
+                tracing::info!("浏览器后端: ai-browser-pilot（{}）", b.endpoint());
                 core.state.set_browser(Arc::new(b));
             }
         }
@@ -517,10 +515,10 @@ impl Core {
     ///    Kotlin 侧的动作锁继续跑，下一个动作得排在它后面。
     pub async fn browser(&self, action_json: &str) -> anyhow::Result<serde_json::Value> {
         let host = self.state.browser().ok_or_else(|| {
-            // 桌面上被 `AGENT_CDP=off` 关掉时走这里；手机上则是壳还没注入
+            // 桌面上被 `AGENT_BROWSER_PILOT=off` 关掉时走这里；手机上则是壳还没注入
             if self.state.linux().is_some_and(|s| s.is_native()) {
                 anyhow::anyhow!(
-                    "浏览器不可用（桌面这个后端被 AGENT_CDP=off 关了）。要取网页就用 bash 里的 curl"
+                    "浏览器不可用（桌面这个后端被 AGENT_BROWSER_PILOT=off 关了）。要取网页就用 bash 里的 curl"
                 )
             } else {
                 anyhow::anyhow!("浏览器不可用（壳没接上）")

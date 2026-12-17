@@ -1,13 +1,9 @@
 //! 页面里注入的 JS：**只有这一份**。
 //!
-//! 手机（Kotlin 的无头 WebView）和桌面（CDP）是两套宿主，但页面里那段逻辑必须
-//! 一模一样 —— 各写一份就会漂：动作表漂过一次（`new_tab` 把 URL 吃掉、模型对着
-//! 白屏截了三张图，见 docs/08），JS 漂了更隐蔽（点不动、抽不出正文，只在真机上
-//! 才看得出来）。所以动作级的 JS 全收在核心这一侧：
-//!
-//! - 桌面：`cdp.rs` 直接调 [`build`]
-//! - 手机：Kotlin 通过 uniffi 的 `AgentCore.browserJs(kind, params)` 取
-//!   （`ffi.rs`）—— 它那边只剩「往哪只 WebView 里注」这层宿主逻辑
+//! 手机（Kotlin 的无头 WebView）注入到页面里的动作级 JS 全收在核心这一侧，
+//! Kotlin 通过 uniffi 的 `AgentCore.browserJs(kind, params)` 取（`ffi.rs`）——
+//! 它那边只剩「往哪只 WebView 里注」这层宿主逻辑。
+//! （桌面端已切到 `pilot.rs`，直接由本机 Chrome 扩展 `ai-browser-pilot` 执行 DOM 操作。）
 //!
 //! 每个 kind 是一段自包含的 IIFE，最后 `JSON.stringify(...)` 回结果；
 //! 参数从 `params`（一个 JSON 对象）里取。几个坑都写在代码里了

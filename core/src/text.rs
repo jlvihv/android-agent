@@ -1,7 +1,7 @@
 //! 到处都要用的一点点字符串处理。
 //!
 //! 以前 `cap` / `one_line` / `host_of` 各在五六个模块里各写一份（`status.rs` 的
-//! 叫 `cap`、`linux.rs` 叫 `clip_chars`、`notify.rs` 和 `cdp.rs` 叫 `clip`），
+//! 叫 `cap`、`linux.rs` 叫 `clip_chars`、`notify.rs` 等叫 `clip`），
 //! 改一处忘一处就会漂 —— 同一条通知和同一条状态行的截断规则不一样，看着像 bug。
 //! 语义只有这几种，收在这里一份。
 

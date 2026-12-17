@@ -61,7 +61,7 @@ impl Machine {
     fn browser(self) -> &'static str {
         match self {
             Machine::Phone => "真 WebView",
-            Machine::Sandbox | Machine::Host => "无头 Chrome",
+            Machine::Sandbox | Machine::Host => "本机 Chrome（ai-browser-pilot）",
         }
     }
 }

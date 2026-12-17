@@ -386,7 +386,7 @@ async fn health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
             "workspace": s.workspace().map(|w| w.display().to_string()),
             "home": s.home_dir().map(|h| h.display().to_string()),
         })),
-        // 浏览器后端是谁（手机上=壳里的 WebView，桌面上=CDP + 调试端口）
+        // 浏览器后端是谁（手机上=壳里的 WebView，桌面上=本机 Chrome / ai-browser-pilot）
         "browser": st.browser().map(|b| b.describe()),
         // 设备命令后端（只有手机上才是 Some —— 见 `phone` 模块）
         "phone": st.phone().map(|p| p.describe()),
@@ -1306,7 +1306,7 @@ async fn list_procs(State(st): State<Arc<AppState>>, Query(q): Query<ProcsQuery>
 /// body 是动作（`{action, url, selector, …}`）。回 `text/plain`：就是给模型看的那段
 /// 文字（见 `browser_text`），出错时以 `错误：` 开头（CLI 据此以非 0 退出）——
 /// 和工具结果、`agent search`、`agent mcp` 同一个写法。两个后端（手机的 WebView、
-/// 电脑的 CDP）回的都是 `{ok, text, url?, title?, …}`，`text` 本来就是给人看的，
+/// 电脑的 ai-browser-pilot）回的都是 `{ok, text, url?, title?, …}`，`text` 本来就是给人看的，
 /// 原样透出 JSON 的话模型看到的是一串 `\n` 转义。
 ///
 /// 为什么要有这个入口：

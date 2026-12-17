@@ -436,7 +436,7 @@ pub async fn run(
 /// 在**独立的一条 OS 线程**上跑一大块文件 I/O（rootfs 快照 / 删除 / 换回去）。
 ///
 /// 不走 `spawn_blocking`：阻塞池只有 4 个线程，和会话落盘、`ensure_loaded`、
-/// 图片解码、CDP、`phone`/`shizuku` 共用；一份 600MB 的 rootfs 拷贝能把一个
+/// 图片解码、浏览器桥接、`phone`/`shizuku` 共用；一份 600MB 的 rootfs 拷贝能把一个
 /// 线程占几分钟，期间会话落盘会被一直推迟。这条线程只服务升级，跑完就退。
 async fn on_big_thread<T, F>(f: F) -> std::io::Result<T>
 where
