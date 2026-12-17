@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.random.Random
 
 /**
  * agent 的浏览器：**一个不挂在任何窗口上的真 WebView**。
@@ -184,6 +185,10 @@ class BrowserController(private val app: Application) : BrowserHost {
         @Volatile
         var lastUsed = SystemClock.elapsedRealtime()
 
+        /** 上一次交互动作结束时间，用于同标签自动节流 */
+        @Volatile
+        var lastActionAt = 0L
+
         /** 页每次开始加载 +1（`onPageStarted`）*/
         val started = AtomicInteger()
 
@@ -204,6 +209,9 @@ class BrowserController(private val app: Application) : BrowserHost {
 
     /** 主线程独占：所有标签页（顺序就是面板上从左到右）。 */
     private val tabs = mutableListOf<Tab>()
+
+    /** 主线程独占：session 名 → 专属标签 id（多 Agent 并发隔离） */
+    private val sessionTabs = mutableMapOf<String, Int>()
 
     /** 主线程独占：当前标签在 [tabs] 里的下标 */
     private var currentIdx = 0
@@ -561,15 +569,15 @@ class BrowserController(private val app: Application) : BrowserHost {
 
     private fun dispatch(a: JSONObject): String {
         val name = a.optString("action")
-        Log.i(TAG, "action=$name ${a.toString().take(200)}")
+        val session = a.optString("session").trim().ifEmpty { "default" }
+        Log.i(TAG, "action=$name session=$session ${a.toString().take(200)}")
 
         // 标签管理那几个动作**不要**顺手建标签：模型问“有哪些标签”不该因此多出
         // 一只空标签（`list_tabs` 之前先跑 `ensureWeb` 就会每次列完都多一只）。
         val managesTabs = name == "new_tab" || name == "list_tabs" ||
             name == "close_tab" || name == "switch_tab"
 
-        // 给了 `tab` 就先**切过去**再操作（和点浏览器的标签一个语义）。
-        // 这样“当前标签”永远就是动作实际发生的那一只，模型不用在脑子里记账。
+        // 给了 `tab` 就先**切过去**再操作；没给 `tab` 时按 `session` 路由到各自专属标签。
         if (a.has("tab") && !managesTabs) {
             val want = a.optInt("tab")
             val ok = onMain {
@@ -580,35 +588,74 @@ class BrowserController(private val app: Application) : BrowserHost {
                 return err(missingTab(want, tabIds()))
             }
         } else if (!managesTabs) {
-            // 没给 tab：确保当前标签存在（第一次用浏览器时这里建第一只）
+            val routeErr = onMain {
+                val boundId = sessionTabs[session]
+                if (boundId != null) {
+                    val at = tabs.indexOfFirst { it.id == boundId }
+                    if (at >= 0) {
+                        setCurrent(at)
+                        return@onMain null
+                    }
+                    sessionTabs.remove(session)
+                }
+                when {
+                    tabs.isEmpty() -> {
+                        val t = createTab(null)
+                        tabs.add(t)
+                        setCurrent(tabs.size - 1)
+                        sessionTabs[session] = t.id
+                        null
+                    }
+                    session == "default" -> {
+                        val t = curTab()
+                        if (t != null) sessionTabs[session] = t.id
+                        null
+                    }
+                    tabs.size < MAX_TABS -> {
+                        val t = createTab(null)
+                        tabs.add(t)
+                        setCurrent(tabs.size - 1)
+                        sessionTabs[session] = t.id
+                        null
+                    }
+                    else -> "标签太多（上限 $MAX_TABS），无法为会话 $session 新开独立标签；先 close_tab 关掉不用的"
+                }
+            } as? String
+            if (routeErr != null) return err(routeErr)
             runCatching { ensureWeb() }
         }
 
-        curTab()?.lastError = null
+        onMain { curTab()?.lastError = null }
         // 「用了这只标签」：页面上的动作，以及切过去（就是要用它）。列 / 关标签不算 ——
         // 不然一次 list_tabs 就能把当前那只一直续着（和电脑那边一样）
         val usesTab = !managesTabs || name == "switch_tab"
-        if (usesTab) curTab()?.lastUsed = SystemClock.elapsedRealtime()
+        if (usesTab) onMain { curTab()?.lastUsed = SystemClock.elapsedRealtime() }
 
         val out: JSONObject = when (name) {
             "navigate" -> navigate(a.optString("url"))
-            "get_backbone" -> getBackbone(a.optInt("max_depth", 5))
+            "get_backbone" -> getBackbone(a.optInt("limit", 200))
             "click" -> click(a)
-            "type" -> type(a.optString("selector"), a.optString("text"))
+            "hover" -> hover(a)
+            "type" -> type(a)
+            "select" -> select(a)
             "get_text" -> getText(a.optString("selector").ifEmpty { null })
             "get_readable" -> getReadable()
+            "wait_text" -> waitText(a)
+            "wait_selector" -> waitSelector(a)
             "wait_for_dom_stable" -> waitForDomStable(a)
             "scroll" -> scroll(a)
             "screenshot" -> screenshot(a.optBoolean("full_page", false))
             "back" -> goBack()
-            "press" -> press(a.optString("key"))
+            "forward" -> goForward()
+            "reload" -> reload()
+            "press" -> press(a)
             "find_elements" -> findElements(a.optString("selector"))
             "set_user_agent" -> setUserAgent(a.optString("user_agent"))
             "js" -> runJs(a.optString("script"))
-            "new_tab" -> newTab(a.optString("url").ifEmpty { null })
-            "list_tabs" -> listTabs()
-            "switch_tab" -> switchTab(a.optInt("tab", -1))
-            "close_tab" -> closeTab(a.optInt("tab", 0))
+            "new_tab" -> newTab(a.optString("url").ifEmpty { null }, session)
+            "list_tabs" -> listTabs(session)
+            "switch_tab" -> switchTab(a.optInt("tab", -1), session)
+            "close_tab" -> closeTab(a.optInt("tab", 0), session)
             else -> return err("未知动作: $name")
         }
 
@@ -648,9 +695,10 @@ class BrowserController(private val app: Application) : BrowserHost {
             } else if (t.dead) {
                 Log.w(TAG, "标签 ${t.id} 坏了，就地重开一只")
                 val at = currentIdx
+                val keepId = t.id
                 val keep = runCatching { t.web.url }.getOrNull()
                 runCatching { t.web.destroy() }
-                val fresh = createTab(keep)
+                val fresh = createTab(keep, forcedId = keepId)
                 tabs[at] = fresh
                 setCurrent(at)
                 t = fresh
@@ -679,6 +727,7 @@ class BrowserController(private val app: Application) : BrowserHost {
         val at = tabs.indexOf(tab)
         if (at < 0) return
         tabs.removeAt(at)
+        sessionTabs.entries.removeAll { it.value == tab.id }
         // 面板正挂着它的话先摘下来，再销毁
         (tab.web.parent as? android.view.ViewGroup)?.removeView(tab.web)
         runCatching { tab.web.destroy() }
@@ -692,9 +741,9 @@ class BrowserController(private val app: Application) : BrowserHost {
      * 先建 WebView、再建 Tab、再 `configure`，是因为回调要引用 tab 的计数器；
      * 反过来（先 tab 后 view）在 Kotlin 里就得用可空变量兜圈子。
      */
-    private fun createTab(url: String?): Tab {
+    private fun createTab(url: String?, forcedId: Int? = null): Tab {
         val v = WebView(app)
-        val tab = Tab(allocTabId(), v)
+        val tab = Tab(forcedId ?: allocTabId(), v)
         configureWebView(v, tab)
         if (!url.isNullOrEmpty()) v.loadUrl(url)
         return tab
@@ -901,60 +950,141 @@ class BrowserController(private val app: Application) : BrowserHost {
         JSONObject(eval(pageInfoJs()))
     }.getOrNull()
 
-    private fun getBackbone(maxDepth: Int): JSONObject {
+    private fun isLocalUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val uri = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return false
+        if (uri.scheme.equals("file", ignoreCase = true)) return true
+        val h = uri.host?.lowercase().orEmpty()
+        return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]" || h.endsWith(".localhost")
+    }
+
+    /** 同标签自动节流：避免非本地站点上连续高频操作触发风控（fast=true 或本地地址自动豁免） */
+    private fun paceIfNeeded(fast: Boolean) {
+        if (fast) return
+        val t = active ?: return
+        val url = onMain { t.web.url } as? String
+        if (isLocalUrl(url)) return
+        val now = SystemClock.elapsedRealtime()
+        val last = t.lastActionAt
+        if (last > 0L) {
+            val gap = Random.nextLong(250L, 551L)
+            val wait = gap - (now - last)
+            if (wait > 0L) pause(wait)
+        }
+        t.lastActionAt = SystemClock.elapsedRealtime()
+    }
+
+    private fun getBackbone(limit: Int): JSONObject {
         ensureWeb()
-        val raw = eval(backboneJs(maxDepth.coerceIn(1, 10)), timeout = JS_TIMEOUT_MS)
+        val raw = eval(backboneJs(limit.coerceIn(20, 400)), timeout = JS_TIMEOUT_MS)
         val json = runCatching { JSONObject(raw) }.getOrNull()
             ?: return errObj("读页面结构失败")
         if (json.has("error")) return errObj(json.optString("error"))
 
         var text = json.optString("text")
         if (text.length > BACKBONE_MAX_CHARS) {
-            text = text.take(BACKBONE_MAX_CHARS) + "\n…（树太长，已截断；用 selector 缩小范围或调小 max_depth）"
+            text = text.take(BACKBONE_MAX_CHARS) + "\n…（内容过长，已截断）"
         }
-        val info = pageInfo()
-        return ok(
-            "页面结构（${json.optInt("nodes")} 个节点，深度 ${json.optInt("depth")}）：\n$text",
-            info?.optString("url").orEmpty(),
-            info?.optString("title").orEmpty(),
-        )
+        val url = json.optString("url").ifEmpty { pageInfo()?.optString("url").orEmpty() }
+        val title = json.optString("title").ifEmpty { pageInfo()?.optString("title").orEmpty() }
+        return ok(text, url, title)
     }
 
     private fun click(a: JSONObject): JSONObject {
         ensureWeb()
-        val sel = a.optString("selector")
-        val js = if (sel.isNotEmpty()) {
-            clickSelJs(sel)
-        } else if (a.has("x") && a.has("y")) {
-            clickXyJs(a.optInt("x"), a.optInt("y"))
-        } else {
-            return errObj("click 需要 selector，或者 x + y")
+        val sel = a.optString("selector").trim()
+        val hasXY = a.has("x") && a.has("y")
+        if (sel.isEmpty() && !hasXY) {
+            return errObj("click 需要 selector（@eN / CSS / 'x,y'），或者 x + y")
         }
+        val fast = a.optBoolean("fast", false)
+        val waitMs = a.optLong("wait_ms", 0L).coerceIn(0L, 5000L)
+        val params = JSONObject().put("fast", fast)
+        if (sel.isNotEmpty()) params.put("selector", sel)
+        if (hasXY) {
+            params.put("x", a.optDouble("x"))
+            params.put("y", a.optDouble("y"))
+        }
+        paceIfNeeded(fast)
         val snap = navCounters().first
-        val out = evalToJson(js) ?: return errObj("点击失败")
+        val out = evalAsync(js("click", params.toString())) ?: return errObj("点击失败")
         out.optString("error").takeIf { it.isNotEmpty() }?.let { return errObj(it) }
 
+        if (waitMs > 0L) pause(waitMs)
         settleAfterAction(snap)
         val info = pageInfo()
-        val matched = out.optInt("matched", 1)
-        val extra = if (matched > 1) "（selector 匹配到 $matched 个，点的是第一个）" else ""
+        val url = info?.optString("url").orEmpty()
+        val title = info?.optString("title").orEmpty()
+        if (out.optBoolean("navigated", false)) {
+            return ok("已点击并跳转到 $url", url, title)
+        }
+        val checkedTail = if (out.has("checked")) {
+            if (out.optBoolean("checked")) " [checked]" else " [unchecked]"
+        } else {
+            ""
+        }
+        val label = out.optString("label").ifEmpty { out.optString("text") }.take(80)
+        return ok("已点击 <${out.optString("tag")}> $label$checkedTail", url, title)
+    }
+
+    private fun hover(a: JSONObject): JSONObject {
+        val sel = a.optString("selector").trim()
+        if (sel.isEmpty()) return errObj("缺少参数 selector")
+        ensureWeb()
+        val fast = a.optBoolean("fast", false)
+        paceIfNeeded(fast)
+        val params = JSONObject().put("selector", sel).put("fast", fast)
+        val out = evalAsync(js("hover", params.toString())) ?: return errObj("悬停失败")
+        out.optString("error").takeIf { it.isNotEmpty() }?.let { return errObj(it) }
+        pause(150)
+        val info = pageInfo()
         return ok(
-            "已点击 <${out.optString("tag")}> ${out.optString("text").take(80)}$extra",
+            "已悬停 <${out.optString("tag")}> ${out.optString("label").take(80)}",
             info?.optString("url").orEmpty(),
             info?.optString("title").orEmpty(),
         )
     }
 
-    private fun type(sel: String?, text: String?): JSONObject {
-        if (sel.isNullOrEmpty()) return errObj("缺少参数 selector")
+    private fun type(a: JSONObject): JSONObject {
+        val sel = a.optString("selector").trim()
+        if (sel.isEmpty()) return errObj("缺少参数 selector")
+        val text = a.optString("text")
+        val submit = a.optBoolean("submit", false)
+        val fast = a.optBoolean("fast", false)
         ensureWeb()
+        paceIfNeeded(fast)
         val snap = navCounters().first
-        val out = evalToJson(typeJs(sel, text.orEmpty())) ?: return errObj("输入失败")
+        val params = JSONObject()
+            .put("selector", sel)
+            .put("text", text)
+            .put("submit", submit)
+            .put("fast", fast)
+        val out = evalAsync(js("type", params.toString())) ?: return errObj("输入失败")
         out.optString("error").takeIf { it.isNotEmpty() }?.let { return errObj(it) }
         settleAfterAction(snap)
-        val matched = out.optInt("matched", 1)
-        val extra = if (matched > 1) "（selector 匹配到 $matched 个，填的是第一个）" else ""
-        return ok("已往 ${sel} 输入 ${out.optInt("length")} 个字符$extra")
+        val len = out.optInt("length", text.length)
+        val tail = if (submit) "并提交" else ""
+        return ok("已往 $sel 输入 $len 个字符$tail")
+    }
+
+    private fun select(a: JSONObject): JSONObject {
+        val sel = a.optString("selector").trim()
+        if (sel.isEmpty()) return errObj("缺少参数 selector")
+        val value = a.optString("value")
+        val fast = a.optBoolean("fast", false)
+        ensureWeb()
+        paceIfNeeded(fast)
+        val snap = navCounters().first
+        val params = JSONObject().put("selector", sel).put("value", value)
+        val out = evalToJson(js("select", params.toString())) ?: return errObj("选择失败")
+        out.optString("error").takeIf { it.isNotEmpty() }?.let { return errObj(it) }
+        settleAfterAction(snap)
+        val info = pageInfo()
+        return ok(
+            "已选择 ${out.optString("label")}（value=${out.optString("value")}）",
+            info?.optString("url").orEmpty(),
+            info?.optString("title").orEmpty(),
+        )
     }
 
     private fun getText(sel: String?): JSONObject {
@@ -967,7 +1097,11 @@ class BrowserController(private val app: Application) : BrowserHost {
             text = text.take(TEXT_MAX_CHARS) + "\n…（已截断）"
         }
         val head = if (sel.isNullOrEmpty()) "整页正文" else "$sel 的文本"
-        return ok("$head（${out.optInt("length")} 字）：\n$text")
+        return ok(
+            "$head（${out.optInt("length")} 字）：\n$text",
+            out.optString("url"),
+            out.optString("title"),
+        )
     }
 
     /**
@@ -983,12 +1117,67 @@ class BrowserController(private val app: Application) : BrowserHost {
         return out.put("ok", true)
     }
 
+    private fun waitText(a: JSONObject): JSONObject {
+        val needle = a.optString("text").trim()
+        if (needle.isEmpty()) return errObj("缺少参数 text")
+        ensureWeb()
+        val seconds = a.optInt("timeout", 10).coerceIn(1, 30)
+        val t0 = System.currentTimeMillis()
+        val deadline = t0 + seconds * 1000L
+        val probeJs = js("check_text", JSONObject().put("text", needle).toString())
+        while (System.currentTimeMillis() < deadline) {
+            val out = runCatching { evalToJson(probeJs) }.getOrNull()
+            if (out != null) {
+                out.optString("error").takeIf { it.isNotEmpty() }?.let { return errObj(it) }
+                if (out.optBoolean("found", false)) {
+                    val ms = System.currentTimeMillis() - t0
+                    return ok(
+                        "已等到文本 \"$needle\"（用时 ${ms}ms）",
+                        out.optString("url"),
+                        out.optString("title"),
+                    )
+                }
+            }
+            pause(150)
+        }
+        return errObj("等待文本 \"$needle\" 超时（${seconds}s）")
+    }
+
+    private fun waitSelector(a: JSONObject): JSONObject {
+        val sel = a.optString("selector").trim()
+        if (sel.isEmpty()) return errObj("缺少参数 selector")
+        ensureWeb()
+        val state = if (a.optString("state").equals("hidden", ignoreCase = true)) "hidden" else "visible"
+        val seconds = a.optInt("timeout", 10).coerceIn(1, 30)
+        val t0 = System.currentTimeMillis()
+        val deadline = t0 + seconds * 1000L
+        val probeJs = js("check_selector", JSONObject().put("selector", sel).put("state", state).toString())
+        while (System.currentTimeMillis() < deadline) {
+            val out = runCatching { evalToJson(probeJs) }.getOrNull()
+            if (out != null) {
+                out.optString("error").takeIf { it.isNotEmpty() }?.let { return errObj(it) }
+                if (out.optBoolean("matched", false)) {
+                    val ms = System.currentTimeMillis() - t0
+                    val desc = if (state == "hidden") "消失" else "可见"
+                    return ok(
+                        "选择器 $sel 已$desc（用时 ${ms}ms）",
+                        out.optString("url"),
+                        out.optString("title"),
+                    )
+                }
+            }
+            pause(150)
+        }
+        val desc = if (state == "hidden") "隐藏" else "可见"
+        return errObj("等待选择器 \"$sel\"（$desc）超时（${seconds}s）")
+    }
+
     // -----------------------------------------------------------------------
     // 标签页动作
     // -----------------------------------------------------------------------
 
-    /** 开一只新标签（可选直接打开 url） */
-    private fun newTab(url: String?): JSONObject {
+    /** 开一只新标签（可选直接打开 url），并绑定到当前 session */
+    private fun newTab(url: String?, session: String): JSONObject {
         val have = onMain { tabs.size } as? Int ?: 0
         if (have >= MAX_TABS) {
             return errObj(
@@ -998,7 +1187,11 @@ class BrowserController(private val app: Application) : BrowserHost {
         val target = if (url.isNullOrEmpty()) null else normalizeUrl(url)
         if (!url.isNullOrEmpty() && target == null) return errObj("只支持 http/https：$url")
 
-        val t = onMain { newTabAt(null) } as? Tab ?: return errObj("开标签失败")
+        val t = onMain {
+            val created = newTabAt(null)
+            sessionTabs[session] = created.id
+            created
+        } as? Tab ?: return errObj("开标签失败")
         if (target != null) {
             // 先建空标签切过去，再自己 loadUrl：这样计数器的快照一定是这只页的
             val snap = navCounters().first
@@ -1018,11 +1211,11 @@ class BrowserController(private val app: Application) : BrowserHost {
     }
 
     /** 列出所有标签（只回数据，文字在核心里排）。多标签时模型靠它记账 */
-    private fun listTabs(): JSONObject {
+    private fun listTabs(session: String): JSONObject {
         // 模型看过现在有哪些了：被空闲回收的那些号可以重用了（见 [allocTabId]）
         reaped.clear()
         val list = onMain {
-            val cur = curTab()?.id
+            val cur = sessionTabs[session] ?: curTab()?.id
             JSONArray().apply {
                 for (t in tabs) {
                     put(
@@ -1038,12 +1231,13 @@ class BrowserController(private val app: Application) : BrowserHost {
         return JSONObject().put("ok", true).put("list", list)
     }
 
-    /** 切到某只标签 */
-    private fun switchTab(id: Int): JSONObject {
+    /** 切到某只标签，并绑定到当前 session */
+    private fun switchTab(id: Int, session: String): JSONObject {
         val okSwitch = onMain {
             val at = tabs.indexOfFirst { it.id == id }
             if (at < 0) return@onMain false
             setCurrent(at)
+            sessionTabs[session] = id
             refreshAttached()
             true
         } as? Boolean ?: false
@@ -1057,9 +1251,9 @@ class BrowserController(private val app: Application) : BrowserHost {
             .put("title", info?.optString("title").orEmpty())
     }
 
-    /** 关一只标签。不给 `tab` 就是关当前这只 */
-    private fun closeTab(id: Int): JSONObject {
-        val target = if (id > 0) id else (onMain { curTab()?.id } as? Int ?: 0)
+    /** 关一只标签。不给 `tab` 就是关当前 session 绑定的那只 */
+    private fun closeTab(id: Int, session: String): JSONObject {
+        val target = if (id > 0) id else (onMain { sessionTabs[session] ?: curTab()?.id } as? Int ?: 0)
         if (target == 0) return errObj("没有标签可关（用 list_tabs 看）")
         val okClose = onMain {
             val t = tabs.firstOrNull { it.id == target } ?: return@onMain false
@@ -1089,12 +1283,17 @@ class BrowserController(private val app: Application) : BrowserHost {
      *
      * Tab 同理：合成事件不移动焦点，得自己算可聚焦元素列表。
      */
-    private fun press(key: String?): JSONObject {
-        val k = (key ?: "").trim()
+    private fun press(a: JSONObject): JSONObject {
+        val k = a.optString("key").trim()
         if (k.isEmpty()) return errObj("缺少参数 key")
+        val sel = a.optString("selector").trim()
+        val fast = a.optBoolean("fast", false)
         ensureWeb()
+        paceIfNeeded(fast)
         val snap = navCounters().first
-        val out = evalToJson(pressJs(k)) ?: return errObj("按键失败")
+        val params = JSONObject().put("key", k).put("fast", fast)
+        if (sel.isNotEmpty()) params.put("selector", sel)
+        val out = evalAsync(js("press", params.toString())) ?: return errObj("按键失败")
         out.optString("error").takeIf { it.isNotEmpty() }?.let { return errObj(it) }
         settleAfterAction(snap)
         val acted = out.optString("acted")
@@ -1200,15 +1399,19 @@ class BrowserController(private val app: Application) : BrowserHost {
 
     private fun scroll(a: JSONObject): JSONObject {
         ensureWeb()
-        val dir = if (a.optString("direction") == "up") "up" else "down"
-        val amount = a.optInt("amount", 500).coerceIn(50, 5000)
-        val out = evalToJson(scrollJs(dir, amount, a.optString("selector").ifEmpty { null }))
-            ?: return errObj("滚动失败")
+        val dirRaw = a.optString("direction", "down").trim().lowercase()
+        val dir = if (dirRaw in setOf("up", "down", "top", "bottom")) dirRaw else "down"
+        val fast = a.optBoolean("fast", false)
+        val params = JSONObject().put("direction", dir).put("fast", fast)
+        if (a.has("amount")) params.put("amount", a.optInt("amount", 500).coerceIn(50, 5000))
+        val sel = a.optString("selector").trim()
+        if (sel.isNotEmpty()) params.put("selector", sel)
+        paceIfNeeded(fast)
+        val out = evalAsync(js("scroll", params.toString())) ?: return errObj("滚动失败")
         out.optString("error").takeIf { it.isNotEmpty() }?.let { return errObj(it) }
-        pause(200)
+        pause(150)
         return ok(
-            "已滚动 $dir $amount（scrollY=${out.optInt("scrollY")}/" +
-                "${out.optInt("scrollHeight")}）",
+            "已滚动 $dir（scrollY=${out.optInt("scrollY")}/${out.optInt("scrollHeight")}）",
         )
     }
 
@@ -1219,10 +1422,40 @@ class BrowserController(private val app: Application) : BrowserHost {
         val snap = navCounters().first
         onMain { w.goBack() }
         awaitLoad(snap, NAV_TIMEOUT_MS)
-        pause(SETTLE_MS)
+        awaitDomStable(SETTLE_BUDGET_MS)
         val info = pageInfo()
         return ok(
             "已后退到 ${info?.optString("url").orEmpty()}",
+            info?.optString("url").orEmpty(),
+            info?.optString("title").orEmpty(),
+        )
+    }
+
+    private fun goForward(): JSONObject {
+        val w = ensureWeb()
+        val can = onMain { w.canGoForward() } as? Boolean ?: false
+        if (!can) return errObj("没有下一页")
+        val snap = navCounters().first
+        onMain { w.goForward() }
+        awaitLoad(snap, NAV_TIMEOUT_MS)
+        awaitDomStable(SETTLE_BUDGET_MS)
+        val info = pageInfo()
+        return ok(
+            "已前进到 ${info?.optString("url").orEmpty()}",
+            info?.optString("url").orEmpty(),
+            info?.optString("title").orEmpty(),
+        )
+    }
+
+    private fun reload(): JSONObject {
+        val w = ensureWeb()
+        val snap = navCounters().first
+        onMain { w.reload() }
+        awaitLoad(snap, NAV_TIMEOUT_MS)
+        awaitDomStable(SETTLE_BUDGET_MS)
+        val info = pageInfo()
+        return ok(
+            "已刷新 ${info?.optString("url").orEmpty()}",
             info?.optString("url").orEmpty(),
             info?.optString("title").orEmpty(),
         )
@@ -1444,6 +1677,29 @@ class BrowserController(private val app: Application) : BrowserHost {
             ?: runCatching { JSONObject().put("text", raw) }.getOrNull()
     }
 
+    /**
+     * 执行异步拟人动作脚本（写入 `window.__aabRes`），每 40ms 轮询直至完成或页面跳转。
+     * 使用独立的 `__aabRes` 键，不与 `runJs` 的 `__agentJs` 冲突。
+     */
+    private fun evalAsync(js: String, timeout: Long = JS_TIMEOUT_MS): JSONObject? {
+        eval(js, timeout)
+        val limit = System.currentTimeMillis() + timeout
+        while (System.currentTimeMillis() < limit) {
+            val raw = eval(AAB_POLL_JS, timeout)
+            val j = runCatching { JSONObject(raw) }.getOrNull()
+            if (j != null) {
+                if (j.optInt("navigated", 0) == 1) {
+                    return JSONObject().put("navigated", true)
+                }
+                if (j.optInt("pending", 1) == 0) {
+                    return j.optJSONObject("res") ?: JSONObject()
+                }
+            }
+            pause(40)
+        }
+        return JSONObject().put("error", "页面动作超过 ${timeout / 1000}s 未完成")
+    }
+
     // -----------------------------------------------------------------------
     // 通用：主线程往返、结果封装
     // -----------------------------------------------------------------------
@@ -1512,21 +1768,23 @@ class BrowserController(private val app: Application) : BrowserHost {
                 "throw new Error('取页面脚本失败: ${e.message}')"
             }
 
-    private fun clickSelJs(selector: String) =
-        js("click_sel", """{"selector":${JSONObject.quote(selector)}}""")
-    private fun clickXyJs(x: Int, y: Int) = js("click_xy", """{"x":$x,"y":$y}""")
-    private fun typeJs(selector: String, text: String) =
-        js("type", """{"selector":${JSONObject.quote(selector)},"text":${JSONObject.quote(text)}}""")
     private fun getTextJs(selector: String?) =
         js("get_text", """{"selector":${JSONObject.quote(selector ?: "")}}""")
-    private fun scrollJs(direction: String, amount: Int, selector: String?) =
-        js("scroll", """{"direction":${JSONObject.quote(direction)},"amount":$amount,"selector":${JSONObject.quote(selector ?: "")}}""")
-    private fun pressJs(key: String) = js("press", """{"key":${JSONObject.quote(key)}}""")
     private fun findElementsJs(selector: String) = js("find_elements", """{"selector":${JSONObject.quote(selector)}}""")
-    private fun backboneJs(maxDepth: Int) = js("backbone", """{"max_depth":$maxDepth}""")
+    private fun backboneJs(limit: Int) = js("backbone", """{"limit":$limit}""")
     private fun targetFixJs() = js("target_fix")
     private fun domSigJs() = js("dom_sig")
     private fun pageInfoJs() = js("page_info")
+
+    /** [evalAsync] 轮询异步动作结果：`__aabRes` 消失说明动作触发了页面导航 */
+    private val AAB_POLL_JS = """
+        (function() {
+          if (typeof window.__aabRes === 'undefined') return JSON.stringify({pending: 0, navigated: 1});
+          var v = window.__aabRes;
+          if (v && v.__pending) return JSON.stringify({pending: 1});
+          return JSON.stringify({pending: 0, res: v || {}});
+        })()
+    """.trimIndent()
 
     /** [runJs] 踢出去的那一脚的结果。`pending:1` = 还没结束 —— 这个**是宿主逻辑**
      *  （`evaluateJavascript` 不会等 Promise，所以只能踢一脚再轮询），不属于共享

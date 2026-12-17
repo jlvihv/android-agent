@@ -1454,7 +1454,11 @@ fn render_browser_help_text(status: &Value, ext_dir: &str, actions: &[Value]) ->
     let _ = writeln!(out, "# Android Agent Browser API");
     let _ = writeln!(out);
     if connected {
-        let _ = writeln!(out, "状态：已连接（内置 Chrome 扩展 v{ver}，复用本机已登录浏览器，0 CDP）");
+        if status.get("backend").and_then(Value::as_str) == Some("webview") {
+            let _ = writeln!(out, "状态：已连接（Android 内置 WebView，0 CDP）");
+        } else {
+            let _ = writeln!(out, "状态：已连接（内置 Chrome 扩展 v{ver}，复用本机已登录浏览器，0 CDP）");
+        }
     } else if !ext_dir.is_empty() {
         let _ = writeln!(out, "状态：未连接 —— 请在 Chrome 扩展页加载已解压目录：{ext_dir}");
     } else {
@@ -4027,8 +4031,12 @@ async fn browser_status(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
 }
 
 #[cfg(target_os = "android")]
-async fn browser_status() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "connected": false, "android": true }))
+async fn browser_status(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "connected": st.browser().is_some(),
+        "backend": "webview",
+        "android": true,
+    }))
 }
 
 /// `Origin`（`http://host:port`）和请求的 `Host` 头是不是同一个地址。
