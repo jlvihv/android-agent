@@ -1315,21 +1315,43 @@ async fn list_procs(State(st): State<Arc<AppState>>, Query(q): Query<ProcsQuery>
     .into_response()
 }
 
-/// `POST /api/browser` → 跑一个浏览器动作（`agent browser` 走它）。
+/// `POST /api/browser` → 跑一个浏览器动作（`agent browser` 与外部 Agent 均走它）。
 ///
-/// body 是动作（`{action, url, selector, …}`）。回 `text/plain`：就是给模型看的那段
-/// 文字（见 `browser_text`），出错时以 `错误：` 开头（CLI 据此以非 0 退出）——
-/// 和工具结果、`agent search`、`agent mcp` 同一个写法。两个后端（手机的 WebView、
-/// 电脑的 ai-browser-pilot）回的都是 `{ok, text, url?, title?, …}`，`text` 本来就是给人看的，
-/// 原样透出 JSON 的话模型看到的是一串 `\n` 转义。
+/// body 是动作（`{action, session?, tab?, url, selector, …}`）。也支持通过请求头
+/// `X-Browser-Session` 指定会话名（body 里显式给了 `session` 时以 body 为准），
+/// 不同 `session` 各自维护一只专属后台标签，方便多个 Agent 并发共用同一个浏览器。
+/// 回 `text/plain`：就是给模型看的那段文字（见 `browser_text`），出错时以 `错误：`
+/// 开头（CLI 据此以非 0 退出）—— 和工具结果、`agent search`、`agent mcp` 同一个写法。
+/// 两个后端（手机的 WebView、电脑的内置 Chrome 扩展）回的都是 `{ok, text, url?, title?, …}`，
+/// `text` 本来就是给人看的，原样透出 JSON 的话模型看到的是一串 `\n` 转义。
 ///
 /// 为什么要有这个入口：
 ///
-/// 1. 沙箱里的 `agent browser` 走它 —— 于是 bash 也能脚本化地驱动浏览器
-///    （批量抓、循环翻页），截图落在 /root/.browser 里能直接用别的工具处理。
+/// 1. 沙箱里的 `agent browser` 和外部 Agent 都能直接调它（批量抓、循环翻页、多 Agent 共用），
+///    截图落在 /root/.browser 里能直接用别的工具处理。
 /// 2. 走到一次工具调用要花一整轮 LLM（钱 + 时间），调试浏览器时不现实。
 ///    有个能直接打的入口，改一行 JS 就能立刻验。
-async fn browser_action(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+async fn browser_action(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if let Some(hdr) = headers
+        .get("x-browser-session")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(obj) = body.as_object_mut() {
+            let has_session = obj
+                .get("session")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_session {
+                obj.insert("session".to_string(), json!(hdr));
+            }
+        }
+    }
     let core = Core::from(st);
     let text = match core.browser(&body.to_string()).await {
         Ok(v) => browser_text(&v),

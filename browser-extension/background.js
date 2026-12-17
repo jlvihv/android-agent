@@ -4,12 +4,14 @@
  * 直连本机 agent-core 的内置 WebSocket Bridge（默认 127.0.0.1:8787/api/browser/ws），
  * 接收 Rust 侧下发的命令并通过 Chrome Extension API 执行，与外部 ai-browser-pilot 完全隔离。
  *
- * 专属工作标签：未显式传 tabId 时，`open` / `tab_new` 会维护一只独立的后台工作标签
- * （`agentTabId`），避免覆盖用户正在浏览的页面。
+ * 专属工作标签（支持多 Agent session 隔离）：未显式传 tabId 时，每个 `session`
+ * （默认 `"default"`）各自维护一只独立的后台工作标签，既不覆盖用户正在浏览的页面，
+ * 也避免多个外部 Agent 并发操作时互相抢标签。
  */
 
-const EXT_VERSION = "1.1.0";
+const EXT_VERSION = "1.2.0";
 const DEFAULT_WS_URL = "ws" + "://127.0.0.1:8787/api/browser/ws";
+const DEFAULT_SESSION = "default";
 const KEEPALIVE_ALARM = "aab_keepalive";
 const MAX_LOGS = 40;
 
@@ -20,7 +22,8 @@ let authToken = "";
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let heartbeatTimer = null;
-let agentTabId = null;
+// Map<string, number>: sessionId -> Chrome tabId
+const sessionTabs = new Map();
 let logs = [];
 
 // ---------------------------------------------------------------------------
@@ -65,7 +68,7 @@ function getUiState() {
     wsUrl,
     authToken,
     version: EXT_VERSION,
-    agentTabId,
+    sessions: Object.fromEntries(sessionTabs),
     logs,
   };
 }
@@ -190,24 +193,45 @@ function connectWs(force = false) {
 // 专属工作标签与内容脚本辅助
 // ---------------------------------------------------------------------------
 
+function normalizeSession(session) {
+  if (typeof session !== "string") return DEFAULT_SESSION;
+  const trimmed = session.trim();
+  return trimmed || DEFAULT_SESSION;
+}
+
+function sessionTag(session) {
+  return session === DEFAULT_SESSION ? "" : `[s:${session}] `;
+}
+
+function forgetTab(tabId) {
+  let changed = false;
+  for (const [sid, tid] of sessionTabs.entries()) {
+    if (tid === tabId) {
+      sessionTabs.delete(sid);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (tabId === agentTabId) {
-    agentTabId = null;
+  if (forgetTab(tabId)) {
     broadcastUiState();
   }
 });
 
-async function getAgentTabIfAlive() {
-  if (agentTabId === null) return null;
+async function getSessionTabIfAlive(session) {
+  const tid = sessionTabs.get(session);
+  if (tid === undefined) return null;
   try {
-    return await chrome.tabs.get(agentTabId);
+    return await chrome.tabs.get(tid);
   } catch {
-    agentTabId = null;
+    sessionTabs.delete(session);
     return null;
   }
 }
 
-async function resolveTargetTab(tabId, { createIfMissing = false, url = "about:blank" } = {}) {
+async function resolveTargetTab(tabId, session, { createIfMissing = false, url = "about:blank" } = {}) {
   // 1. 显式指定了 tabId
   if (tabId !== undefined && tabId !== null) {
     const id = Number(tabId);
@@ -215,14 +239,14 @@ async function resolveTargetTab(tabId, { createIfMissing = false, url = "about:b
       return await chrome.tabs.get(id);
     }
   }
-  // 2. 优先复用 Agent 专属工作标签
-  const existing = await getAgentTabIfAlive();
+  // 2. 优先复用该 session 专属工作标签
+  const existing = await getSessionTabIfAlive(session);
   if (existing) return existing;
 
-  // 3. navigate 等需要新开页面的动作：后台创建专属标签，不覆盖用户正在看的网页
+  // 3. navigate 等需要新开页面的动作：后台创建该 session 专属标签，不覆盖用户正在看的网页
   if (createIfMissing) {
     const created = await chrome.tabs.create({ url, active: false });
-    agentTabId = created.id;
+    sessionTabs.set(session, created.id);
     broadcastUiState();
     return created;
   }
@@ -317,6 +341,9 @@ async function handleBridgeCommand(id, action, params) {
 }
 
 async function dispatchAction(action, params) {
+  const session = normalizeSession(params.session);
+  const stag = sessionTag(session);
+
   switch (action) {
     case "tabs": {
       const [allTabs, allWins] = await Promise.all([
@@ -324,21 +351,31 @@ async function dispatchAction(action, params) {
         chrome.windows.getAll({ populate: false }),
       ]);
       const focusedMap = new Map(allWins.map((w) => [w.id, Boolean(w.focused)]));
+      const myTab = await getSessionTabIfAlive(session);
+      const myTabId = myTab ? myTab.id : null;
+      const tabSessions = new Map();
+      for (const [sid, tid] of sessionTabs.entries()) {
+        const list = tabSessions.get(tid) || [];
+        list.push(sid);
+        tabSessions.set(tid, list);
+      }
       const data = allTabs.map((t) => {
         const windowFocused = Boolean(focusedMap.get(t.windowId));
+        const sessions = tabSessions.get(t.id) || [];
         return {
           id: t.id,
           windowId: t.windowId,
           windowFocused,
           active: Boolean(t.active),
-          isAgent: t.id === agentTabId,
-          isCurrent: agentTabId !== null ? t.id === agentTabId : Boolean(t.active && windowFocused),
+          isAgent: sessions.length > 0,
+          sessions,
+          isCurrent: myTabId !== null ? t.id === myTabId : Boolean(t.active && windowFocused),
           title: t.title || "",
           url: t.url || "",
           status: t.status || "",
         };
       });
-      addLog("info", "tabs", `列出 ${data.length} 个标签页`);
+      addLog("info", "tabs", `${stag}列出 ${data.length} 个标签页`);
       return { ok: true, data };
     }
 
@@ -348,52 +385,51 @@ async function dispatchAction(action, params) {
         url,
         active: Boolean(params.active),
       });
-      agentTabId = tab.id;
+      sessionTabs.set(session, tab.id);
       broadcastUiState();
       if (params.wait !== false && /^https?:\/\//i.test(url)) {
         await waitForTabComplete(tab.id, params.timeout || 15000);
       }
       const finalTab = await chrome.tabs.get(tab.id);
-      addLog("success", "tab_new", `[${finalTab.id}] ${finalTab.url}`);
-      return { ok: true, data: { id: finalTab.id, title: finalTab.title || "", url: finalTab.url || "" } };
+      addLog("success", "tab_new", `${stag}[${finalTab.id}] ${finalTab.url}`);
+      return { ok: true, data: { id: finalTab.id, title: finalTab.title || "", url: finalTab.url || "", session } };
     }
 
     case "tab_switch": {
       const tabId = Number(params.tabId);
       if (!Number.isFinite(tabId)) throw new Error("缺少有效的 tabId");
       const tab = await chrome.tabs.get(tabId);
-      agentTabId = tab.id;
+      sessionTabs.set(session, tab.id);
       broadcastUiState();
-      addLog("success", "tab_switch", `工作标签切到 [${tab.id}]`);
-      return { ok: true, data: { id: tab.id, title: tab.title || "", url: tab.url || "" } };
+      addLog("success", "tab_switch", `${stag}工作标签切到 [${tab.id}]`);
+      return { ok: true, data: { id: tab.id, title: tab.title || "", url: tab.url || "", session } };
     }
 
     case "tab_close": {
-      const tab = await resolveTargetTab(params.tabId);
+      const tab = await resolveTargetTab(params.tabId, session);
       await chrome.tabs.remove(tab.id);
-      if (tab.id === agentTabId) {
-        agentTabId = null;
+      if (forgetTab(tab.id)) {
         broadcastUiState();
       }
-      addLog("success", "tab_close", `关闭 [${tab.id}]`);
-      return { ok: true, data: { closedTabId: tab.id } };
+      addLog("success", "tab_close", `${stag}关闭 [${tab.id}]`);
+      return { ok: true, data: { closedTabId: tab.id, session } };
     }
 
     case "open": {
       if (!params.url) throw new Error("缺少 url 参数");
       let tab;
       if (params.tabId !== undefined && params.tabId !== null) {
-        tab = await resolveTargetTab(params.tabId);
+        tab = await resolveTargetTab(params.tabId, session);
         await chrome.tabs.update(tab.id, { url: params.url });
       } else {
-        const existing = await getAgentTabIfAlive();
+        const existing = await getSessionTabIfAlive(session);
         if (existing) {
           tab = existing;
           await chrome.tabs.update(tab.id, { url: params.url });
         } else {
-          // 首次 navigate：在后台新建专属工作标签，绝不覆盖用户正在看的网页
+          // 首次 navigate：在后台新建该 session 的专属工作标签，绝不覆盖用户正在看的网页
           tab = await chrome.tabs.create({ url: params.url, active: false });
-          agentTabId = tab.id;
+          sessionTabs.set(session, tab.id);
           broadcastUiState();
         }
       }
@@ -401,47 +437,47 @@ async function dispatchAction(action, params) {
         await waitForTabComplete(tab.id, params.timeout || 15000);
       }
       const updated = await chrome.tabs.get(tab.id);
-      addLog("success", "open", `[${updated.id}] ${updated.url || params.url}`);
-      return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
+      addLog("success", "open", `${stag}[${updated.id}] ${updated.url || params.url}`);
+      return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "", session } };
     }
 
     case "back": {
-      const tab = await resolveTargetTab(params.tabId);
+      const tab = await resolveTargetTab(params.tabId, session);
       await chrome.tabs.goBack(tab.id);
       await waitForTabComplete(tab.id, 8000);
       const updated = await chrome.tabs.get(tab.id);
-      addLog("info", "back", `标签 [${tab.id}] 后退`);
+      addLog("info", "back", `${stag}标签 [${tab.id}] 后退`);
       return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
     }
 
     case "forward": {
-      const tab = await resolveTargetTab(params.tabId);
+      const tab = await resolveTargetTab(params.tabId, session);
       await chrome.tabs.goForward(tab.id);
       await waitForTabComplete(tab.id, 8000);
       const updated = await chrome.tabs.get(tab.id);
-      addLog("info", "forward", `标签 [${tab.id}] 前进`);
+      addLog("info", "forward", `${stag}标签 [${tab.id}] 前进`);
       return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
     }
 
     case "reload": {
-      const tab = await resolveTargetTab(params.tabId);
+      const tab = await resolveTargetTab(params.tabId, session);
       await chrome.tabs.reload(tab.id, { bypassCache: Boolean(params.bypassCache) });
       if (params.wait !== false) {
         await waitForTabComplete(tab.id, 15000);
       }
       const updated = await chrome.tabs.get(tab.id);
-      addLog("info", "reload", `标签 [${tab.id}] 已刷新`);
+      addLog("info", "reload", `${stag}标签 [${tab.id}] 已刷新`);
       return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
     }
 
     case "screenshot": {
-      const tab = await resolveTargetTab(params.tabId);
+      const tab = await resolveTargetTab(params.tabId, session);
       if (!tab.active) {
         await chrome.tabs.update(tab.id, { active: true });
       }
       const rawUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
       const processed = await compressDataUrl(rawUrl, params.quality);
-      addLog("success", "screenshot", `截取标签 [${tab.id}]`);
+      addLog("success", "screenshot", `${stag}截取标签 [${tab.id}]`);
       return {
         ok: true,
         data: {
@@ -456,7 +492,7 @@ async function dispatchAction(action, params) {
 
     case "eval": {
       if (!params.code) throw new Error("缺少 code 参数");
-      const tab = await resolveTargetTab(params.tabId);
+      const tab = await resolveTargetTab(params.tabId, session);
       if (!tab.url || !/^(https?|file):\/\//i.test(tab.url)) {
         throw new Error("当前页面不支持执行脚本（可能是 chrome:// 或空白页）");
       }
@@ -500,7 +536,7 @@ async function dispatchAction(action, params) {
           hint: isTT ? "该站点启用了 Trusted Types，请改用 snapshot / get_text / click / type 等内置 DOM 动作" : "",
         };
       }
-      addLog("info", "eval", String(params.code).slice(0, 60));
+      addLog("info", "eval", `${stag}${String(params.code).slice(0, 60)}`);
       return {
         ok: true,
         data: {
@@ -513,7 +549,7 @@ async function dispatchAction(action, params) {
 
     default: {
       // 其余 DOM 级动作统一转发给目标标签的 content.js
-      const tab = await resolveTargetTab(params.tabId);
+      const tab = await resolveTargetTab(params.tabId, session);
       if (!tab.url || !/^(https?|file):\/\//i.test(tab.url)) {
         throw new Error(`当前页面（${tab.url || "空白页"}）不支持 DOM 操作`);
       }
@@ -523,7 +559,7 @@ async function dispatchAction(action, params) {
         params,
       });
       if (res?.ok) {
-        addLog("info", action, `[${tab.id}] OK`);
+        addLog("info", action, `${stag}[${tab.id}] OK`);
       }
       return res || { ok: false, error: `页面未响应动作：${action}` };
     }

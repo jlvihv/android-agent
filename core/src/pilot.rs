@@ -386,52 +386,59 @@ impl PilotBrowser {
     }
 
     fn run(&self, name: &str, a: &Value) -> Result<Value, String> {
-        let tab = a.get("tab").and_then(Value::as_i64);
+        let target = Target {
+            tab: a.get("tab").and_then(Value::as_i64),
+            session: a
+                .get("session")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        };
         match name {
-            "navigate" => self.act_navigate(a, tab),
-            "get_backbone" => self.act_backbone(tab),
-            "click" => self.act_click(a, tab),
-            "hover" => self.act_hover(a, tab),
-            "type" => self.act_type(a, tab),
-            "select" => self.act_select(a, tab),
-            "get_text" => self.act_get_text(a, tab),
-            "get_readable" => self.act_get_readable(tab),
-            "wait_for_dom_stable" => self.act_wait_stable(a, tab),
-            "wait_text" => self.act_wait_text(a, tab),
-            "wait_selector" => self.act_wait_selector(a, tab),
-            "scroll" => self.act_scroll(a, tab),
-            "screenshot" => self.act_screenshot(a, tab),
-            "back" => self.act_back(tab),
-            "forward" => self.act_forward(tab),
-            "reload" => self.act_reload(tab),
-            "press" => self.act_press(a, tab),
-            "find_elements" => self.act_find_elements(a, tab),
+            "navigate" => self.act_navigate(a, target),
+            "get_backbone" => self.act_backbone(target),
+            "click" => self.act_click(a, target),
+            "hover" => self.act_hover(a, target),
+            "type" => self.act_type(a, target),
+            "select" => self.act_select(a, target),
+            "get_text" => self.act_get_text(a, target),
+            "get_readable" => self.act_get_readable(target),
+            "wait_for_dom_stable" => self.act_wait_stable(a, target),
+            "wait_text" => self.act_wait_text(a, target),
+            "wait_selector" => self.act_wait_selector(a, target),
+            "scroll" => self.act_scroll(a, target),
+            "screenshot" => self.act_screenshot(a, target),
+            "back" => self.act_back(target),
+            "forward" => self.act_forward(target),
+            "reload" => self.act_reload(target),
+            "press" => self.act_press(a, target),
+            "find_elements" => self.act_find_elements(a, target),
             "set_user_agent" => Err(
                 "当前桌面浏览器后端是内置本机 Chrome 扩展，不支持动态切换 UA/视口；请直接按当前浏览器窗口操作"
                     .into(),
             ),
-            "js" => self.act_js(a, tab),
-            "new_tab" => self.act_new_tab(a),
-            "list_tabs" => self.act_list_tabs(),
-            "switch_tab" => self.act_switch_tab(a),
-            "close_tab" => self.act_close_tab(a),
+            "js" => self.act_js(a, target),
+            "new_tab" => self.act_new_tab(a, target),
+            "list_tabs" => self.act_list_tabs(target),
+            "switch_tab" => self.act_switch_tab(a, target),
+            "close_tab" => self.act_close_tab(target),
             other => Err(format!("未知动作: {other}（支持：{}）", ACTIONS.join(" "))),
         }
     }
 
-    fn act_navigate(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_navigate(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let raw = a.get("url").and_then(Value::as_str).unwrap_or("").trim();
         if raw.is_empty() {
             return Err("缺少参数 url".into());
         }
-        let target = normalize_url(raw).ok_or_else(|| format!("只支持 http/https：{raw}"))?;
+        let dest = normalize_url(raw).ok_or_else(|| format!("只支持 http/https：{raw}"))?;
         let data = self.call(
             "open",
-            with_tab(json!({ "url": target, "wait": true }), tab),
+            with_target(json!({ "url": dest, "wait": true }), target),
             LONG_TIMEOUT_MS,
         )?;
         let real = str_field(&data, "url");
-        let url = if real.is_empty() { target } else { real };
+        let url = if real.is_empty() { dest } else { real };
         let title = str_field(&data, "title");
         let mut text = format!("已打开 {url}");
         if !title.is_empty() {
@@ -443,14 +450,14 @@ impl PilotBrowser {
             "url": url,
             "title": title,
         });
-        if let Some(id) = data.get("id").and_then(Value::as_i64).or(tab) {
+        if let Some(id) = data.get("id").and_then(Value::as_i64).or(target.tab) {
             out["tab"] = json!(id);
         }
         Ok(out)
     }
 
-    fn act_backbone(&self, tab: Option<i64>) -> Result<Value, String> {
-        let data = self.call("snapshot", with_tab(json!({}), tab), DEFAULT_TIMEOUT_MS)?;
+    fn act_backbone(&self, target: Target<'_>) -> Result<Value, String> {
+        let data = self.call("snapshot", with_target(json!({}), target), DEFAULT_TIMEOUT_MS)?;
         let mut text = str_field(&data, "formatted");
         if text.is_empty() {
             text = data.to_string();
@@ -463,16 +470,16 @@ impl PilotBrowser {
             "ok": true,
             "text": text,
         });
-        attach_page_meta(&mut out, &data, tab);
+        attach_page_meta(&mut out, &data, target.tab);
         Ok(out)
     }
 
-    fn act_click(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_click(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
         if !sel.is_empty() {
             let data = self.call(
                 "click",
-                with_tab(json!({ "target": sel }), tab),
+                with_target(json!({ "target": sel }), target),
                 DEFAULT_TIMEOUT_MS,
             )?;
             let tag = str_field(&data, "tag");
@@ -486,7 +493,7 @@ impl PilotBrowser {
                 let _ = write!(text, " [checked={checked}]");
             }
             let mut out = json!({ "ok": true, "text": text });
-            attach_page_meta(&mut out, &data, tab);
+            attach_page_meta(&mut out, &data, target.tab);
             return Ok(out);
         }
 
@@ -502,7 +509,7 @@ impl PilotBrowser {
                     return {{ tag: el.tagName.toLowerCase(), text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 80), url: location.href, title: document.title }}; \
                 }})()"
             );
-            let res = self.eval_main(&code, tab, DEFAULT_TIMEOUT_MS)?;
+            let res = self.eval_main(&code, target, DEFAULT_TIMEOUT_MS)?;
             if let Some(err) = res.get("error").and_then(Value::as_str) {
                 return Err(err.to_string());
             }
@@ -512,14 +519,14 @@ impl PilotBrowser {
                 "ok": true,
                 "text": format!("已点击 ({x}, {y}) <{tag}> {label}"),
             });
-            attach_page_meta(&mut out, &res, tab);
+            attach_page_meta(&mut out, &res, target.tab);
             return Ok(out);
         }
 
         Err("click 需要 selector（或 @eN 引用），或者 x + y".into())
     }
 
-    fn act_type(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_type(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
         if sel.is_empty() {
             return Err("缺少参数 selector".into());
@@ -528,7 +535,7 @@ impl PilotBrowser {
         let submit = a.get("submit").and_then(Value::as_bool).unwrap_or(false);
         let data = self.call(
             "fill",
-            with_tab(json!({ "target": sel, "text": text, "submit": submit }), tab),
+            with_target(json!({ "target": sel, "text": text, "submit": submit }), target),
             DEFAULT_TIMEOUT_MS,
         )?;
         let len = data
@@ -539,18 +546,18 @@ impl PilotBrowser {
             "ok": true,
             "text": format!("已往 {sel} 输入 {len} 个字符"),
         });
-        if let Some(t) = tab {
+        if let Some(t) = target.tab {
             out["tab"] = json!(t);
         }
         Ok(out)
     }
 
-    fn act_get_text(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_get_text(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
         if sel.is_empty() {
             let data = self.call(
                 "text",
-                with_tab(json!({ "maxLength": TEXT_MAX_CHARS }), tab),
+                with_target(json!({ "maxLength": TEXT_MAX_CHARS }), target),
                 DEFAULT_TIMEOUT_MS,
             )?;
             let mut body = str_field(&data, "text");
@@ -562,7 +569,7 @@ impl PilotBrowser {
                 "ok": true,
                 "text": format!("正文（{total} 字）：\n{body}"),
             });
-            attach_page_meta(&mut out, &data, tab);
+            attach_page_meta(&mut out, &data, target.tab);
             return Ok(out);
         }
 
@@ -575,7 +582,7 @@ impl PilotBrowser {
                 return {{ text: t, length: t.length, url: location.href, title: document.title }}; \
             }})()"
         );
-        let res = self.eval_main(&code, tab, DEFAULT_TIMEOUT_MS)?;
+        let res = self.eval_main(&code, target, DEFAULT_TIMEOUT_MS)?;
         if let Some(err) = res.get("error").and_then(Value::as_str) {
             return Err(err.to_string());
         }
@@ -591,28 +598,28 @@ impl PilotBrowser {
             "ok": true,
             "text": format!("{sel} 的文本（{total} 字）：\n{body}"),
         });
-        attach_page_meta(&mut out, &res, tab);
+        attach_page_meta(&mut out, &res, target.tab);
         Ok(out)
     }
 
     /// 只取渲染后的整页 HTML：抽正文和溢出截断统一在 `Core::browser` 里走 `readable_reply`。
-    fn act_get_readable(&self, tab: Option<i64>) -> Result<Value, String> {
+    fn act_get_readable(&self, target: Target<'_>) -> Result<Value, String> {
         let code = "({ html: document.documentElement ? document.documentElement.outerHTML : '', url: location.href, title: document.title })";
-        if let Ok(res) = self.eval_main(code, tab, DEFAULT_TIMEOUT_MS) {
+        if let Ok(res) = self.eval_main(code, target, DEFAULT_TIMEOUT_MS) {
             let html = str_field(&res, "html");
             if !html.is_empty() {
                 let mut out = json!({
                     "ok": true,
                     "html": html,
                 });
-                attach_page_meta(&mut out, &res, tab);
+                attach_page_meta(&mut out, &res, target.tab);
                 return Ok(out);
             }
         }
         // 兜底：若页面启用了 Trusted Types 禁止 eval，退回 content script 的 html 命令
         let data = self.call(
             "html",
-            with_tab(json!({ "maxLength": 200_000 }), tab),
+            with_target(json!({ "maxLength": 200_000 }), target),
             DEFAULT_TIMEOUT_MS,
         )?;
         let html = str_field(&data, "html");
@@ -620,11 +627,11 @@ impl PilotBrowser {
             "ok": true,
             "html": html,
         });
-        attach_page_meta(&mut out, &data, tab);
+        attach_page_meta(&mut out, &data, target.tab);
         Ok(out)
     }
 
-    fn act_wait_stable(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_wait_stable(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let secs = a
             .get("timeout")
             .and_then(Value::as_i64)
@@ -647,14 +654,14 @@ impl PilotBrowser {
                 return {{ moved: before !== last, url: location.href, title: document.title }}; \
             }})()"
         );
-        match self.eval_main(&code, tab, budget_ms + 5_000) {
+        match self.eval_main(&code, target, budget_ms + 5_000) {
             Ok(res) => {
                 let moved = res.get("moved").and_then(Value::as_bool).unwrap_or(false);
                 let mut out = json!({
                     "ok": true,
                     "text": if moved { "页面已经安定（内容有更新）" } else { "页面已经安定（内容没变）" },
                 });
-                attach_page_meta(&mut out, &res, tab);
+                attach_page_meta(&mut out, &res, target.tab);
                 Ok(out)
             }
             Err(_) => {
@@ -663,7 +670,7 @@ impl PilotBrowser {
                     "ok": true,
                     "text": "已等待页面安定",
                 });
-                if let Some(t) = tab {
+                if let Some(t) = target.tab {
                     out["tab"] = json!(t);
                 }
                 Ok(out)
@@ -671,7 +678,7 @@ impl PilotBrowser {
         }
     }
 
-    fn act_scroll(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_scroll(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let dir = a.get("direction").and_then(Value::as_str).unwrap_or("down");
         let amount = a.get("amount").and_then(Value::as_i64);
         let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
@@ -681,14 +688,14 @@ impl PilotBrowser {
             if let Some(amt) = amount {
                 params["amount"] = json!(amt);
             }
-            let data = self.call("scroll", with_tab(params, tab), DEFAULT_TIMEOUT_MS)?;
+            let data = self.call("scroll", with_target(params, target), DEFAULT_TIMEOUT_MS)?;
             let y = data.get("scrollY").and_then(Value::as_i64).unwrap_or(0);
             let h = data.get("scrollHeight").and_then(Value::as_i64).unwrap_or(0);
             let mut out = json!({
                 "ok": true,
                 "text": format!("滚动 window（{dir}）：y={y} / {h}"),
             });
-            if let Some(t) = tab {
+            if let Some(t) = target.tab {
                 out["tab"] = json!(t);
             }
             return Ok(out);
@@ -709,7 +716,7 @@ impl PilotBrowser {
                 return {{ scrollY: Math.round(el.scrollTop), scrollHeight: el.scrollHeight }}; \
             }})()"
         );
-        let res = self.eval_main(&code, tab, DEFAULT_TIMEOUT_MS)?;
+        let res = self.eval_main(&code, target, DEFAULT_TIMEOUT_MS)?;
         if let Some(err) = res.get("error").and_then(Value::as_str) {
             return Err(err.to_string());
         }
@@ -719,20 +726,20 @@ impl PilotBrowser {
             "ok": true,
             "text": format!("滚动 {sel}（{dir}）：y={y} / {h}"),
         });
-        if let Some(t) = tab {
+        if let Some(t) = target.tab {
             out["tab"] = json!(t);
         }
         Ok(out)
     }
 
-    fn act_screenshot(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_screenshot(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let full = a
             .get("full_page")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let data = self.call(
             "screenshot",
-            with_tab(json!({ "quality": 80 }), tab),
+            with_target(json!({ "quality": 80 }), target),
             LONG_TIMEOUT_MS,
         )?;
         let data_url = str_field(&data, "dataUrl");
@@ -761,19 +768,19 @@ impl PilotBrowser {
         attach_page_meta(
             &mut out,
             &data,
-            tab.or_else(|| data.get("tabId").and_then(Value::as_i64)),
+            target.tab.or_else(|| data.get("tabId").and_then(Value::as_i64)),
         );
         Ok(out)
     }
 
-    fn act_hover(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_hover(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
         if sel.is_empty() {
             return Err("缺少参数 selector（或 @eN 引用）".into());
         }
         let data = self.call(
             "hover",
-            with_tab(json!({ "target": sel }), tab),
+            with_target(json!({ "target": sel }), target),
             DEFAULT_TIMEOUT_MS,
         )?;
         let tag = str_field(&data, "tag");
@@ -784,13 +791,13 @@ impl PilotBrowser {
             format!("已悬停 <{tag}> {label}")
         };
         let mut out = json!({ "ok": true, "text": text });
-        if let Some(t) = tab {
+        if let Some(t) = target.tab {
             out["tab"] = json!(t);
         }
         Ok(out)
     }
 
-    fn act_select(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_select(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
         if sel.is_empty() {
             return Err("缺少参数 selector（或 @eN 引用）".into());
@@ -798,7 +805,7 @@ impl PilotBrowser {
         let value = a.get("value").and_then(Value::as_str).unwrap_or("");
         let data = self.call(
             "select",
-            with_tab(json!({ "target": sel, "value": value }), tab),
+            with_target(json!({ "target": sel, "value": value }), target),
             DEFAULT_TIMEOUT_MS,
         )?;
         let label = str_field(&data, "label");
@@ -806,13 +813,13 @@ impl PilotBrowser {
             "ok": true,
             "text": format!("已在 {sel} 选择 {label}（{value}）"),
         });
-        if let Some(t) = tab {
+        if let Some(t) = target.tab {
             out["tab"] = json!(t);
         }
         Ok(out)
     }
 
-    fn act_wait_text(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_wait_text(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let text = a.get("text").and_then(Value::as_str).unwrap_or("").trim();
         if text.is_empty() {
             return Err("缺少参数 text".into());
@@ -821,7 +828,7 @@ impl PilotBrowser {
         let timeout_ms = (secs as u64) * 1000;
         let data = self.call(
             "wait_text",
-            with_tab(json!({ "text": text, "timeout": timeout_ms }), tab),
+            with_target(json!({ "text": text, "timeout": timeout_ms }), target),
             timeout_ms + 5_000,
         )?;
         let elapsed = data.get("elapsedMs").and_then(Value::as_i64).unwrap_or(0);
@@ -829,11 +836,11 @@ impl PilotBrowser {
             "ok": true,
             "text": format!("已出现文本「{text}」（{elapsed}ms）"),
         });
-        attach_page_meta(&mut out, &data, tab);
+        attach_page_meta(&mut out, &data, target.tab);
         Ok(out)
     }
 
-    fn act_wait_selector(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_wait_selector(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
         if sel.is_empty() {
             return Err("缺少参数 selector".into());
@@ -843,7 +850,10 @@ impl PilotBrowser {
         let timeout_ms = (secs as u64) * 1000;
         let data = self.call(
             "wait_selector",
-            with_tab(json!({ "selector": sel, "state": state, "timeout": timeout_ms }), tab),
+            with_target(
+                json!({ "selector": sel, "state": state, "timeout": timeout_ms }),
+                target,
+            ),
             timeout_ms + 5_000,
         )?;
         let elapsed = data.get("elapsedMs").and_then(Value::as_i64).unwrap_or(0);
@@ -851,65 +861,65 @@ impl PilotBrowser {
             "ok": true,
             "text": format!("选择器 {sel} 已 {state}（{elapsed}ms）"),
         });
-        attach_page_meta(&mut out, &data, tab);
+        attach_page_meta(&mut out, &data, target.tab);
         Ok(out)
     }
 
-    fn act_back(&self, tab: Option<i64>) -> Result<Value, String> {
-        let data = self.call("back", with_tab(json!({}), tab), LONG_TIMEOUT_MS)?;
+    fn act_back(&self, target: Target<'_>) -> Result<Value, String> {
+        let data = self.call("back", with_target(json!({}), target), LONG_TIMEOUT_MS)?;
         let mut out = json!({
             "ok": true,
             "text": "已后退",
         });
-        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(tab));
+        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(target.tab));
         Ok(out)
     }
 
-    fn act_forward(&self, tab: Option<i64>) -> Result<Value, String> {
-        let data = self.call("forward", with_tab(json!({}), tab), LONG_TIMEOUT_MS)?;
+    fn act_forward(&self, target: Target<'_>) -> Result<Value, String> {
+        let data = self.call("forward", with_target(json!({}), target), LONG_TIMEOUT_MS)?;
         let mut out = json!({
             "ok": true,
             "text": "已前进",
         });
-        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(tab));
+        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(target.tab));
         Ok(out)
     }
 
-    fn act_reload(&self, tab: Option<i64>) -> Result<Value, String> {
-        let data = self.call("reload", with_tab(json!({}), tab), LONG_TIMEOUT_MS)?;
+    fn act_reload(&self, target: Target<'_>) -> Result<Value, String> {
+        let data = self.call("reload", with_target(json!({}), target), LONG_TIMEOUT_MS)?;
         let mut out = json!({
             "ok": true,
             "text": "已刷新",
         });
-        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(tab));
+        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(target.tab));
         Ok(out)
     }
 
-    fn act_press(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_press(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let key = a.get("key").and_then(Value::as_str).unwrap_or("").trim();
         if key.is_empty() {
             return Err("缺少参数 key".into());
         }
         let mut params = json!({ "key": key });
-        if let Some(target) = a
+        if let Some(sel) = a
             .get("selector")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            params["target"] = json!(target);
+            params["target"] = json!(sel);
         }
-        let _ = self.call("press", with_tab(params, tab), DEFAULT_TIMEOUT_MS)?;
+        let _ = self.call("press", with_target(params, target), DEFAULT_TIMEOUT_MS)?;
         let mut out = json!({
             "ok": true,
             "text": format!("已按 {key}"),
         });
-        if let Some(t) = tab {
+        if let Some(t) = target.tab {
             out["tab"] = json!(t);
         }
         Ok(out)
     }
 
-    fn act_find_elements(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_find_elements(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
         if sel.is_empty() {
             return Err("缺少参数 selector".into());
@@ -936,7 +946,7 @@ impl PilotBrowser {
                 return {{ count: all.length, items }}; \
             }})()"
         );
-        let res = self.eval_main(&code, tab, DEFAULT_TIMEOUT_MS)?;
+        let res = self.eval_main(&code, target, DEFAULT_TIMEOUT_MS)?;
         let count = res.get("count").and_then(Value::as_i64).unwrap_or(0);
         let items = res
             .get("items")
@@ -963,20 +973,20 @@ impl PilotBrowser {
             );
         }
         let mut out = json!({ "ok": true, "text": text });
-        if let Some(t) = tab {
+        if let Some(t) = target.tab {
             out["tab"] = json!(t);
         }
         Ok(out)
     }
 
-    fn act_js(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+    fn act_js(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let script = a.get("script").and_then(Value::as_str).unwrap_or("");
         if script.trim().is_empty() {
             return Err("缺少参数 script".into());
         }
         let data = self.call(
             "eval",
-            with_tab(json!({ "code": script, "world": "main" }), tab),
+            with_target(json!({ "code": script, "world": "main" }), target),
             DEFAULT_TIMEOUT_MS,
         )?;
         let is_undef = data
@@ -1000,29 +1010,30 @@ impl PilotBrowser {
             "ok": true,
             "text": format!("JS 返回：\n{body}"),
         });
-        if let Some(t) = tab {
+        if let Some(t) = target.tab {
             out["tab"] = json!(t);
         }
         Ok(out)
     }
 
-    fn act_new_tab(&self, a: &Value) -> Result<Value, String> {
+    fn act_new_tab(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let raw = a.get("url").and_then(Value::as_str).unwrap_or("").trim();
-        let target = if raw.is_empty() {
+        let dest = if raw.is_empty() {
             "about:blank".to_string()
         } else {
             normalize_url(raw).ok_or_else(|| format!("只支持 http/https：{raw}"))?
         };
+        let session_only = Target { tab: None, session: target.session };
         let data = self.call(
             "tab_new",
-            json!({ "url": target, "wait": target != "about:blank" }),
+            with_target(json!({ "url": dest, "wait": dest != "about:blank" }), session_only),
             LONG_TIMEOUT_MS,
         )?;
         let opened = data.get("id").and_then(Value::as_i64).unwrap_or(0);
         let url = str_field(&data, "url");
         let title = str_field(&data, "title");
         let total = self
-            .call("tabs", json!({}), DEFAULT_TIMEOUT_MS)
+            .call("tabs", with_target(json!({}), session_only), DEFAULT_TIMEOUT_MS)
             .ok()
             .and_then(|v| v.as_array().map(Vec::len))
             .unwrap_or(1);
@@ -1036,8 +1047,9 @@ impl PilotBrowser {
         }))
     }
 
-    fn act_list_tabs(&self) -> Result<Value, String> {
-        let data = self.call("tabs", json!({}), DEFAULT_TIMEOUT_MS)?;
+    fn act_list_tabs(&self, target: Target<'_>) -> Result<Value, String> {
+        let session_only = Target { tab: None, session: target.session };
+        let data = self.call("tabs", with_target(json!({}), session_only), DEFAULT_TIMEOUT_MS)?;
         let raw_list = data.as_array().cloned().unwrap_or_default();
         let list: Vec<Value> = raw_list
             .iter()
@@ -1059,12 +1071,16 @@ impl PilotBrowser {
         }))
     }
 
-    fn act_switch_tab(&self, a: &Value) -> Result<Value, String> {
+    fn act_switch_tab(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let id = a
             .get("tab")
             .and_then(Value::as_i64)
             .ok_or_else(|| "缺少参数 tab".to_string())?;
-        let data = self.call("tab_switch", json!({ "tabId": id }), DEFAULT_TIMEOUT_MS)?;
+        let data = self.call(
+            "tab_switch",
+            with_target(json!({ "tabId": id }), Target { tab: None, session: target.session }),
+            DEFAULT_TIMEOUT_MS,
+        )?;
         Ok(json!({
             "ok": true,
             "tab": data.get("id").and_then(Value::as_i64).unwrap_or(id),
@@ -1073,16 +1089,16 @@ impl PilotBrowser {
         }))
     }
 
-    fn act_close_tab(&self, a: &Value) -> Result<Value, String> {
-        let tab = a.get("tab").and_then(Value::as_i64);
-        let data = self.call("tab_close", with_tab(json!({}), tab), DEFAULT_TIMEOUT_MS)?;
+    fn act_close_tab(&self, target: Target<'_>) -> Result<Value, String> {
+        let data = self.call("tab_close", with_target(json!({}), target), DEFAULT_TIMEOUT_MS)?;
         let closed = data
             .get("closedTabId")
             .and_then(Value::as_i64)
-            .or(tab)
+            .or(target.tab)
             .unwrap_or(0);
+        let session_only = Target { tab: None, session: target.session };
         let remaining = self
-            .call("tabs", json!({}), DEFAULT_TIMEOUT_MS)
+            .call("tabs", with_target(json!({}), session_only), DEFAULT_TIMEOUT_MS)
             .ok()
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
@@ -1111,14 +1127,20 @@ impl PilotBrowser {
         }))
     }
 
-    fn eval_main(&self, code: &str, tab: Option<i64>, timeout_ms: u64) -> Result<Value, String> {
+    fn eval_main(&self, code: &str, target: Target<'_>, timeout_ms: u64) -> Result<Value, String> {
         let data = self.call(
             "eval",
-            with_tab(json!({ "code": code, "world": "main" }), tab),
+            with_target(json!({ "code": code, "world": "main" }), target),
             timeout_ms,
         )?;
         Ok(data.get("result").cloned().unwrap_or(Value::Null))
     }
+}
+
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    tab: Option<i64>,
+    session: Option<&'a str>,
 }
 
 impl BrowserApi for PilotBrowser {
@@ -1143,9 +1165,14 @@ impl BrowserApi for PilotBrowser {
     }
 }
 
-fn with_tab(mut params: Value, tab: Option<i64>) -> Value {
-    if let (Some(id), Some(obj)) = (tab, params.as_object_mut()) {
-        obj.insert("tabId".to_string(), json!(id));
+fn with_target(mut params: Value, target: Target<'_>) -> Value {
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(id) = target.tab {
+            obj.insert("tabId".to_string(), json!(id));
+        }
+        if let Some(s) = target.session {
+            obj.insert("session".to_string(), json!(s));
+        }
     }
     params
 }
@@ -1443,5 +1470,56 @@ mod tests {
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["ok"], false);
         assert!(v["text"].as_str().unwrap().contains("内置本机 Chrome 扩展"));
+    }
+
+    #[test]
+    fn session_is_forwarded_and_blank_session_omitted() {
+        let base = local_base();
+        let page_url = format!("{base}/s");
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = calls.clone();
+        let browser = PilotBrowser::with_transport(
+            test_shots("session"),
+            Arc::new(move |action, params, _| {
+                calls_ref.lock().unwrap().push((action.to_string(), params));
+                match action {
+                    "open" => Ok(json!({ "id": 88, "url": page_url, "title": "S" })),
+                    "snapshot" => Ok(json!({ "formatted": "ok" })),
+                    "tabs" => Ok(json!([{ "id": 88, "url": "about:blank", "title": "S", "isCurrent": true }])),
+                    "tab_close" => Ok(json!({ "closedTabId": 88 })),
+                    other => Err(format!("unexpected {other}")),
+                }
+            }),
+        );
+
+        let _ = browser
+            .execute(r#"{"action":"navigate","session":" agent-a ","url":"127.0.0.1:8787/s"}"#)
+            .unwrap();
+        let _ = browser
+            .execute(r#"{"action":"get_backbone","session":"agent-a"}"#)
+            .unwrap();
+        let _ = browser
+            .execute(r#"{"action":"list_tabs","session":"agent-a"}"#)
+            .unwrap();
+        let _ = browser
+            .execute(r#"{"action":"close_tab","session":"agent-a"}"#)
+            .unwrap();
+        let _ = browser
+            .execute(r#"{"action":"get_backbone","session":"   "}"#)
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded[0].0, "open");
+        assert_eq!(recorded[0].1["session"], "agent-a");
+        assert_eq!(recorded[1].0, "snapshot");
+        assert_eq!(recorded[1].1["session"], "agent-a");
+        assert_eq!(recorded[2].0, "tabs");
+        assert_eq!(recorded[2].1["session"], "agent-a");
+        assert_eq!(recorded[3].0, "tab_close");
+        assert_eq!(recorded[3].1["session"], "agent-a");
+        assert_eq!(recorded[4].0, "tabs");
+        assert_eq!(recorded[4].1["session"], "agent-a");
+        assert_eq!(recorded[5].0, "snapshot");
+        assert!(recorded[5].1.get("session").is_none());
     }
 }
