@@ -568,12 +568,47 @@ impl PilotBrowser {
 
     fn act_click(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        let wait_ms = a
+            .get("wait_ms")
+            .and_then(Value::as_u64)
+            .map(|ms| ms.min(5_000));
+
+        // 同时兼容 {"x": 735, "y": 695} 与 {"selector": "735,695"} 两种坐标写法
+        let coords = match (
+            a.get("x").and_then(Value::as_f64),
+            a.get("y").and_then(Value::as_f64),
+        ) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => parse_coords(sel),
+        };
+
+        if let Some((x, y)) = coords {
+            let mut params = json!({ "x": x, "y": y });
+            if let Some(ms) = wait_ms {
+                params["waitMs"] = json!(ms);
+            }
+            let data = self.call("click", with_target(params, target), DEFAULT_TIMEOUT_MS)?;
+            let tag = str_field(&data, "tag");
+            let label = crate::text::cap(&str_field(&data, "label"), 80);
+            let mut text = if tag.is_empty() {
+                format!("已点击 ({x}, {y})")
+            } else {
+                format!("已点击 ({x}, {y}) <{tag}> {label}")
+            };
+            if let Some(checked) = data.get("checked") {
+                let _ = write!(text, " [checked={checked}]");
+            }
+            let mut out = json!({ "ok": true, "text": text });
+            attach_page_meta(&mut out, &data, target.tab);
+            return Ok(out);
+        }
+
         if !sel.is_empty() {
-            let data = self.call(
-                "click",
-                with_target(json!({ "target": sel }), target),
-                DEFAULT_TIMEOUT_MS,
-            )?;
+            let mut params = json!({ "target": sel });
+            if let Some(ms) = wait_ms {
+                params["waitMs"] = json!(ms);
+            }
+            let data = self.call("click", with_target(params, target), DEFAULT_TIMEOUT_MS)?;
             let tag = str_field(&data, "tag");
             let label = crate::text::cap(&str_field(&data, "label"), 80);
             let mut text = if tag.is_empty() {
@@ -589,33 +624,7 @@ impl PilotBrowser {
             return Ok(out);
         }
 
-        if let (Some(x), Some(y)) = (
-            a.get("x").and_then(Value::as_i64),
-            a.get("y").and_then(Value::as_i64),
-        ) {
-            let code = format!(
-                "(() => {{ \
-                    const el = document.elementFromPoint({x}, {y}); \
-                    if (!el) return {{ error: '坐标 ({x}, {y}) 处没有元素' }}; \
-                    el.click(); \
-                    return {{ tag: el.tagName.toLowerCase(), text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 80), url: location.href, title: document.title }}; \
-                }})()"
-            );
-            let res = self.eval_main(&code, target, DEFAULT_TIMEOUT_MS)?;
-            if let Some(err) = res.get("error").and_then(Value::as_str) {
-                return Err(err.to_string());
-            }
-            let tag = str_field(&res, "tag");
-            let label = str_field(&res, "text");
-            let mut out = json!({
-                "ok": true,
-                "text": format!("已点击 ({x}, {y}) <{tag}> {label}"),
-            });
-            attach_page_meta(&mut out, &res, target.tab);
-            return Ok(out);
-        }
-
-        Err("click 需要 selector（或 @eN 引用），或者 x + y".into())
+        Err("click 需要 selector（@eN / CSS / 'x,y'），或者 x + y".into())
     }
 
     fn act_type(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
@@ -1296,6 +1305,18 @@ fn attach_page_meta(out: &mut Value, data: &Value, tab: Option<i64>) {
     }
 }
 
+fn parse_coords(raw: &str) -> Option<(f64, f64)> {
+    let s = raw.trim();
+    let (xs, ys) = s.split_once(',')?;
+    let x: f64 = xs.trim().parse().ok()?;
+    let y: f64 = ys.trim().parse().ok()?;
+    if x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
 fn normalize_url(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -1673,5 +1694,46 @@ mod tests {
         let v3: Value = serde_json::from_str(&reply3).unwrap();
         assert_eq!(v3["type"], "hello_ack");
         assert_eq!(hub.status()["up_to_date"], true);
+    }
+
+    #[test]
+    fn click_parses_xy_string_selector_and_explicit_xy() {
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = calls.clone();
+        let browser = PilotBrowser::with_transport(
+            test_shots("click_xy"),
+            Arc::new(move |action, params, _| {
+                calls_ref.lock().unwrap().push((action.to_string(), params));
+                Ok(json!({ "tag": "button", "label": "确定" }))
+            }),
+        );
+
+        let r1: Value = serde_json::from_str(
+            &browser
+                .execute(r#"{"action":"click","selector":"735,695"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r1["ok"], true);
+        assert!(r1["text"].as_str().unwrap().contains("(735, 695)"));
+
+        let r2: Value = serde_json::from_str(
+            &browser
+                .execute(r#"{"action":"click","x":120,"y":340,"wait_ms":300}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r2["ok"], true);
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "click");
+        assert_eq!(recorded[0].1["x"], 735.0);
+        assert_eq!(recorded[0].1["y"], 695.0);
+        assert!(recorded[0].1.get("target").is_none());
+        assert_eq!(recorded[1].0, "click");
+        assert_eq!(recorded[1].1["x"], 120.0);
+        assert_eq!(recorded[1].1["y"], 340.0);
+        assert_eq!(recorded[1].1["waitMs"], 300);
     }
 }

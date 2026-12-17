@@ -9,7 +9,7 @@
  * 也避免多个外部 Agent 并发操作时互相抢标签。
  */
 
-const EXT_VERSION = "1.3.0";
+const EXT_VERSION = "1.4.0";
 const DEFAULT_WS_URL = "ws" + "://127.0.0.1:8787/api/browser/ws";
 const DEFAULT_SESSION = "default";
 const KEEPALIVE_ALARM = "aab_keepalive";

@@ -1423,7 +1423,7 @@ fn browser_actions_schema() -> Vec<Value> {
     vec![
         json!({ "action": "navigate", "params": { "url": "string (required)" }, "desc": "在当前 session 专属后台标签打开网页（不覆盖用户正在看的页面）" }),
         json!({ "action": "get_backbone", "params": {}, "desc": "扫描页面可交互元素并返回 @e1/@e2 引用（支持 Shadow DOM 与同源 iframe）" }),
-        json!({ "action": "click", "params": { "selector": "@eN | CSS (or x, y)" }, "desc": "点击元素或坐标" }),
+        json!({ "action": "click", "params": { "selector": "@eN | CSS | 'x,y'?", "x": "number?", "y": "number?", "wait_ms": "0..5000?" }, "desc": "点击元素或视口坐标（支持 x/y 字段或 '735,695' 字符串；可选 wait_ms 等弹窗/动画）" }),
         json!({ "action": "hover", "params": { "selector": "@eN | CSS" }, "desc": "悬停元素（展开下拉菜单/提示）" }),
         json!({ "action": "type", "params": { "selector": "@eN | CSS", "text": "string", "submit": "bool?" }, "desc": "向输入框输入文本（短文本自动逐字拟人输入）" }),
         json!({ "action": "select", "params": { "selector": "@eN | CSS", "value": "string" }, "desc": "选择 <select> 下拉项（匹配 value 或可见文本）" }),

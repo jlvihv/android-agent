@@ -30,6 +30,7 @@
     "textarea",
     "select",
     "summary",
+    "label",
     "[role='button']",
     "[role='link']",
     "[role='textbox']",
@@ -40,8 +41,25 @@
     "[role='switch']",
     "[role='tab']",
     "[role='menuitem']",
+    "[role='option']",
+    "[role='treeitem']",
+    "[tabindex]:not([tabindex='-1'])",
     "[contenteditable='true']",
     "[contenteditable='']",
+  ].join(", ");
+
+  const MODAL_SELECTOR = [
+    "[role='dialog']",
+    "[role='alertdialog']",
+    "[aria-modal='true']",
+    "dialog[open]",
+    ".t-dialog",
+    ".t-drawer",
+    ".ant-modal",
+    ".ant-drawer",
+    ".el-dialog",
+    ".el-drawer",
+    ".el-message-box",
   ].join(", ");
 
   function getDocRoots(root = document, seen = new Set(), out = []) {
@@ -117,6 +135,12 @@
     return rect.width > 0 && rect.height > 0;
   }
 
+  function getVisibleModals() {
+    const raw = queryAllDeep(MODAL_SELECTOR).filter(isVisible);
+    // 去掉嵌套在另一个可见弹窗内部的重复外框
+    return raw.filter((el) => !raw.some((other) => other !== el && other.contains(el)));
+  }
+
   function cleanText(str, maxLen = 80) {
     return String(str || "")
       .replace(/\s+/g, " ")
@@ -171,18 +195,117 @@
     return el;
   }
 
-  function setNativeValue(el, value) {
-    const win = el.ownerDocument?.defaultView || window;
-    const proto =
-      el.tagName === "TEXTAREA"
-        ? win.HTMLTextAreaElement.prototype
-        : win.HTMLInputElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, "value");
-    if (desc && desc.set) {
-      desc.set.call(el, value);
-    } else {
-      el.value = value;
+  function resolveElementAtPoint(x, y) {
+    let doc = document;
+    let cx = x;
+    let cy = y;
+    let el = doc.elementFromPoint(cx, cy);
+    // 若命中同源 iframe，继续向下定位 iframe 内的真实元素
+    for (let depth = 0; depth < 3 && el && (el.tagName === "IFRAME" || el.tagName === "FRAME"); depth++) {
+      try {
+        const innerDoc = el.contentDocument;
+        if (!innerDoc) break;
+        const rect = el.getBoundingClientRect();
+        cx -= rect.left;
+        cy -= rect.top;
+        const inner = innerDoc.elementFromPoint(cx, cy);
+        if (!inner) break;
+        doc = innerDoc;
+        el = inner;
+      } catch {
+        break;
+      }
     }
+    return { el, x: cx, y: cy };
+  }
+
+  function setNativeValue(el, value) {
+    try {
+      let proto = Object.getPrototypeOf(el);
+      while (proto && proto !== Object.prototype) {
+        const desc = Object.getOwnPropertyDescriptor(proto, "value");
+        if (desc && typeof desc.set === "function") {
+          desc.set.call(el, value);
+          return;
+        }
+        proto = Object.getPrototypeOf(proto);
+      }
+    } catch {
+      // 隔离世界或跨 frame 原型链不匹配时安全降级，避免 Illegal invocation
+    }
+    el.value = value;
+  }
+
+  function isMeaningfulInteractive(el, inModal) {
+    if (!isVisible(el)) return false;
+    const tag = el.tagName;
+    if (tag === "LABEL") {
+      // 仅保留关联表单控件或可点击的 label（如 AntD/TDesign 自定义 radio/checkbox 外壳）
+      if (el.getAttribute("for") || el.querySelector("input, select, textarea")) return true;
+      const win = el.ownerDocument?.defaultView || window;
+      return win.getComputedStyle(el).cursor === "pointer" && cleanText(el.innerText, 80).length > 0;
+    }
+    if (el.hasAttribute("tabindex") && !el.matches("a[href], button, input, textarea, select, summary, [role]")) {
+      const rect = el.getBoundingClientRect();
+      // 排除整页/整弹窗级别的大容器 wrapper
+      if (rect.width > window.innerWidth * 0.7 && rect.height > window.innerHeight * 0.5) return false;
+      const lbl = getLabel(el);
+      if (!lbl && !inModal) return false;
+    }
+    return true;
+  }
+
+  function collectModalClickableExtras(modal, existingSet) {
+    const extras = [];
+    const win = modal.ownerDocument?.defaultView || window;
+    for (const el of modal.querySelectorAll("div, span, li, p")) {
+      if (existingSet.has(el) || !isVisible(el)) continue;
+      if (el.querySelector("button, a[href], input, select, textarea, [role='button'], [role='radio'], [role='checkbox']")) {
+        continue;
+      }
+      const style = win.getComputedStyle(el);
+      if (style.cursor !== "pointer") continue;
+      const txt = cleanText(el.innerText, 60);
+      if (!txt || txt.length > 40) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 12 || rect.height < 12 || rect.height > 120) continue;
+      existingSet.add(el);
+      extras.push(el);
+    }
+    return extras;
+  }
+
+  function formatInteractiveLine(el, ref, inModal) {
+    const tag = el.tagName.toLowerCase();
+    let role = el.getAttribute("role") || (tag === "input" ? `input:${el.type || "text"}` : tag);
+    const label = getLabel(el);
+    const extras = [];
+    if (inModal) extras.push("[modal]");
+    if (tag === "input" || tag === "textarea" || tag === "select") {
+      const val = cleanText(el.value || "", 40);
+      if (val) extras.push(`value="${val}"`);
+      if (el.type === "checkbox" || el.type === "radio") {
+        extras.push(el.checked ? "[checked]" : "[unchecked]");
+      }
+    } else if (tag === "label") {
+      const innerInput = el.querySelector("input[type='radio'], input[type='checkbox']");
+      if (innerInput) {
+        role = innerInput.type;
+        extras.push(innerInput.checked ? "[checked]" : "[unchecked]");
+      }
+    }
+    const ariaChecked = el.getAttribute("aria-checked");
+    if (ariaChecked === "true" && !extras.includes("[checked]")) extras.push("[checked]");
+    if (ariaChecked === "false" && !extras.includes("[unchecked]")) extras.push("[unchecked]");
+    if (tag === "a" && el.getAttribute("href")) {
+      const href = cleanText(el.getAttribute("href"), 60);
+      if (href && !href.startsWith("javascript:")) extras.push(`href="${href}"`);
+    }
+    if (el.ownerDocument !== document) {
+      extras.push("[iframe]");
+    }
+    const suffix = extras.length ? ` ${extras.join(" ")}` : "";
+    return `[${ref}] <${role}> "${label}"${suffix}`;
   }
 
   function cmdSnapshot(params = {}) {
@@ -200,38 +323,50 @@
       if (txt) lines.push(`${h.tagName.toLowerCase()}: ${txt}`);
     }
 
-    const elements = queryAllDeep(INTERACTIVE_SELECTOR).filter(isVisible);
+    const modals = getVisibleModals();
+    const ordered = [];
+    const seen = new Set();
+
+    // 1. 存在可见弹窗/抽屉时优先扫描弹窗内元素，避免被底层表格挤出 limit 上限
+    for (const modal of modals) {
+      for (const el of modal.querySelectorAll(INTERACTIVE_SELECTOR)) {
+        if (!seen.has(el) && isMeaningfulInteractive(el, true)) {
+          seen.add(el);
+          ordered.push({ el, inModal: true });
+        }
+      }
+      for (const el of collectModalClickableExtras(modal, seen)) {
+        ordered.push({ el, inModal: true });
+      }
+    }
+
+    // 2. 扫描页面其余可交互元素
+    for (const el of queryAllDeep(INTERACTIVE_SELECTOR)) {
+      if (!seen.has(el) && isMeaningfulInteractive(el, false)) {
+        seen.add(el);
+        ordered.push({ el, inModal: false });
+      }
+    }
+
     let idx = 0;
-    for (const el of elements) {
+    let modalHeaderAdded = false;
+    for (const { el, inModal } of ordered) {
       if (idx >= limit) break;
+      if (inModal && !modalHeaderAdded) {
+        lines.push("--- 弹窗/抽屉内元素（优先） ---");
+        modalHeaderAdded = true;
+      } else if (!inModal && modalHeaderAdded) {
+        lines.push("--- 页面元素 ---");
+        modalHeaderAdded = false;
+      }
       idx += 1;
       const ref = `@e${idx}`;
       refMap.set(ref, el);
-
-      const tag = el.tagName.toLowerCase();
-      const role = el.getAttribute("role") || (tag === "input" ? `input:${el.type || "text"}` : tag);
-      const label = getLabel(el);
-      const extras = [];
-      if (tag === "input" || tag === "textarea" || tag === "select") {
-        const val = cleanText(el.value || "", 40);
-        if (val) extras.push(`value="${val}"`);
-        if (el.type === "checkbox" || el.type === "radio") {
-          extras.push(el.checked ? "[checked]" : "[unchecked]");
-        }
-      }
-      if (tag === "a" && el.getAttribute("href")) {
-        const href = cleanText(el.getAttribute("href"), 60);
-        if (href && !href.startsWith("javascript:")) extras.push(`href="${href}"`);
-      }
-      if (el.ownerDocument !== document) {
-        extras.push("[iframe]");
-      }
-      const suffix = extras.length ? ` ${extras.join(" ")}` : "";
-      lines.push(`[${ref}] <${role}> "${label}"${suffix}`);
+      lines.push(formatInteractiveLine(el, ref, inModal));
     }
 
-    if (elements.length > limit) {
-      lines.push(`… 还有 ${elements.length - limit} 个可交互元素未列出`);
+    if (ordered.length > limit) {
+      lines.push(`… 还有 ${ordered.length - limit} 个可交互元素未列出`);
     }
 
     return {
@@ -359,13 +494,34 @@
   }
 
   async function cmdClick(params = {}) {
-    const el = resolveElement(params.target);
-    const win = el.ownerDocument?.defaultView || window;
     const fast = isFastMode(params);
+    const hasCoords =
+      params.x !== undefined &&
+      params.y !== undefined &&
+      Number.isFinite(Number(params.x)) &&
+      Number.isFinite(Number(params.y));
 
-    await scrollElementIntoViewHuman(el, fast);
-    const rect = el.getBoundingClientRect();
-    const { x, y } = pickHumanPoint(rect, fast);
+    let el;
+    let x;
+    let y;
+    if (hasCoords && !params.target) {
+      const hit = resolveElementAtPoint(Number(params.x), Number(params.y));
+      if (!hit.el) {
+        throw new Error(`坐标 (${params.x}, ${params.y}) 处没有元素`);
+      }
+      el = hit.el;
+      x = hit.x;
+      y = hit.y;
+    } else {
+      el = resolveElement(params.target);
+      await scrollElementIntoViewHuman(el, fast);
+      const rect = el.getBoundingClientRect();
+      const pt = pickHumanPoint(rect, fast);
+      x = pt.x;
+      y = pt.y;
+    }
+
+    const win = el.ownerDocument?.defaultView || window;
     const init = await movePointerHuman(el, win, x, y, fast);
 
     if (!fast) {
@@ -384,16 +540,27 @@
     el.dispatchEvent(new MouseEvent("mouseup", { ...init, button: 0, buttons: 0 }));
     el.click();
 
+    const waitMs = Math.min(5000, Math.max(0, Number(params.waitMs) || 0));
+    if (waitMs > 0) {
+      await sleep(waitMs);
+    }
+
     const data = {
-      clicked: params.target,
+      clicked: params.target || `${params.x},${params.y}`,
       tag: el.tagName.toLowerCase(),
       label: getLabel(el),
       url: location.href,
       title: document.title || "",
     };
-    if (el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")) {
+    const checkTarget =
+      el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")
+        ? el
+        : el.tagName === "LABEL"
+          ? el.querySelector("input[type='checkbox'], input[type='radio']")
+          : null;
+    if (checkTarget) {
       await sleep(30);
-      data.checked = Boolean(el.checked);
+      data.checked = Boolean(checkTarget.checked);
     }
     return { ok: true, data };
   }
@@ -634,14 +801,19 @@
     };
   }
 
-  function collectText(root, parts, state, maxLen) {
+  function collectText(root, parts, state, maxLen, skipContainers = []) {
     if (!root || state.total >= maxLen) return;
     const doc = root.ownerDocument || document;
     const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node = walker.nextNode();
     while (node && state.total < maxLen) {
       const parent = node.parentElement;
-      if (parent && !NOISE_TAGS.has(parent.tagName) && isVisible(parent)) {
+      if (
+        parent &&
+        !NOISE_TAGS.has(parent.tagName) &&
+        !skipContainers.some((c) => c.contains(parent)) &&
+        isVisible(parent)
+      ) {
         const s = node.nodeValue?.replace(/\s+/g, " ").trim();
         if (s) {
           parts.push(s);
@@ -657,17 +829,33 @@
     const parts = [];
     const state = { total: 0 };
 
+    // 1. 优先采集可见弹窗/抽屉内容（React/Vue 弹窗 Portal 常渲染在 <main> 之外）
+    const modals = getVisibleModals();
+    for (const modal of modals) {
+      const before = parts.length;
+      collectText(modal, parts, state, maxLen);
+      if (parts.length > before) {
+        parts.splice(before, 0, "[弹窗内容]");
+      }
+    }
+
+    // 2. 采集主内容区（跳过已采集过的弹窗节点，避免重复）
     const mainRoot =
       document.querySelector("main") ||
       document.querySelector('[role="main"]') ||
       document.body;
-    collectText(mainRoot, parts, state, maxLen);
+    collectText(mainRoot, parts, state, maxLen, modals);
 
-    // 追加同源 iframe / 开放 shadowRoot 中的文本
+    // 3. 若 <main> 文本过少，回退补扫 document.body 其余可见内容
+    if (mainRoot !== document.body && state.total < 120) {
+      collectText(document.body, parts, state, maxLen, [...modals, mainRoot]);
+    }
+
+    // 4. 追加同源 iframe / 开放 shadowRoot 中的文本
     for (const root of getDocRoots(document)) {
       if (root === document) continue;
       const body = root.body || root;
-      collectText(body, parts, state, maxLen);
+      collectText(body, parts, state, maxLen, modals);
     }
 
     return {
