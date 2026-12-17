@@ -325,19 +325,6 @@ impl Core {
         // `/api/chat` 直接回「还没有配置 LLM」。
 
         let sb = linux::LinuxSandbox::desktop();
-        if let Some(db) = core.state.db() {
-            if let Ok(Some(saved)) = db.get_meta("workdir") {
-                let p = std::path::PathBuf::from(&saved);
-                if p.is_dir() {
-                    match sb.set_workspace(p) {
-                        Ok(ws) => tracing::info!("恢复上次的工作目录: {}", ws.display()),
-                        Err(e) => tracing::warn!("恢复工作目录失败（{saved}）: {e:#}"),
-                    }
-                } else {
-                    tracing::warn!("上次保存的工作目录已不存在（{saved}），改用家目录");
-                }
-            }
-        }
         core.state.set_linux(Arc::new(sb));
 
         // 桌面：浏览器 = 无头 Chrome + CDP（`AGENT_CDP`，默认 127.0.0.1:9222）。
