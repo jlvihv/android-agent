@@ -600,10 +600,7 @@ impl Core {
             }
         }
         browser_reply::rewrite_strings(&mut v, &|s| http::sandbox_url_to_guest(s, port, &key));
-        // 截图：图本体在沙箱里（Kotlin 写的），**不会**自动进上下文 ——
-        // 没有工具能把它挂到工具结果上，所以要让模型自己 read。
-        // 把它写进 text 而不是让 CLI 另打一行：text 是 JSON 里的字段，
-        // 模型 `| jq` / `| python3 -c json.load` 的时候不会被打断。
+        // 截图：图本体落在沙箱/本机路径，只把路径附在 text 末尾（不硬编码特定 Agent 的读图工具名）。
         if let Some(shot) = v.get("image").and_then(|i| i.as_str()) {
             let shot = shot.to_string();
             if !shot.is_empty() {
@@ -611,10 +608,13 @@ impl Core {
                     .get("text")
                     .and_then(|t| t.as_str())
                     .unwrap_or("")
-                    .to_string();
-                v["text"] = serde_json::Value::String(format!(
-                    "{text}\n上图已存到 {shot}：用 read {shot} 看（read 会把图直接发给你）"
-                ));
+                    .trim();
+                let merged = if text.is_empty() {
+                    format!("截图路径：{shot}")
+                } else {
+                    format!("{text}\n截图路径：{shot}")
+                };
+                v["text"] = serde_json::Value::String(merged);
             }
         }
         Ok(v)

@@ -455,7 +455,7 @@ fn browser_help() -> String {
             .into(),
         "    一条命令里可以连做多步：agent browser navigate <url> && agent browser get_backbone"
             .into(),
-        "    截图路径在 screenshot 的返回里，要 read 它才看得见。".into(),
+        "    screenshot 会返回截图文件路径。".into(),
         "    复杂参数直接给 JSON：agent browser '{\"action\":\"click\",\"x\":100,\"y\":200}'"
             .into(),
     ]);
@@ -482,7 +482,7 @@ const BROWSER_BODY: &str = r#"    shift || true
   get_text [选择器]                读整页/某元素的文本（文章用 get_readable）
   get_readable                     抽正文（文章页用这个）
   scroll [up|down|top|bottom] [像素] 滚动
-  screenshot                       截图；路径在返回里，用 read 看
+  screenshot                       截取当前页面并返回图片文件路径
   press <键名>                     按键：Enter（会提交表单）/Tab/Escape/方向键…
   find_elements <选择器>           列出匹配到的元素（个数 + 坐标，坐标可直接给 click）
   new_tab [url]                    在后台开一只专属新标签（不给 url 就是空白页）

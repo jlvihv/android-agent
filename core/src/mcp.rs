@@ -545,14 +545,7 @@ fn render_result(result: &Value, out: Option<&OutDir>) -> String {
                 let mime = c["mimeType"].as_str().unwrap_or("application/octet-stream");
                 parts.push(
                     match save_blob(c["data"].as_str().unwrap_or(""), mime, out) {
-                        Ok(path) => format!(
-                            "[{kind}（{mime}）：{path}{}]",
-                            if kind == "image" {
-                                "，用 read 看"
-                            } else {
-                                ""
-                            }
-                        ),
+                        Ok(path) => format!("[{kind}（{mime}）：{path}]"),
                         Err(e) => format!("[{kind}（{mime}）没能保存：{e:#}]"),
                     },
                 );

@@ -70,8 +70,8 @@ pub(crate) fn readable_reply(html: &str, spill: Option<&SpillDir>) -> Result<Str
         Some(format!("{}/{name}", guest.trim_end_matches('/')))
     });
     let next = match &saved {
-        Some(p) if lines > 0 => format!("全文在 {p}，用 read {p} offset={} 继续。", lines + 1),
-        Some(p) => format!("全文在 {p}，用 read 读。"),
+        Some(p) if lines > 0 => format!("全文已存至 {p}（可从第 {} 行继续读取）。", lines + 1),
+        Some(p) => format!("全文已存至 {p}。"),
         None => "全文没能存下来。".to_string(),
     };
     Ok(format!(
