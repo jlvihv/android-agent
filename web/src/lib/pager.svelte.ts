@@ -286,8 +286,26 @@ export class Pager {
    * `onReply` 在回包被判定「还算数」之后调一次（调用方拿它去更新在不在跑、排队、
    * 用量、错误提示 —— 那些不归窗口管）。返回 `false` = 让这里别再往下套补丁
    *（`unchanged`）。
+   *
+   * `blocked`：调用方的「现在窗口不归你管」—— 具体就是 `Live` 的「本地正连着流」
+   *（`busy`）。**必须在这里（回包落地那一刻）再问一次，不能只在发请求前判**：
+   *
+   *   - 这条 `load` 可能在发消息**之前**就发出去了（新会话第一句：`/api/sessions`
+   *     建出 id 之后、`/api/chat` 首帧还没到的那一小段，WS 的 `turnActive` 就会
+   *     触发一次 `syncAll`）；
+   *   - 回来时本地已经 `sent++`、正在流式。第一份被 `#stale` 挡掉了，可它 `finally`
+   *     里那个「合并掉了、回来再补一次」的重试**重新取的 `sent`**，于是不再是 stale
+   *     —— 而重试是直接递归 `Pager.load`，绕开了 `Live.load` 开头的 `busy` 门。
+   *     服务端那份（只有用户消息、助手那条还在流、没落库）一 `applyWindow`，
+   *     把正在写 delta 的那条助手气泡整个从 `messages` 里换掉了 —— 界面就是「第一
+   *     句不流式，最后整段一下冒出来」。
+   *
+   * 正在流时窗口归流所有：这份回包直接丢掉，流收尾时 `Live` 自己会再对一次账。
    */
-  async load(onReply: (d: SessionReply) => boolean | void): Promise<void> {
+  async load(
+    onReply: (d: SessionReply) => boolean | void,
+    blocked?: () => boolean,
+  ): Promise<void> {
     const sid0 = this.sid();
     const at = this.sent;
     // 发请求时手上那一窗的起点。补丁的 `replaceFrom` 是服务端按**这个**翻译过来的。
@@ -309,8 +327,8 @@ export class Pager {
         `/api/session?id=${encodeURIComponent(sid0)}` +
           `&rev=${encodeURIComponent(this.rev)}&tail=${MSG_WINDOW}&from=${winAt}`,
       );
-      // 这份回包还作不作数（路上发过消息、翻了页、会话被丢掉了）
-      if (this.#stale(sid0, at, winAt)) return;
+      // 这份回包还作不作数（路上发过消息、翻了页、会话被丢掉了、本地开始收流了）
+      if (blocked?.() || this.#stale(sid0, at, winAt)) return;
       this.rev = d.rev ?? "";
       // 调用方先处理它关心的（busy / 排队 / 用量 / 错误），再由这里套窗口
       if (onReply(d) === false) return;
@@ -327,7 +345,8 @@ export class Pager {
             // 本地那条和服务端以为的对不上：老老实实重新要一份全量
             //（`rev = ''` → 下一份是尾部窗口，回来时会按 `from` 接在旧的那段后面）
             this.rev = "";
-            return this.load(onReply);
+            if (blocked?.()) return;
+            return this.load(onReply, blocked);
           }
           return; // 理论上到不了（见上面那段）
         }
@@ -344,7 +363,8 @@ export class Pager {
         // 被合并掉的那次在这里补上（新的一份 key 不一样，不会自己把自己的门堵上）
         if (this.#inflightAgain) {
           this.#inflightAgain = false;
-          void this.load(onReply);
+          // 正在收流时别补这一份（见 `blocked` 那段）
+          if (!blocked?.()) void this.load(onReply, blocked);
         }
       }
     }

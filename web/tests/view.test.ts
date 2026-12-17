@@ -19,6 +19,7 @@
 import { describe, expect, test } from "bun:test";
 import { derived, get, proxy, set, state } from "svelte/internal/client";
 import { Chat } from "../src/lib/chat.svelte.ts";
+import type { Message } from "../src/lib/sse";
 
 /** 复刻旧写法：`deep` 决定身份是不是塞在深代理里 */
 function oneTurn(deep: boolean): boolean {
@@ -418,5 +419,213 @@ describe("两路并发：用量 / 排队不串会话", () => {
     expect(b.messages.some((m) => m.id === "q-b")).toBe(false);
     expect(chat.queue.items.map((q) => q.id)).toEqual(["q-b"]);
     chat.close();
+  });
+});
+
+describe("新会话第一句：在途的 /api/session 不能冲掉正在流的助手气泡", () => {
+  /**
+   * 真实踩到（反复修了几次的那个「第一次说话不流式、第二次才正常」）：
+   *
+   * 新会话第一句的时序是这样：
+   *
+   *   1. `POST /api/sessions` 建出 id（`#adopt`）；
+   *   2. `/api/chat` 发出去了，首帧还没到 / 还没进 `#runStream` → 本地 `kind` 还是
+   *      `idle`（不是 `live`）；
+   *   3. 服务端 `begin_turn` → WS 的 `turn_active` 立刻到 → `App` 的 effect
+   *      `chat.syncAll()` → `Live.load()` 看见 `busy === false`，发 `/api/session`；
+   *   4. `/api/chat` 首帧到了：`deliver` 里 `page.sent++`、推了用户气泡 + 一条
+   *      正在写的助手气泡，`#runStream` 把 `kind` 置成 `live`；
+   *   5. 第 3 步那份 `/api/session` 回来：`#stale` 认出来了（`sent` 变了）→ 丢掉，
+   *      但它在 `finally` 里那个「合并掉了、回来再补一次」的重试**重新取的 sent**，
+   *      于是不再是 stale；重试直接递归 `Pager.load`，**绕开了 `Live.load` 开头的
+   *      `busy` 门**。
+   *   6. 服务端那份此刻只有用户消息（助手那条还在流、没落库）→ `applyWindow`
+   *      把整份 `messages` 换成 1 条 —— 正在写 delta 的助手气泡**从数组里没了**，
+   *      后面的 delta 全写进一个不在数组里的对象 → 界面一动不动；
+   *   7. 流收完 `finally` 里 `load()` 拿到服务端那份，正文**整段一次性**出现。
+   *
+   * 修法：`Pager.load` 多收一个 `blocked`（`Live` 传 `() => this.busy`），
+   * **回包落地那一刻**再问一次 —— 正在收流时窗口归流所有，这份回包丢掉，
+   * 流收尾时 `Live` 自己会再对一次账。
+   */
+  test("在途的 /api/session 在流式期间落地：丢掉，助手气泡继续写 delta", async () => {
+    const encoder = new TextEncoder();
+    let releaseSession: (() => void) | null = null;
+    let sessionCalls = 0;
+
+    type Ctrl = ReadableStreamDefaultController<Uint8Array>;
+    let chatCtrl: Ctrl | null = null;
+    let chatClosed = false;
+
+    globalThis.fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const url = String(input);
+      if (url.endsWith("/api/sessions") && init?.method === "POST") {
+        return new Response(JSON.stringify({ id: "s-new" }), { status: 200 });
+      }
+      if (url.startsWith("/api/chat")) {
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            chatCtrl = c;
+          },
+          cancel() {
+            chatClosed = true;
+          },
+        });
+        return new Response(body, { status: 200 });
+      }
+      if (url.startsWith("/api/session?")) {
+        sessionCalls++;
+        // 第一份：先挂着（模拟「发消息之前就出去了、回来得晚」）
+        if (sessionCalls === 1) {
+          await new Promise<void>((r) => (releaseSession = r));
+        }
+        // 服务端那份：只有用户消息（助手还在流、没落库）
+        return new Response(
+          JSON.stringify({
+            session: "s-new",
+            messages: [
+              {
+                id: "u0",
+                role: "user",
+                parts: [{ type: "text", id: "u", text: "第一句" }],
+                done: true,
+              },
+            ],
+            queued: [],
+            rev: sessionCalls === 1 ? "s-new:0:1:1" : "s-new:0:1:2",
+            busy: true,
+            from: 0,
+            hasMore: false,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    const chat = new Chat();
+    chat.show("");
+    // 发消息：`POST /api/sessions` 建出 id → `#adopt` 里 kind 落到 idle
+    const sent = chat.send("第一句", []);
+    await settle();
+    const live = chat.get("s-new")!;
+
+    // 首帧还没到：此时 `syncAll`（WS 的 turn_active 会触发）发出去的 /api/session
+    // 在路上挂着。**两次**（syncAll + 一条 turn 事件就是这形状）—— 第二次被
+    // `#inflight` 合并掉并记下 `#inflightAgain`，这是复现的关键那半步。
+    const inflight = live.load();
+    await settle();
+    void live.load();
+    await settle();
+    expect(sessionCalls).toBe(1);
+
+    // `/api/chat` 首帧到了：用户气泡 + 助手气泡进数组，kind → live
+    chatCtrl!.enqueue(encoder.encode(`data: ${JSON.stringify(start())}\n\n`));
+    await settle();
+    expect(live.kind).toBe("live");
+    const assistant = live.messages.at(-1)!;
+    expect(live.messages.length).toBe(2);
+
+    chatCtrl!.enqueue(
+      encoder.encode(
+        `data: ${JSON.stringify({ type: "text-start", id: "t1" })}\n\n`,
+      ),
+    );
+    chatCtrl!.enqueue(
+      encoder.encode(
+        `data: ${JSON.stringify({ type: "text-delta", id: "t1", delta: "前半" })}\n\n`,
+      ),
+    );
+    await settle();
+    expect(assistant.parts).toEqual([{ type: "text", id: "t1", text: "前半" }]);
+
+    // 那份在途的 /api/session 现在回来（服务端只有用户消息）
+    releaseSession!();
+    await inflight;
+    await settle();
+
+    // 关键：助手气泡还在数组里、还是同一个对象
+    expect(live.messages.length).toBe(2);
+    expect(live.messages.at(-1)).toBe(assistant);
+    expect(live.kind).toBe("live");
+
+    // 后面的 delta 看得见（不是写进一个已经不在数组里的对象）
+    chatCtrl!.enqueue(
+      encoder.encode(
+        `data: ${JSON.stringify({ type: "text-delta", id: "t1", delta: "后半" })}\n\n`,
+      ),
+    );
+    await settle();
+    expect(live.messages.at(-1)!.parts).toEqual([
+      { type: "text", id: "t1", text: "前半后半" },
+    ]);
+    expect(assistant.parts).toEqual([
+      { type: "text", id: "t1", text: "前半后半" },
+    ]);
+
+    // 收尾：流正常结束
+    chatCtrl!.enqueue(
+      encoder.encode(`data: ${JSON.stringify({ type: "finish" })}\n\n`),
+    );
+    chatCtrl!.enqueue(encoder.encode("data: [DONE]\n\n"));
+    chatCtrl!.close();
+    chatClosed = true;
+    await settle();
+    await settle();
+    // 流收完自己落到 idle（收尾那次 load 会看到服务端 busy → remote，那是
+    // 服务端说「还在跑」，不是这个测试要盯的；这里只认流本身收干净了）
+    expect(live.run).toBeNull();
+    expect(live.kind === "idle" || live.kind === "remote").toBe(true);
+    chat.close();
+    void sent;
+  });
+
+  test("Pager.load 的 blocked：回包落地时正在收流就不套窗口", async () => {
+    const { Pager } = await import("../src/lib/pager.svelte.ts");
+    const m = (id: string, role: "user" | "assistant"): Message => ({
+      id,
+      role,
+      parts: [{ type: "text", id: "t", text: id }],
+      done: true,
+    });
+    let reply: unknown = {};
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify(reply), { status: 200 })) as typeof fetch;
+    const p = new Pager(
+      () => "s1",
+      () => true,
+    );
+    let blocked = false;
+
+    reply = {
+      messages: [m("u1", "user"), m("a1", "assistant")],
+      from: 0,
+      busy: false,
+      rev: "r1",
+    };
+    await p.load(
+      () => {},
+      () => blocked,
+    );
+    expect(p.messages.length).toBe(2);
+    const streamed = p.messages;
+
+    // 「开始收流」之后落地的那份：整窗（服务端只有用户消息）不能盖上来
+    blocked = true;
+    reply = {
+      messages: [m("u1", "user")],
+      from: 0,
+      busy: false,
+      rev: "r2",
+    };
+    await p.load(
+      () => {},
+      () => blocked,
+    );
+    expect(p.messages).toBe(streamed);
+    expect(p.messages.length).toBe(2);
   });
 });

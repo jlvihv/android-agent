@@ -232,25 +232,31 @@ export class Live {
   async load(): Promise<void> {
     // 本地正连着流（本地才是最新的）/ 还没建会话（服务端那边没有）
     if (this.busy || this.fresh) return;
-    await this.page.load((d: SessionReply) => {
-      // 服务端说这个会话在不在跑。**只在本地没连着流时才认**：连着流的时候
-      // 本地那份更新（`run` 收完流会自己落到 `idle`），拿一个路上算好的旧值
-      // 盖上去只会让停止键闪一下。
-      const wasRemote = this.kind === "remote";
-      if (!this.busy) this.setKind(d.busy ? "remote" : "idle");
-      if (wasRemote && !d.busy) this.chat.ended(this);
-      // 排队那几条按服务端**整份重来**（`unchanged` 时也要）：它们的变化不进
-      // `rev`（那是消息的版本号），光看 rev 看不出「排队里少了一条」。
-      const sid = d.session ?? this.sid;
-      if (d.queued) this.chat.queue.replace(sid, d.queued);
-      // 服务端说没变：连 JSON 里都不带 messages，窗口不用动
-      if (d.unchanged) return false;
-      // 用量整份换成服务端的：它数的是这个会话的**全部**调用，而我们手上
-      // 那份只从页面加载后开始算。`last` 没有 = 这个会话还没跑过
-      const u = d.usage as (Partial<Usage> & { last?: Usage | null }) | null;
-      this.usage = u?.last ? { last: u.last, total: totalsOf(u) } : null;
-      if (d.turnError) this.showTurnError(d.turnError);
-    });
+    // 第二个参数是「回包落地时再问一次」：这条请求可能是在发消息**之前**出去的，
+    // 回来时本地已经在收流了 —— 那份回包会把正在写 delta 的气泡换掉（见
+    // `Pager#load` 的 `blocked`）。
+    await this.page.load(
+      (d: SessionReply) => {
+        // 服务端说这个会话在不在跑。**只在本地没连着流时才认**：连着流的时候
+        // 本地那份更新（`run` 收完流会自己落到 `idle`），拿一个路上算好的旧值
+        // 盖上去只会让停止键闪一下。
+        const wasRemote = this.kind === "remote";
+        if (!this.busy) this.setKind(d.busy ? "remote" : "idle");
+        if (wasRemote && !d.busy) this.chat.ended(this);
+        // 排队那几条按服务端**整份重来**（`unchanged` 时也要）：它们的变化不进
+        // `rev`（那是消息的版本号），光看 rev 看不出「排队里少了一条」。
+        const sid = d.session ?? this.sid;
+        if (d.queued) this.chat.queue.replace(sid, d.queued);
+        // 服务端说没变：连 JSON 里都不带 messages，窗口不用动
+        if (d.unchanged) return false;
+        // 用量整份换成服务端的：它数的是这个会话的**全部**调用，而我们手上
+        // 那份只从页面加载后开始算。`last` 没有 = 这个会话还没跑过
+        const u = d.usage as (Partial<Usage> & { last?: Usage | null }) | null;
+        this.usage = u?.last ? { last: u.last, total: totalsOf(u) } : null;
+        if (d.turnError) this.showTurnError(d.turnError);
+      },
+      () => this.busy,
+    );
     // 服务端仍在跑：自动附着到它的回合流（`/api/session/stream`），升级为逐字流式
     if (this.kind === "remote") void this.maybeAttach();
   }
