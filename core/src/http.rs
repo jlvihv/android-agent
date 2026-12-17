@@ -2305,16 +2305,20 @@ const SCHEME_PREFIX: &str = "preview:";
 /// agent 的浏览器要打开的地址：沙箱里的文件 → `sandbox.localhost` 上的 URL。
 ///
 /// 认这几种写法（模型最可能写的）：`preview:/workspace/a.html`（和回复里给
-/// 用户的链接同一个写法）、`preview:a.html`（相对 /workspace）、
-/// `file:///workspace/a.html`、直接写绝对路径 `/workspace/a.html`。
+/// 用户的链接同一个写法）、`preview:~/.agents/a.html`、`preview://~/.agents/a.html`、
+/// `preview:a.html`（相对 /workspace）、`file:///workspace/a.html`、
+/// 直接写绝对路径 `/workspace/a.html` 或 `~/.agents/a.html`。
 /// 别的（网址）返回 `None`，原样交给浏览器。
 pub fn sandbox_page_url(raw: &str, port: u16, key: &str) -> Option<String> {
     let raw = raw.trim();
     let lower = raw.to_ascii_lowercase();
+    let is_tilde = |s: &str| {
+        s == "~" || s.starts_with("~/") || s.starts_with("~?") || s.starts_with("~#")
+    };
     let rest = if lower.starts_with(SCHEME_PREFIX) {
         let after = &raw[SCHEME_PREFIX.len()..];
         let r = after.trim_start_matches('/');
-        if after.starts_with('/') {
+        if after.starts_with('/') || is_tilde(r) {
             format!("/{r}")
         } else {
             format!("/workspace/{r}")
@@ -2323,6 +2327,8 @@ pub fn sandbox_page_url(raw: &str, port: u16, key: &str) -> Option<String> {
         format!("/{}", raw["file://".len()..].trim_start_matches('/'))
     } else if raw.starts_with('/') && !raw.starts_with("//") {
         raw.to_string()
+    } else if is_tilde(raw) {
+        format!("/{raw}")
     } else {
         return None;
     };
@@ -4040,7 +4046,13 @@ async fn serve_sandbox(
             "Linux 沙箱没有初始化。",
         );
     };
-    let host = match sb.resolve_path(guest) {
+    // URL 路径总以 `/` 开头，但 `resolve_path` 里的家目录写法是不带前导 `/` 的 `~` / `~/...`。
+    let resolve_guest = if guest == "/~" || guest.starts_with("/~/") {
+        &guest[1..]
+    } else {
+        guest
+    };
+    let host = match sb.resolve_path(resolve_guest) {
         Ok(p) => p,
         Err(e) => return sandbox_error(StatusCode::FORBIDDEN, guest, &format!("{e:#}")),
     };
@@ -5108,6 +5120,67 @@ mod tests {
         assert_eq!(r.status().as_u16(), 200);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sandbox_preview_supports_tilde_and_double_slash() {
+        use tower::ServiceExt;
+
+        // sandbox_page_url 兼容 preview:~/...、preview://~/...、preview:///~/... 与裸 ~/...
+        assert_eq!(
+            super::sandbox_page_url("preview:~/.agents/tmp/a.html", 9000, "k").as_deref(),
+            Some("http://sandbox.localhost:9000/sandbox/k/~/.agents/tmp/a.html")
+        );
+        assert_eq!(
+            super::sandbox_page_url("preview://~/.agents/tmp/a.html", 9000, "k").as_deref(),
+            Some("http://sandbox.localhost:9000/sandbox/k/~/.agents/tmp/a.html")
+        );
+        assert_eq!(
+            super::sandbox_page_url("preview:///~/.agents/tmp/a.html", 9000, "k").as_deref(),
+            Some("http://sandbox.localhost:9000/sandbox/k/~/.agents/tmp/a.html")
+        );
+        assert_eq!(
+            super::sandbox_page_url("~/.agents/tmp/a.html", 9000, "k").as_deref(),
+            Some("http://sandbox.localhost:9000/sandbox/k/~/.agents/tmp/a.html")
+        );
+        assert_eq!(
+            super::sandbox_page_url("preview:a.html", 9000, "k").as_deref(),
+            Some("http://sandbox.localhost:9000/sandbox/k/workspace/a.html")
+        );
+
+        // /sandbox/<key>/~/... 在 serve_sandbox 中应展开到家目录
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let probe_name = format!(".agent-preview-tilde-test-{}.txt", uuid::Uuid::now_v7());
+        let probe_path = home.join(&probe_name);
+        if std::fs::write(&probe_path, "hello-tilde").is_err() {
+            return;
+        }
+
+        let core = super::Core::new();
+        let st = core.state.clone();
+        st.set_linux(std::sync::Arc::new(crate::linux::LinuxSandbox::native(
+            std::env::temp_dir(),
+        )));
+        let key = st.sandbox_key();
+        let app = super::router(st);
+
+        let r = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/sandbox/{key}/~/{probe_name}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        let _ = std::fs::remove_file(&probe_path);
+
+        assert_eq!(status, 200);
+        assert_eq!(body.as_ref(), b"hello-tilde");
     }
 
     #[tokio::test]

@@ -28,7 +28,7 @@ globalThis.location = {
   origin: "http://127.0.0.1",
 };
 
-const { parse, inline } = await import("../src/lib/markdown.ts");
+const { parse, inline, safeHref, sandboxUrl } = await import("../src/lib/markdown.ts");
 
 /** 块列表压成 `t` 序列，断言里一眼能看出结构（`html` 带内容，其余只报类型） */
 function kinds(src: string): string[] {
@@ -148,5 +148,27 @@ describe("行内不认 HTML（那是块的事）", () => {
     expect(inline("按 <kbd>⌘</kbd> 保存")).toEqual([
       { t: "text", v: "按 <kbd>⌘</kbd> 保存" },
     ]);
+  });
+});
+
+describe("preview: 链接与家目录 ~ 路径", () => {
+  test("preview:~/...、preview://~/...、preview:///~/... 都落到 /sandbox/<k>/~/...", () => {
+    expect(sandboxUrl("preview:~/.agents/tmp/a.html")).toBe(
+      "/sandbox//~/.agents/tmp/a.html",
+    );
+    expect(sandboxUrl("preview://~/.agents/tmp/a.html")).toBe(
+      "/sandbox//~/.agents/tmp/a.html",
+    );
+    expect(sandboxUrl("preview:///~/.agents/tmp/a.html")).toBe(
+      "/sandbox//~/.agents/tmp/a.html",
+    );
+    expect(sandboxUrl("preview:~?x=1#top")).toBe("/sandbox//~?x=1#top");
+  });
+
+  test("相对路径仍按 /workspace 算，裸 ~/... 由 safeHref 兜底成 preview:", () => {
+    expect(sandboxUrl("preview:report.html")).toBe(
+      "/sandbox//workspace/report.html",
+    );
+    expect(safeHref("~/.agents/tmp/a.html")).toBe("preview:~/.agents/tmp/a.html");
   });
 });

@@ -400,11 +400,11 @@ export function safeHref(href: string): string | null {
   const h = href.trim();
   // 这几个不是「打开一个地址」，是拿页面的权限执行/读东西 —— 一律不渲染成链接
   if (/^(javascript|data|file|content|blob|about):/i.test(h)) return null;
-  // 裸的绝对路径（`![](/Users/x/shot.jpg)`）就是沙箱里的文件：模型常漏写
-  // `preview:`，尤其是桌面宿主模式下截图不在 /workspace 里的时候 —— 不兜的话
-  // 图片直接消失，只剩 alt。这个 App 里没有别的「站内相对路径」会出现在回复里。
-  // `//host/…` 是协议相对的网址，不算。
-  if (/^\/(?!\/)/.test(h)) return `preview:${h}`;
+  // 裸的绝对路径（`![](/Users/x/shot.jpg)`）或家目录路径（`~/.agents/tmp/a.html`）
+  // 就是沙箱里的文件：模型常漏写 `preview:`，尤其是桌面宿主模式下截图或临时文件
+  // 不在 /workspace 里的时候 —— 不兜的话图片直接消失，只剩 alt。这个 App 里没有
+  // 别的「站内相对路径」会出现在回复里。`//host/…` 是协议相对的网址，不算。
+  if (/^\/(?!\/)/.test(h) || h === "~" || h.startsWith("~/")) return `preview:${h}`;
   // 其余都放行：**用户点一个链接是明确的动作**，App 自定义 scheme
   // （`weixin://`、`androidamap://`、`tel:`…）就该交给系统去挑对应的 App。
   // 这条也是「模型把网址转述在回复里、用户自己点开」的前提 ——
@@ -456,13 +456,18 @@ export function sandboxPageUrl(url: string): string {
  * `preview:` → 服务端的 `/sandbox/<钥匙>/…` 路径。不是这种链接返回 null。
  *
  * 宽松接受几种写法：`preview:/root/a.html`、`preview:///root/a.html`、
+ * `preview:~/.agents/a.html`、`preview://~/.agents/a.html`、
  * `preview:a.html`（相对路径按 /workspace 算，和沙箱里的 cwd 一致）。
  */
 export function sandboxUrl(href: string): string | null {
   const m = /^preview:(.*)$/i.exec(href.trim());
   if (!m) return null;
   let rest = m[1].replace(/^\/\/+/, "/");
-  if (!rest.startsWith("/")) rest = "/workspace/" + rest;
+  if (/^~(?:$|[/?#])/.test(rest)) {
+    rest = "/" + rest;
+  } else if (!rest.startsWith("/")) {
+    rest = "/workspace/" + rest;
+  }
   const cut = rest.search(/[?#]/);
   const path = cut === -1 ? rest : rest.slice(0, cut);
   const tail = cut === -1 ? "" : rest.slice(cut);
