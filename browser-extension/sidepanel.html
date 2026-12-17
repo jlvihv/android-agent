@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Android Agent Browser</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="title-row">
+      <h1>Android Agent Browser</h1>
+      <span id="badge" class="badge badge-off">未连接</span>
+    </div>
+    <p class="subtitle">0 CDP · 直连本机 agent-core 内置 WebSocket Bridge</p>
+  </header>
+
+  <section class="card">
+    <label class="field">
+      <span>WebSocket 地址</span>
+      <input id="wsUrl" type="text" placeholder="127.0.0.1:8787/api/browser/ws" />
+    </label>
+    <label class="field">
+      <span>Token（仅在配置了 AGENT_TOKEN 时填写）</span>
+      <input id="authToken" type="password" placeholder="默认留空" />
+    </label>
+    <div class="btn-row">
+      <button id="saveBtn" class="btn btn-primary">保存并重连</button>
+      <button id="pauseBtn" class="btn btn-secondary">暂停接管</button>
+    </div>
+  </section>
+
+  <section class="card logs-card">
+    <div class="logs-head">
+      <span>最近动作</span>
+      <button id="clearBtn" class="btn-link">清空</button>
+    </div>
+    <ul id="logList" class="log-list"></ul>
+  </section>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

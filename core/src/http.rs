@@ -47,6 +47,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/alpine", get(alpine_status))
         .route("/api/alpine/upgrade", post(alpine_upgrade))
         .route("/api/browser", post(browser_action))
+        .route("/api/browser/ws", get(browser_ws_upgrade))
+        .route("/api/browser/status", get(browser_status))
         .route("/api/weather", post(weather_run))
         // HTML → 正文（`agent readable`）。请求体就是 HTML 本身，不包 JSON
         .route("/api/readable", post(readable_run))
@@ -298,6 +300,18 @@ async fn require_auth(
             .is_some_and(|c| c.0.ip().is_loopback())
     {
         return next.run(req).await;
+    }
+    if req.uri().path() == "/api/browser/ws" {
+        if let Some(q) = req.uri().query() {
+            let qt = q
+                .split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .find(|(k, _)| *k == "token" || *k == "t")
+                .map(|(_, v)| v);
+            if qt.is_some_and(|t| same_secret(t, &token)) {
+                return next.run(req).await;
+            }
+        }
     }
     match presented_token(req.headers()) {
         Some(t) if same_secret(t, &token) => next.run(req).await,
@@ -3823,6 +3837,41 @@ async fn ws_upgrade(
         }
     }
     ws.on_upgrade(move |socket| ws_loop(socket, st))
+}
+
+/// 内置 Chrome 扩展的 WebSocket 入口（`/api/browser/ws`）。
+///
+/// 只允许来自 Chrome 扩展（`Origin: chrome-extension://...`）或不带 Origin 的
+/// 本机客户端接入，拒绝普通网页源，防止任意网页劫持浏览器控制通道。
+#[cfg(not(target_os = "android"))]
+async fn browser_ws_upgrade(
+    ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
+    State(st): State<Arc<AppState>>,
+) -> Response {
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
+        let origin = origin.to_str().unwrap_or("");
+        if !origin.starts_with("chrome-extension://") {
+            return (StatusCode::FORBIDDEN, "only chrome extension origin allowed").into_response();
+        }
+    }
+    let hub = st.browser_hub.clone();
+    ws.on_upgrade(move |socket| hub.handle_socket(socket))
+}
+
+#[cfg(target_os = "android")]
+async fn browser_ws_upgrade() -> Response {
+    (StatusCode::NOT_FOUND, "not available on android").into_response()
+}
+
+#[cfg(not(target_os = "android"))]
+async fn browser_status(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(st.browser_hub.status())
+}
+
+#[cfg(target_os = "android")]
+async fn browser_status() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "connected": false, "android": true }))
 }
 
 /// `Origin`（`http://host:port`）和请求的 `Host` 头是不是同一个地址。

@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Android Agent Browser",
+  "version": "1.0.0",
+  "description": "android-agent 内置浏览器控制扩展（0 CDP）：直连本机 agent-core 的 /api/browser/ws，复用已登录 Chrome 状态。",
+  "permissions": [
+    "tabs",
+    "activeTab",
+    "scripting",
+    "sidePanel",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_title": "打开 Android Agent Browser 面板"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

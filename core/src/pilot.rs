@@ -1,27 +1,27 @@
-//! 桌面上的浏览器后端：**本机真实浏览器（通过 `ai-browser-pilot` Bridge）**。
+//! 桌面上的浏览器后端：**内置 WebSocket Bridge + 本机真实 Chrome 扩展（0 CDP）**。
 //!
-//! 完全替代旧的无头 Chrome + CDP 方案（0 CDP）：直接通过 `ai-browser-pilot`
-//! 的本地 HTTP Bridge（默认 127.0.0.1:18792，路径 `/api/command`）驱动用户
-//! 已经登录的本机 Chrome 扩展，复用真实 Cookie / 登录态 / 插件环境。
+//! 架构（方案 B — 完全内置）：
+//! - `agent-core` 自身通过 axum 暴露 `/api/browser/ws` WebSocket 端点；
+//! - 仓库内置的 Chrome 扩展（`browser-extension/`）主动连上来，直接通过
+//!   Chrome Extension API 驱动用户已登录的真实浏览器（复用 Cookie / 登录态）；
+//! - 无需任何外部 Node.js 进程，也与外部 `ai-browser-pilot` 完全隔离互不干扰。
 //!
-//! 环境变量（均为可选，约定大于配置）：
-//! - `BROWSER_PILOT_URL`：完整 Bridge 基址（默认本机 18792 端口）
-//! - `BROWSER_PILOT_PORT`：端口（默认 `18792`，与 `ai-browser-pilot` 一致）
+//! 环境变量：
 //! - `AGENT_BROWSER_PILOT=off`（或 `0` / `false`）：显式关闭桌面浏览器后端
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::extract::ws::{Message, WebSocket};
 use base64::Engine as _;
 use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::gc::ShotDir;
 use crate::state::BrowserApi;
-
-/// 默认 Bridge 端口（与 `ai-browser-pilot/bridge/config.js` 一致）
-const DEFAULT_PORT: u16 = 18792;
 
 /// 单次普通命令的默认超时（毫秒）
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -58,60 +58,344 @@ pub const ACTIONS: &[&str] = &[
     "close_tab",
 ];
 
-/// 发送一条命令到 `ai-browser-pilot` Bridge 的传输层抽象。
-/// 生产环境走 HTTP `POST /api/command`；单元测试可注入内存桩，无需绑定端口。
+// ---------------------------------------------------------------------------
+// 内置 WebSocket Bridge（PilotHub）
+// ---------------------------------------------------------------------------
+
+struct HubInner {
+    conn_id: u64,
+    tx: Option<mpsc::UnboundedSender<String>>,
+    pending: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    version: String,
+    paused: bool,
+}
+
+/// `agent-core` 内置的 Chrome 扩展 WebSocket 枢纽。
+///
+/// 由 `AppState` 持有：`/api/browser/ws` 收到扩展连接后交给 [`PilotHub::handle_socket`]，
+/// `PilotBrowser` 通过 [`PilotHub::send_command`] 直接走内存通道派发命令并等待结果。
+pub struct PilotHub {
+    next_conn: AtomicU64,
+    inner: Mutex<HubInner>,
+}
+
+impl PilotHub {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_conn: AtomicU64::new(1),
+            inner: Mutex::new(HubInner {
+                conn_id: 0,
+                tx: None,
+                pending: HashMap::new(),
+                version: String::new(),
+                paused: false,
+            }),
+        })
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.tx.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn status(&self) -> Value {
+        let Ok(g) = self.inner.lock() else {
+            return json!({ "connected": false, "paused": false, "version": "" });
+        };
+        json!({
+            "connected": g.tx.is_some(),
+            "paused": g.paused,
+            "version": g.version,
+            "pending": g.pending.len(),
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        let Ok(g) = self.inner.lock() else {
+            return "内置 Chrome 扩展（状态不可读）".to_string();
+        };
+        if g.tx.is_none() {
+            return "内置 Chrome 扩展（未连接 —— 请在 Chrome 加载 browser-extension/）".to_string();
+        }
+        let ver = if g.version.is_empty() {
+            String::new()
+        } else {
+            format!(" v{}", g.version)
+        };
+        if g.paused {
+            format!("内置 Chrome 扩展{ver}（已暂停）")
+        } else {
+            format!("内置 Chrome 扩展{ver}（已连接）")
+        }
+    }
+
+    /// 绑定一条新连接（返回连接 ID 与接收出站消息的通道）。
+    /// 若此前已有旧连接，旧连接尚未完成的请求会立即收到断开错误。
+    fn attach(&self) -> (u64, mpsc::UnboundedReceiver<String>) {
+        let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Ok(mut g) = self.inner.lock() {
+            g.conn_id = id;
+            g.tx = Some(tx);
+            g.paused = false;
+            for (_, waiter) in g.pending.drain() {
+                let _ = waiter.send(Err("Chrome 扩展重新连接，上一个命令已中断".into()));
+            }
+        }
+        (id, rx)
+    }
+
+    /// 断开指定连接（仅当它仍是当前活跃连接时才清理，避免旧连接晚退误清掉新连接）。
+    fn detach(&self, conn_id: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            if g.conn_id == conn_id {
+                g.tx = None;
+                g.paused = false;
+                for (_, waiter) in g.pending.drain() {
+                    let _ = waiter.send(Err("内置 Chrome 扩展连接已断开".into()));
+                }
+            }
+        }
+    }
+
+    /// 处理一条从扩展发来的 JSON 文本消息。返回需要立刻回发给扩展的 JSON（如 pong）。
+    fn handle_incoming(&self, conn_id: u64, raw: &str) -> Option<String> {
+        let msg: Value = serde_json::from_str(raw).ok()?;
+        let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "ping" => Some(json!({ "type": "pong" }).to_string()),
+            "hello" => {
+                let ver = str_field(&msg, "version");
+                let paused = msg.get("paused").and_then(Value::as_bool).unwrap_or(false);
+                if let Ok(mut g) = self.inner.lock() {
+                    if g.conn_id == conn_id {
+                        g.version = ver.clone();
+                        g.paused = paused;
+                    }
+                }
+                tracing::info!(
+                    "内置 Chrome 扩展已连接（version={}, paused={}）",
+                    if ver.is_empty() { "unknown" } else { &ver },
+                    paused
+                );
+                Some(json!({ "type": "hello_ack", "ok": true }).to_string())
+            }
+            "status" => {
+                let paused = msg.get("paused").and_then(Value::as_bool).unwrap_or(false);
+                if let Ok(mut g) = self.inner.lock() {
+                    if g.conn_id == conn_id {
+                        g.paused = paused;
+                    }
+                }
+                None
+            }
+            "result" => {
+                let id = str_field(&msg, "id");
+                if id.is_empty() {
+                    return None;
+                }
+                let waiter = self
+                    .inner
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.pending.remove(&id));
+                if let Some(tx) = waiter {
+                    let outcome = if msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                        Ok(msg.get("data").cloned().unwrap_or(Value::Null))
+                    } else {
+                        let err = msg
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Chrome 扩展执行失败");
+                        let hint = msg
+                            .get("hint")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if hint.is_empty() {
+                            Err(err.to_string())
+                        } else {
+                            Err(format!("{err}（提示：{hint}）"))
+                        }
+                    };
+                    let _ = tx.send(outcome);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// 服务一条来自 Chrome 扩展的 WebSocket 连接。
+    pub async fn handle_socket(self: Arc<Self>, mut socket: WebSocket) {
+        let (conn_id, mut out_rx) = self.attach();
+        tracing::info!("内置 Chrome 扩展 WebSocket 已连上（conn#{conn_id}）");
+
+        loop {
+            tokio::select! {
+                outbound = out_rx.recv() => {
+                    match outbound {
+                        Some(text) => {
+                            if socket.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                incoming = socket.recv() => {
+                    match incoming {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Some(reply) = self.handle_incoming(conn_id, &text) {
+                                if socket.send(Message::Text(reply.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            if socket.send(Message::Pong(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+
+        self.detach(conn_id);
+        tracing::info!("内置 Chrome 扩展 WebSocket 已断开（conn#{conn_id}）");
+    }
+
+    /// 同步发送一条命令给已连接的 Chrome 扩展并等待结果（由 `BrowserApi::execute` 在阻塞池中调用）。
+    pub fn send_command(
+        &self,
+        action: &str,
+        params: Value,
+        timeout_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Value, String> {
+        let req_id = uuid::Uuid::now_v7().to_string();
+        let payload = json!({
+            "type": "command",
+            "id": req_id,
+            "action": action,
+            "params": params,
+        })
+        .to_string();
+
+        let (resp_tx, mut resp_rx) = oneshot::channel();
+        {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| "内置浏览器 Bridge 状态锁损坏".to_string())?;
+            if g.paused {
+                return Err(
+                    "内置 Chrome 扩展当前已暂停：请在 Chrome 侧边栏点击「恢复」后再试".into(),
+                );
+            }
+            let Some(tx) = g.tx.clone() else {
+                return Err(
+                    "内置 Chrome 扩展未连接：请在 Chrome 扩展页加载本仓库的 `browser-extension/` 目录，并确认侧边栏显示「已连接」"
+                        .into(),
+                );
+            };
+            g.pending.insert(req_id.clone(), resp_tx);
+            if tx.send(payload).is_err() {
+                g.pending.remove(&req_id);
+                g.tx = None;
+                return Err("向内置 Chrome 扩展发送命令失败（连接已断开）".into());
+            }
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let fut = async {
+            loop {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err("浏览器动作已取消".to_string());
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(format!("内置 Chrome 扩展命令超时（{timeout_ms}ms）"));
+                }
+                let slice = (deadline - now).min(Duration::from_millis(120));
+                match tokio::time::timeout(slice, &mut resp_rx).await {
+                    Ok(Ok(res)) => return res,
+                    Ok(Err(_)) => return Err("内置 Chrome 扩展连接已断开".to_string()),
+                    Err(_) => continue,
+                }
+            }
+        };
+
+        let result = match tokio::runtime::Handle::try_current() {
+            Ok(h) => h.block_on(fut),
+            Err(_) => tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("建临时异步运行时失败: {e}"))?
+                .block_on(fut),
+        };
+
+        if result.is_err() {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending.remove(&req_id);
+            }
+        }
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 桌面浏览器实现（PilotBrowser）
+// ---------------------------------------------------------------------------
+
+/// 发送一条命令到扩展的传输层抽象（生产环境走 `PilotHub`，单测可注入内存桩）。
 type Transport = Arc<dyn Fn(&str, Value, u64) -> Result<Value, String> + Send + Sync>;
 
-/// 基于 `ai-browser-pilot` 本地 Bridge 的桌面浏览器实现。
+/// 基于内置 WebSocket Bridge + Chrome 扩展的桌面浏览器实现。
 pub struct PilotBrowser {
-    endpoint: String,
+    hub: Arc<PilotHub>,
     shots: ShotDir,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     transport: Transport,
 }
 
 impl PilotBrowser {
-    /// 从环境变量构造。默认开启，指向本机 18792 端口；
+    /// 绑定到 `AppState` 的内置 [`PilotHub`]。默认开启；
     /// 只有显式设 `AGENT_BROWSER_PILOT=off|0|false` 时才返回 `None`。
-    pub fn from_env(shots: ShotDir) -> Option<Self> {
+    pub fn from_hub(hub: Arc<PilotHub>, shots: ShotDir) -> Option<Self> {
         if let Ok(flag) = std::env::var("AGENT_BROWSER_PILOT") {
             let v = flag.trim().to_ascii_lowercase();
             if matches!(v.as_str(), "off" | "0" | "false" | "no") {
                 return None;
             }
         }
-        let endpoint = resolve_endpoint();
-        Some(Self::new(endpoint, shots))
-    }
-
-    pub fn new(endpoint: String, shots: ShotDir) -> Self {
-        let base = endpoint.trim_end_matches('/').to_string();
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        let transport = make_http_transport(base.clone(), client);
-        Self {
-            endpoint: base,
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let hub_for_tx = hub.clone();
+        let cancel_for_tx = cancelled.clone();
+        let transport: Transport = Arc::new(move |action, params, timeout_ms| {
+            hub_for_tx.send_command(action, params, timeout_ms, &cancel_for_tx)
+        });
+        Some(Self {
+            hub,
             shots,
-            cancelled: AtomicBool::new(false),
+            cancelled,
             transport,
-        }
+        })
     }
 
     #[cfg(test)]
-    fn with_transport(endpoint: &str, shots: ShotDir, transport: Transport) -> Self {
+    fn with_transport(shots: ShotDir, transport: Transport) -> Self {
         Self {
-            endpoint: endpoint.trim_end_matches('/').to_string(),
+            hub: PilotHub::new(),
             shots,
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
             transport,
         }
-    }
-
-    pub fn endpoint(&self) -> &str {
-        &self.endpoint
     }
 
     fn call(&self, action: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
@@ -137,7 +421,7 @@ impl PilotBrowser {
             "press" => self.act_press(a, tab),
             "find_elements" => self.act_find_elements(a, tab),
             "set_user_agent" => Err(
-                "当前桌面浏览器后端是本机真实 Chrome（ai-browser-pilot），不支持动态切换 UA/视口；请直接按当前浏览器窗口操作"
+                "当前桌面浏览器后端是内置本机 Chrome 扩展，不支持动态切换 UA/视口；请直接按当前浏览器窗口操作"
                     .into(),
             ),
             "js" => self.act_js(a, tab),
@@ -342,7 +626,7 @@ impl PilotBrowser {
         // 兜底：若页面启用了 Trusted Types 禁止 eval，退回 content script 的 html 命令
         let data = self.call(
             "html",
-            with_tab(json!({ "maxLength": 50_000 }), tab),
+            with_tab(json!({ "maxLength": 200_000 }), tab),
             DEFAULT_TIMEOUT_MS,
         )?;
         let html = str_field(&data, "html");
@@ -479,7 +763,7 @@ impl PilotBrowser {
         std::fs::write(&path, &bytes).map_err(|e| format!("写截图失败: {e}"))?;
         let guest = format!("{}/{}", self.shots.guest.trim_end_matches('/'), name);
         let note = if full {
-            "当前视口（本机扩展模式仅支持可视区域截图）"
+            "当前视口（内置扩展模式仅支持可视区域截图）"
         } else {
             "当前视口"
         };
@@ -746,7 +1030,7 @@ impl PilotBrowser {
 
 impl BrowserApi for PilotBrowser {
     fn describe(&self) -> String {
-        format!("本机 Chrome（ai-browser-pilot）{}", self.endpoint)
+        self.hub.describe()
     }
 
     fn execute(&self, action_json: &str) -> Result<String, String> {
@@ -764,92 +1048,6 @@ impl BrowserApi for PilotBrowser {
         };
         Ok(out.to_string())
     }
-}
-
-fn resolve_endpoint() -> String {
-    if let Ok(url) = std::env::var("BROWSER_PILOT_URL") {
-        let trimmed = url.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    let port = std::env::var("BROWSER_PILOT_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(DEFAULT_PORT);
-    format!("{SCHEME_HTTP}://127.0.0.1:{port}")
-}
-
-fn make_http_transport(base: String, client: reqwest::Client) -> Transport {
-    let url = format!("{base}/api/command");
-    Arc::new(move |action: &str, params: Value, timeout_ms: u64| {
-        let body = json!({
-            "action": action,
-            "params": params,
-            "timeoutMs": timeout_ms,
-        });
-        let http_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
-        let client = client.clone();
-        let url = url.clone();
-        let base_for_err = base.clone();
-        let fut = async move {
-            let resp = client
-                .post(&url)
-                .timeout(http_timeout)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| {
-                    if e.is_connect() {
-                        format!(
-                            "连不上 ai-browser-pilot Bridge（{base_for_err}）：请先启动 Bridge（如 `browser-pilot serve`）并确认 Chrome 扩展已连接"
-                        )
-                    } else if e.is_timeout() {
-                        format!("ai-browser-pilot 命令超时（{timeout_ms}ms）")
-                    } else {
-                        format!("请求 ai-browser-pilot 失败: {e}")
-                    }
-                })?;
-            let status = resp.status();
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| format!("读取 ai-browser-pilot 响应失败: {e}"))?;
-            let parsed: Value = serde_json::from_str(&text).map_err(|_| {
-                format!(
-                    "ai-browser-pilot 返回了非 JSON（HTTP {status}）：{}",
-                    crate::text::cap(&text, 200)
-                )
-            })?;
-            if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
-                Ok(parsed.get("data").cloned().unwrap_or(Value::Null))
-            } else {
-                let err = parsed
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("ai-browser-pilot 执行失败");
-                let hint = parsed
-                    .get("hint")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if hint.is_empty() {
-                    Err(err.to_string())
-                } else {
-                    Err(format!("{err}（提示：{hint}）"))
-                }
-            }
-        };
-
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) => h.block_on(fut),
-            Err(_) => tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("建临时异步运行时失败: {e}"))?
-                .block_on(fut),
-        }
-    })
 }
 
 fn with_tab(mut params: Value, tab: Option<i64>) -> Value {
@@ -913,10 +1111,9 @@ fn parse_data_url(data_url: &str) -> (&'static str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     fn local_base() -> String {
-        format!("{SCHEME_HTTP}://127.0.0.1:{DEFAULT_PORT}")
+        format!("{SCHEME_HTTP}://127.0.0.1:8787")
     }
 
     fn test_shots(tag: &str) -> ShotDir {
@@ -931,6 +1128,69 @@ mod tests {
     }
 
     #[test]
+    fn hub_roundtrip_and_pause_and_disconnect() {
+        let hub = PilotHub::new();
+        assert!(!hub.is_connected());
+        assert!(hub.describe().contains("未连接"));
+
+        let (conn_id, mut rx) = hub.attach();
+        assert!(hub.is_connected());
+
+        // hello + status
+        let ack = hub.handle_incoming(
+            conn_id,
+            r#"{"type":"hello","version":"1.0.0","paused":false}"#,
+        );
+        assert!(ack.unwrap().contains("hello_ack"));
+        assert!(hub.describe().contains("v1.0.0"));
+        assert!(hub.describe().contains("已连接"));
+
+        // 模拟扩展在后台线程消费命令并回传结果
+        let hub_bg = hub.clone();
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                if let Some(raw) = rx.recv().await {
+                    let cmd: Value = serde_json::from_str(&raw).unwrap();
+                    assert_eq!(cmd["type"], "command");
+                    assert_eq!(cmd["action"], "tabs");
+                    let id = cmd["id"].as_str().unwrap();
+                    let reply = json!({
+                        "type": "result",
+                        "id": id,
+                        "ok": true,
+                        "data": [{ "id": 1, "url": "about:blank", "title": "Blank", "isCurrent": true }]
+                    })
+                    .to_string();
+                    hub_bg.handle_incoming(conn_id, &reply);
+                }
+            });
+        });
+
+        let cancel = AtomicBool::new(false);
+        let data = hub
+            .send_command("tabs", json!({}), 5_000, &cancel)
+            .unwrap();
+        assert_eq!(data.as_array().unwrap().len(), 1);
+        worker.join().unwrap();
+
+        // 暂停状态应直接拒绝命令
+        hub.handle_incoming(conn_id, r#"{"type":"status","paused":true}"#);
+        assert!(hub.describe().contains("已暂停"));
+        let err = hub
+            .send_command("tabs", json!({}), 1_000, &cancel)
+            .unwrap_err();
+        assert!(err.contains("已暂停"));
+
+        // 断开后状态恢复未连接
+        hub.detach(conn_id);
+        assert!(!hub.is_connected());
+    }
+
+    #[test]
     fn navigate_and_tab_id_forwarding() {
         let base = local_base();
         let page_url = format!("{base}/page");
@@ -938,7 +1198,6 @@ mod tests {
         let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let calls_ref = calls.clone();
         let browser = PilotBrowser::with_transport(
-            &base,
             test_shots("nav"),
             Arc::new(move |action, params, _| {
                 calls_ref.lock().unwrap().push((action.to_string(), params));
@@ -947,7 +1206,7 @@ mod tests {
         );
 
         let raw = browser
-            .execute(r#"{"action":"navigate","url":"127.0.0.1:18792/page","tab":42}"#)
+            .execute(r#"{"action":"navigate","url":"127.0.0.1:8787/page","tab":42}"#)
             .unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["ok"], true);
@@ -961,7 +1220,7 @@ mod tests {
         assert_eq!(recorded[0].0, "open");
         assert_eq!(
             recorded[0].1["url"],
-            format!("{SCHEME_HTTPS}://127.0.0.1:18792/page")
+            format!("{SCHEME_HTTPS}://127.0.0.1:8787/page")
         );
         assert_eq!(recorded[0].1["tabId"], 42);
     }
@@ -972,7 +1231,6 @@ mod tests {
         let tab_url = format!("{base}/a");
         let tab_url_ret = tab_url.clone();
         let browser = PilotBrowser::with_transport(
-            &base,
             test_shots("tabs"),
             Arc::new(move |action, _, _| match action {
                 "tabs" => Ok(json!([
@@ -1008,7 +1266,6 @@ mod tests {
         let data_url = format!("data:image/png;base64,{b64}");
         let page_url = base.clone();
         let browser = PilotBrowser::with_transport(
-            &base,
             shots.clone(),
             Arc::new(move |action, _, _| {
                 assert_eq!(action, "screenshot");
@@ -1033,9 +1290,7 @@ mod tests {
 
     #[test]
     fn get_readable_falls_back_to_html_command_when_eval_fails() {
-        let base = local_base();
         let browser = PilotBrowser::with_transport(
-            &base,
             test_shots("readable"),
             Arc::new(|action, _, _| match action {
                 "eval" => Err("EVAL_TRUSTED_TYPES".into()),
@@ -1052,9 +1307,7 @@ mod tests {
 
     #[test]
     fn set_user_agent_returns_clear_error() {
-        let base = local_base();
         let browser = PilotBrowser::with_transport(
-            &base,
             test_shots("ua"),
             Arc::new(|_, _, _| Ok(Value::Null)),
         );
@@ -1063,6 +1316,6 @@ mod tests {
             .unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["ok"], false);
-        assert!(v["text"].as_str().unwrap().contains("ai-browser-pilot"));
+        assert!(v["text"].as_str().unwrap().contains("内置本机 Chrome 扩展"));
     }
 }

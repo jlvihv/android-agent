@@ -21,7 +21,7 @@ pub(crate) mod browser_js;
 /// 浏览器动作的结果 → 人话（标签表 / readable / 沙箱地址改写 / 取消钩子）。
 /// 见模块说明：这一块和 `Core` 的生命周期无关，单独一个文件。
 pub(crate) mod browser_reply;
-/// 桌面上的浏览器：本机真实 Chrome（通过 `ai-browser-pilot` 本地 Bridge）。
+/// 桌面上的浏览器：内置 WebSocket Bridge（`/api/browser/ws`）+ 本机 Chrome 扩展。
 /// 安卓那边是壳里的 WebView（`BrowserController.kt`），用不到这个模块 —— 别把它编进 .so。
 #[cfg(not(target_os = "android"))]
 pub(crate) mod pilot;
@@ -326,8 +326,7 @@ impl Core {
         let sb = linux::LinuxSandbox::desktop();
         core.state.set_linux(Arc::new(sb));
 
-        // 桌面：浏览器 = 本机真实 Chrome（`ai-browser-pilot` Bridge，默认 127.0.0.1:18792）。
-        // 懒连接：Bridge 没起来也能启动核心，第一次动作用到它时给出明确提示。
+        // 桌面：浏览器 = 内置 WebSocket Bridge（`/api/browser/ws`）+ 本机 Chrome 扩展（0 CDP）。
         #[cfg(not(target_os = "android"))]
         {
             let shots = core.state.linux().map_or_else(
@@ -340,8 +339,8 @@ impl Core {
                 },
                 |l| l.shot_dir(),
             );
-            if let Some(b) = pilot::PilotBrowser::from_env(shots) {
-                tracing::info!("浏览器后端: ai-browser-pilot（{}）", b.endpoint());
+            if let Some(b) = pilot::PilotBrowser::from_hub(core.state.browser_hub.clone(), shots) {
+                tracing::info!("浏览器后端: 内置 Chrome 扩展（WebSocket /api/browser/ws）");
                 core.state.set_browser(Arc::new(b));
             }
         }

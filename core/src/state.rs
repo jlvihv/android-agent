@@ -265,6 +265,9 @@ pub struct AppState {
     /// 浏览器实现。和 `device` 分开：它的可用条件是无障碍无关的
     /// （见 `BrowserApi` 的说明）。
     pub browser: RwLock<Option<Arc<dyn BrowserApi>>>,
+    /// 桌面内置 Chrome 扩展 WebSocket 枢纽（`/api/browser/ws`）。
+    #[cfg(not(target_os = "android"))]
+    pub browser_hub: Arc<crate::pilot::PilotHub>,
     /// 手机系统能力（闹钟 / 短信 / 日历 / 联系人 / 定位 / 剪贴板…）。
     /// 和上面两个都分开：它不依赖无障碍（`device`），也不依赖 WebView（`browser`），
     /// 但**只有手机上才有**（见 `phone` 模块）。桌面上一直是 `None`。
@@ -418,6 +421,8 @@ impl AppState {
             tx,
             device: RwLock::new(None),
             browser: RwLock::new(None),
+            #[cfg(not(target_os = "android"))]
+            browser_hub: crate::pilot::PilotHub::new(),
             phone: RwLock::new(None),
             shizuku: RwLock::new(None),
             turn_status: Mutex::new(HashMap::new()),
