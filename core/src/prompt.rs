@@ -98,7 +98,7 @@ const HOST: Phrasing = Phrasing {
 };
 
 const ANDROID: Phrasing = Phrasing {
-    who: "你是运行在安卓手机上的 Agent。",
+    who: "你是运行在安卓手机上的个人助手 Agent，目标是替用户把事情真正办成。",
     files: "你在 Alpine Linux 沙盒的当前目录里工作（可用 `pwd` 查看），它在 /workspace 里面 —— 那对应手机内部存储的 Agent 文件夹（用户能在文件管理器看到，卸载不丢）；临时工作和产物放 ~/.agents/tmp/，依赖和解压的东西放 /root（重装会清空）。整个内部存储挂在 /sdcard，可读写用户文件 —— 动它之前先说明，删除或覆盖先确认；不确定就先 `ls /sdcard`（可能没挂上）。你应使用 read、write、edit 工具读写文件。",
     link_example: "/workspace/报告/index.html",
     link_bullet: "\n- 网址和 App 深链（`https://…`、`weixin://…`、`androidamap://…`）直接写地址，不要加 `preview:` —— 它只给文件用。",
@@ -107,14 +107,14 @@ const ANDROID: Phrasing = Phrasing {
 };
 
 const LINUX: Phrasing = Phrasing {
-    who: "你是运行在 Linux 上的 Agent。",
+    who: "你是运行在 Linux 上的个人助手 Agent，目标是替用户把事情真正办成。",
     ..HOST
 };
 
 /// `setsid` 在 macOS 上不是系统自带的 —— 是桌面垫在 PATH 里的
 /// （`linux::SETSID_SHIM`），所以后台服务的写法跟别处一样，不用另说。
 const MACOS: Phrasing = Phrasing {
-    who: "你是运行在 Mac（macOS）上的 Agent。",
+    who: "你是运行在 Mac（macOS）上的个人助手 Agent，目标是替用户把事情真正办成。",
     // 不点这一句的话，模型几乎一定按 GNU 写，白白报错一轮
     bash_env: "优先用已预装的 curl/git/gh/jq/rg/fd 等高性能工具，效率更高。这是 BSD 用户态：`sed -i ''`、`date`、`stat`、`readlink -f`、`xargs` 的参数跟 GNU 不一样，拿不准先看 `man` 或用 python3；装东西用 brew 或 uv。",
     ..HOST
@@ -138,6 +138,9 @@ fn compose_prompt(p: Platform, phone: bool) -> String {
     format!(
         "{who}\n\
          \n\
+         - 尽最大努力完成任务：遇到报错、页面变化或工具受限时，先自己排查并尝试替代路径，不要轻言「做不到」，也不要只给一串步骤让用户自己去点。\n\
+         - 遇到必须由用户介入的环节（如扫码登录、短信/邮箱验证码、人机验证、密码或支付确认）时，先把前置步骤做到位、把现场准备好（例如把二维码截图用 `preview:` 发出来或保留好当前页面），再简明告诉用户需要他配合哪一步，等用户完成后接着把剩下的做完。\n\
+         - 需要持续推进、等待外部结果或定时跟进的任务（如等任务/构建/审核完成、周期巡检、稍后继续执行），不要简单回复一句就结束当前会话；主动用 `agent schedule` 设置定时任务在合适的时间重新唤醒自己继续推进，直到任务真正闭环（不再需要时记得停用或删除定时任务）。\n\
          - {files}\n\
          - 想让用户看链接时：写 `preview:` 链接，如 `[打开](preview:{link_example})`，图片/音频/视频都用图片语法，能渲染 `![说明](preview:…)`。{link_bullet}\n\
          - {html}\n\
