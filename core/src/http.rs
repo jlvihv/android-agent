@@ -108,6 +108,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/rename", post(rename_session))
         .route("/api/sessions/delete", post(delete_session))
         .route("/api/sessions/unqueue", post(unqueue))
+        .route("/api/sessions/fork", post(fork_session))
         .route("/api/remote", get(remote))
         .route("/api/remote/relay", post(set_relay))
         // 「选择机器」：这份 API **永远是本机核心**答的 —— 经隧道时隧道也把
@@ -3802,6 +3803,108 @@ async fn unqueue(State(st): State<Arc<AppState>>, Json(body): Json<UnqueueBody>)
     Json(json!({ "ok": true, "removed": removed })).into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkBody {
+    session: String,
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default)]
+    view_index: Option<usize>,
+}
+
+/// `POST /api/sessions/fork` → 从某条已发送的用户消息处分支出一条新会话。
+///
+/// 新会话保留该用户消息之前的所有历史和 `workdir`，原会话原封不动；
+/// 如果那条用户消息带了附件，把附件重新放进 `pending_attachments` 并返回给前端，
+/// 紧接着发送编辑后的消息时就能无缝继承原附件。
+async fn fork_session(State(st): State<Arc<AppState>>, Json(body): Json<ForkBody>) -> Response {
+    let sid = body.session.trim().to_string();
+    if sid.is_empty() {
+        return need_session("session");
+    }
+    if let Err(e) = st.ensure_loaded(&sid).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+    }
+
+    let (new_id, workdir, attachments) = {
+        let mut store = st.chat.write().await;
+        let Some(orig) = store.get(&sid) else {
+            return (StatusCode::NOT_FOUND, "没有这个会话").into_response();
+        };
+        let cut_idx = body
+            .message_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix('u'))
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&i| {
+                matches!(
+                    orig.messages.get(i),
+                    Some(crate::agent::ChatMessage::User { .. })
+                )
+            })
+            .or_else(|| {
+                body.view_index.and_then(|v| {
+                    crate::agent::session_boundaries(orig)
+                        .into_iter()
+                        .find(|&(n, i)| {
+                            n == v
+                                && matches!(
+                                    orig.messages.get(i),
+                                    Some(crate::agent::ChatMessage::User { .. })
+                                )
+                        })
+                        .map(|(_, i)| i)
+                })
+            });
+        let Some(cut_idx) = cut_idx else {
+            return bad_request("找不到要分支的用户消息");
+        };
+
+        let attachments = match orig.messages.get(cut_idx) {
+            Some(crate::agent::ChatMessage::User { attachments, .. }) => attachments.clone(),
+            _ => Vec::new(),
+        };
+
+        let mut new_sess = crate::agent::ChatSession::new();
+        new_sess.messages = orig.messages[..cut_idx].to_vec();
+        new_sess.workdir = orig.workdir.clone();
+        let has_prior_user = new_sess
+            .messages
+            .iter()
+            .any(|m| matches!(m, crate::agent::ChatMessage::User { .. }));
+        if has_prior_user && !orig.title.is_empty() {
+            let base = orig.title.trim_end_matches(" · 分支");
+            new_sess.title = format!("{base} · 分支").chars().take(60).collect();
+        }
+
+        let new_id = new_sess.id.clone();
+        let workdir = new_sess.workdir.clone();
+        store.sessions.push(new_sess);
+        (new_id, workdir, attachments)
+    };
+
+    let mut uploads = Vec::with_capacity(attachments.len());
+    for a in attachments {
+        uploads.push(json!({
+            "id": a.id,
+            "name": a.name,
+            "mime": a.mime,
+            "kind": a.kind,
+            "url": format!("/api/attachment/{}", a.id),
+        }));
+        st.add_pending_attachment(a);
+    }
+
+    st.mark_sessions_dirty();
+    Json(json!({
+        "id": new_id,
+        "workdir": workdir,
+        "attachments": uploads,
+    }))
+    .into_response()
+}
+
 /// `POST /api/reset?session=<id>` → 清空一条会话的历史。
 ///
 /// **要带 session**：服务端没有「当前会话」了，所以「清空我正看着的那条」
@@ -5500,5 +5603,128 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
+    }
+
+    #[tokio::test]
+    async fn fork_session_branches_before_target_user_message() {
+        use crate::agent::{ChatMessage, ChatSession};
+        use tower::ServiceExt;
+
+        let core = super::Core::new();
+        let st = core.state.clone();
+        let orig_id = {
+            let mut g = st.chat.write().await;
+            let mut s = ChatSession::new();
+            s.title = "原始对话".into();
+            s.workdir = Some("/tmp/work".into());
+            s.messages.push(ChatMessage::System("sys".into()));
+            s.messages.push(ChatMessage::user("第一句"));
+            s.messages.push(ChatMessage::Assistant {
+                content: "第一答".into(),
+                reasoning: String::new().into(),
+                tool_calls: vec![],
+                reasoning_items: vec![],
+            });
+            s.messages.push(ChatMessage::user("第二句"));
+            s.messages.push(ChatMessage::Assistant {
+                content: "第二答".into(),
+                reasoning: String::new().into(),
+                tool_calls: vec![],
+                reasoning_items: vec![],
+            });
+            let id = s.id.clone();
+            g.sessions.push(s);
+            id
+        };
+        let app = super::router(st.clone());
+
+        // 按 messageId="u3" 分支第二句：新会话保留 [System, 第一句, 第一答]，原会话不变
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/fork")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "session": orig_id,
+                            "messageId": "u3",
+                            "viewIndex": 2,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap())
+                .unwrap();
+        let forked_id = v["id"].as_str().unwrap().to_string();
+        assert_ne!(forked_id, orig_id);
+        assert_eq!(v["workdir"], "/tmp/work");
+        {
+            let g = st.chat.read().await;
+            let orig = g.get(&orig_id).unwrap();
+            assert_eq!(orig.messages.len(), 5);
+            let forked = g.get(&forked_id).unwrap();
+            assert_eq!(forked.messages.len(), 3);
+            assert_eq!(forked.title, "原始对话 · 分支");
+            assert_eq!(forked.workdir.as_deref(), Some("/tmp/work"));
+        }
+
+        // 按 viewIndex=0（模拟刚发送还没有 u{i} id 的第一句）：新会话只保留 System，标题留空
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/fork")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "session": orig_id,
+                            "messageId": "client-tmp-id",
+                            "viewIndex": 0,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap())
+                .unwrap();
+        let forked_first = v["id"].as_str().unwrap().to_string();
+        {
+            let g = st.chat.read().await;
+            let forked = g.get(&forked_first).unwrap();
+            assert_eq!(forked.messages.len(), 1);
+            assert!(forked.title.is_empty());
+        }
+
+        // 无效目标返回 400
+        let r = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/fork")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "session": orig_id,
+                            "messageId": "u99",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 400);
     }
 }

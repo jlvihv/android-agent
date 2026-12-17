@@ -523,6 +523,30 @@
     void chat.send(text, attachments);
   }
 
+  /**
+   * 编辑某条已发出的用户消息：从此处分支出一条新会话（保留该消息之前的全部历史），
+   * 切到新会话并立即发送编辑后的内容，原会话保持不变。
+   */
+  async function forkMessage(msg: Message, msgIndex: number, newText: string) {
+    if (!sessionId) return;
+    const viewIndex = (current?.page.windowFrom ?? 0) + msgIndex;
+    const res = await post<{
+      id: string;
+      workdir?: string | null;
+      attachments?: Upload[];
+    }>("/api/sessions/fork", {
+      session: sessionId,
+      messageId: msg.id,
+      viewIndex,
+    });
+    syncUrl(res.id);
+    const live = chat.live(res.id);
+    chat.viewing = res.id;
+    await live.load();
+    void chat.send(newText, res.attachments ?? []);
+    void loadSessions(true);
+  }
+
   /** 撤掉一条还在排队的消息（虚线气泡左边那个 ×）*/
   const dropQueued = (id: string) => chat.dropQueued(id);
 
@@ -628,6 +652,7 @@
           {messages}
           pending={queuedMsgs}
           ondrop={dropQueued}
+          onfork={forkMessage}
           follow={current?.ownSend ?? 0}
           session={sessionId}
           hasolder={hasOlder}

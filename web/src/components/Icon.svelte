@@ -41,6 +41,7 @@
     | "newfile"
     | "folder"
     | "check"
+    | "copy"
     | "globe"
     | "star"
     | "phone"
@@ -460,6 +461,26 @@
       d="M2.8 6.2a1.6 1.6 0 0 1 1.6-1.6h3.5l1.6 1.8h6.1a1.6 1.6 0 0 1 1.6 1.6v6.6a1.6 1.6 0 0 1-1.6 1.6H4.4a1.6 1.6 0 0 1-1.6-1.6V6.2Z"
       stroke="currentColor"
       stroke-width="1.8"
+      stroke-linejoin="round"
+    />
+  </svg>
+{:else if name === "copy"}
+  <!-- 复制：前景卡片 + 左上角叠着的一张底页，墨迹 14.8×14.8。 -->
+  <svg width={size} height={size} viewBox="0 0 20 20" fill="none" class={cls}>
+    <rect
+      x="7.2"
+      y="7.2"
+      width="9.2"
+      height="9.2"
+      rx="1.8"
+      stroke="currentColor"
+      stroke-width="1.8"
+    />
+    <path
+      d="M12.8 7.2V5.4a1.8 1.8 0 0 0-1.8-1.8H5.4a1.8 1.8 0 0 0-1.8 1.8V11a1.8 1.8 0 0 0 1.8 1.8h1.8"
+      stroke="currentColor"
+      stroke-width="1.8"
+      stroke-linecap="round"
       stroke-linejoin="round"
     />
   </svg>

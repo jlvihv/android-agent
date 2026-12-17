@@ -47,6 +47,8 @@
     pending = [],
     /** 把排队的那条从队列里去掉（点那个 ×） */
     ondrop,
+    /** 编辑已发出的用户消息并从此处分支出新会话 */
+    onfork,
     /**
      * 「我自己刚发了一条」的次数（App 数）。变了就把视口带回尾部。
      *
@@ -72,6 +74,7 @@
     pending?: Message[];
     /** 把排队的那条从队列里去掉（点那个 ×） */
     ondrop?: (id: string) => void;
+    onfork?: (msg: Message, msgIndex: number, text: string) => Promise<void> | void;
     follow?: number;
     session?: string;
     hasolder?: boolean;
@@ -296,17 +299,113 @@
    * 切走之后那个对象属于上一条会话，继续开着只会显示别人的内容。桶也一样：
    * 留着就是内存里常驻几条会话的工具输出。
    */
+  // —— 复制 & 编辑分支 ——
+  let copiedKey = $state<string | null>(null);
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+
+  async function copyText(key: string, text: string) {
+    if (!text) return;
+    let ok = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch {
+        /* 非 HTTPS 局域网 / WebView 降级到 execCommand */
+      }
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.pointerEvents = "none";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      copiedKey = key;
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        if (copiedKey === key) copiedKey = null;
+      }, 1500);
+    }
+  }
+
+  /** 助手消息里最后一段非空正文（供复制用） */
+  function finalAssistantText(msg: Message): string {
+    for (let i = msg.parts.length - 1; i >= 0; i--) {
+      const p = msg.parts[i];
+      if (p.type === "text" && p.text.trim()) return p.text.trim();
+    }
+    return "";
+  }
+
+  let editingId = $state<string | null>(null);
+  let editText = $state("");
+  let editError = $state("");
+  let forking = $state(false);
+
+  function startEdit(msg: Message, text: string) {
+    editingId = msg.id;
+    editText = text;
+    editError = "";
+  }
+
+  function cancelEdit() {
+    editingId = null;
+    editText = "";
+    editError = "";
+    forking = false;
+  }
+
+  async function submitEdit(msg: Message, msgIndex: number) {
+    const next = editText.trim();
+    const hasAttachments = msg.parts.some(
+      (p) => p.type === "image" || p.type === "file",
+    );
+    if (!next && !hasAttachments) return;
+    if (!onfork || forking) return;
+    forking = true;
+    editError = "";
+    try {
+      await onfork(msg, msgIndex, next);
+      cancelEdit();
+    } catch (e) {
+      editError = e instanceof Error ? e.message : "分支失败，请重试";
+      forking = false;
+    }
+  }
+
+  function focusEdit(node: HTMLTextAreaElement) {
+    node.focus();
+    node.setSelectionRange(node.value.length, node.value.length);
+  }
+
   $effect(() => {
     void session;
     untrack(() => {
       sheet = null;
       fullBySession = {};
       loading = null;
+      editingId = null;
+      editText = "";
+      editError = "";
+      forking = false;
       // 摘要缓存也是按 id 存的，而且只在「参数还在流」的那几秒有用
       summaryCache.clear();
       summaryPending.clear();
     });
   });
+
+  $effect(() => () => clearTimeout(copyTimer));
 
   /**
    * 打开工具面板。只认 `tool` 这个引用 —— 面板里要显示的结果 / 状态 / 失败判定
@@ -765,7 +864,7 @@
      那条带 1px 边，发出去边一去掉气泡就宽、高各少 2px（实测 66×46 → 64×44），
      贴底的列表里顶边往下一挪、文字贴着 84% 上限时还会重新折行 —— 看着就是
      「跳一下」。现在只有颜色变（虚线淡掉、底色变实），盒子一像素都不动。 -->
-{#snippet userMessage(msg: Message)}
+{#snippet userMessage(msg: Message, msgIndex: number)}
   {@const atts = msg.parts.filter(
     (p) => p.type === "image" || p.type === "file",
   )}
@@ -773,56 +872,138 @@
     .map((p) => (p.type === "text" ? p.text : ""))
     .join("")}
   {@const queued = !msg.done}
-  {#if atts.length === 0}
-    <!-- 常见情况：只有正文，一层 <p> 就够。不为了「可能会有的附件」
-         恒常多套一层 div（对齐 + 收缩 + 上限 84%）。 -->
-    <p
-      class="relative self-end max-w-[84%] rounded-card px-3.5 py-2.5 text-base leading-6 whitespace-pre-wrap break-words
-             {bubbleFrame(queued)}"
-    >
-      {text}
-      {#if queued}{@render dropBtn(msg.id)}{/if}
-    </p>
-  {:else}
-    <!-- 有附件：缩略图/药丸在上，正文气泡在下 -->
-    <div class="relative flex max-w-[84%] flex-col items-end gap-2 self-end">
-      {#if queued}{@render dropBtn(msg.id)}{/if}
-      <div class="flex flex-wrap justify-end gap-2">
-        {#each atts as a (a.id)}
-          {#if a.type === "image"}
-            <!-- 点开看大图：和回复里的图片同一个查看器（Viewer.svelte） -->
+  {@const editing = editingId === msg.id}
+  {@const copyKey = `u:${msg.id}`}
+  <div
+    class="flex flex-col items-end gap-1.5 self-end {editing
+      ? 'w-full max-w-[92%] sm:max-w-[84%]'
+      : 'max-w-[84%]'}"
+  >
+    {#if editing}
+      <div
+        class="flex w-full flex-col gap-2.5 rounded-card border border-control bg-surface p-3"
+      >
+        <textarea
+          use:focusEdit
+          bind:value={editText}
+          rows={Math.min(8, Math.max(2, editText.split("\n").length))}
+          disabled={forking}
+          onkeydown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              cancelEdit();
+            } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+              e.preventDefault();
+              void submitEdit(msg, msgIndex);
+            }
+          }}
+          placeholder="编辑消息，将从此处分支出一条新对话…"
+          class="w-full resize-y bg-transparent text-base leading-6 text-fg outline-none placeholder:text-faint"
+        ></textarea>
+        {#if editError}
+          <p class="text-meta text-bad">{editError}</p>
+        {/if}
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-meta text-faint">将新建分支会话</span>
+          <div class="flex items-center gap-2">
             <button
               type="button"
-              onclick={() => openViewer(a.url, a.name, "image")}
-              aria-label="查看大图：{a.name}"
-              class="block max-w-full overflow-hidden rounded-card border border-hairline"
+              onclick={cancelEdit}
+              disabled={forking}
+              class="rounded-full px-3 py-1 text-meta text-muted hover:text-fg disabled:opacity-50"
             >
-              <Img
-                src={a.url}
-                alt={a.name}
-                class="block max-h-48 max-w-full object-cover"
-              />
+              取消
             </button>
-          {:else}
-            <span
-              class="flex items-center gap-1.5 rounded-card bg-bubble px-3 py-2 text-meta text-fg"
+            <button
+              type="button"
+              onclick={() => void submitEdit(msg, msgIndex)}
+              disabled={forking || (!editText.trim() && atts.length === 0)}
+              class="rounded-full bg-fg px-3.5 py-1 text-meta font-medium text-ink disabled:opacity-40"
             >
-              <Icon name="file" size={16} class="shrink-0 text-muted" />
-              <span class="max-w-52 truncate">{a.name}</span>
-            </span>
-          {/if}
-        {/each}
+              {forking ? "分支中…" : "发送并分支"}
+            </button>
+          </div>
+        </div>
       </div>
-      {#if text}
+    {:else}
+      {#if atts.length > 0}
+        <div class="relative flex max-w-full flex-col items-end gap-2">
+          {#if queued}{@render dropBtn(msg.id)}{/if}
+          <div class="flex flex-wrap justify-end gap-2">
+            {#each atts as a (a.id)}
+              {#if a.type === "image"}
+                <!-- 点开看大图：和回复里的图片同一个查看器（Viewer.svelte） -->
+                <button
+                  type="button"
+                  onclick={() => openViewer(a.url, a.name, "image")}
+                  aria-label="查看大图：{a.name}"
+                  class="block max-w-full overflow-hidden rounded-card border border-hairline"
+                >
+                  <Img
+                    src={a.url}
+                    alt={a.name}
+                    class="block max-h-48 max-w-full object-cover"
+                  />
+                </button>
+              {:else}
+                <span
+                  class="flex items-center gap-1.5 rounded-card bg-bubble px-3 py-2 text-meta text-fg"
+                >
+                  <Icon name="file" size={16} class="shrink-0 text-muted" />
+                  <span class="max-w-52 truncate">{a.name}</span>
+                </span>
+              {/if}
+            {/each}
+          </div>
+          {#if text}
+            <p
+              class="max-w-full rounded-card px-3.5 py-2.5 text-base leading-6 whitespace-pre-wrap break-words
+                     {bubbleFrame(queued)}"
+            >
+              {text}
+            </p>
+          {/if}
+        </div>
+      {:else}
         <p
-          class="max-w-full rounded-card px-3.5 py-2.5 text-base leading-6 whitespace-pre-wrap break-words
+          class="relative max-w-full rounded-card px-3.5 py-2.5 text-base leading-6 whitespace-pre-wrap break-words
                  {bubbleFrame(queued)}"
         >
           {text}
+          {#if queued}{@render dropBtn(msg.id)}{/if}
         </p>
       {/if}
-    </div>
-  {/if}
+      {#if !queued}
+        <div class="flex items-center gap-1 pr-0.5 text-faint">
+          {#if text}
+            <button
+              type="button"
+              onclick={() => void copyText(copyKey, text)}
+              aria-label={copiedKey === copyKey ? "已复制" : "复制消息"}
+              title={copiedKey === copyKey ? "已复制" : "复制"}
+              class="tap-y grid size-7 place-items-center rounded-full hover:bg-surface hover:text-fg"
+            >
+              <Icon
+                name={copiedKey === copyKey ? "check" : "copy"}
+                size={15}
+              />
+            </button>
+          {/if}
+          {#if onfork}
+            <button
+              type="button"
+              onclick={() => startEdit(msg, text)}
+              aria-label="编辑并分支"
+              title="编辑并新建分支"
+              class="tap-y grid size-7 place-items-center rounded-full hover:bg-surface hover:text-fg"
+            >
+              <Icon name="pencil" size={14} />
+            </button>
+          {/if}
+        </div>
+      {/if}
+    {/if}
+  </div>
 {/snippet}
 
 {#snippet dropBtn(id: string)}
@@ -851,9 +1032,9 @@
        发出去时 App 用**同一个 id** 把它挪进 `messages`，同一个 key → Svelte 复用
        同一个节点，只是 `done` 翻了 —— 于是颜色能真的过渡（虚线淡掉、底色变实）。
        分两个 each 的话是旧节点销毁、新节点创建，什么过渡都谈不上。 -->
-    {#each shown as msg (msg.id)}
+    {#each shown as msg, idx (msg.id)}
       {#if msg.role === "user"}
-        {@render userMessage(msg)}
+        {@render userMessage(msg, start + idx)}
       {:else}
         <div class="flex flex-col gap-2.5 text-base leading-relaxed">
           {#each msg.parts as part, i (i)}
@@ -924,6 +1105,29 @@
           {/each}
           {#if msg.retryWarning}
             <p class="text-code text-warn">⚠️ {msg.retryWarning}</p>
+          {/if}
+          {#if msg.done}
+            {@const replyText = finalAssistantText(msg)}
+            {#if replyText}
+              {@const copyKey = `a:${msg.id}`}
+              <div class="flex items-center gap-1 pt-0.5 text-faint">
+                <button
+                  type="button"
+                  onclick={() => void copyText(copyKey, replyText)}
+                  aria-label={copiedKey === copyKey ? "已复制" : "复制回复"}
+                  title={copiedKey === copyKey ? "已复制" : "复制最后一段回复"}
+                  class="tap-y flex items-center gap-1 rounded-full px-1.5 py-1 text-meta hover:bg-surface hover:text-fg"
+                >
+                  <Icon
+                    name={copiedKey === copyKey ? "check" : "copy"}
+                    size={15}
+                  />
+                  {#if copiedKey === copyKey}
+                    <span>已复制</span>
+                  {/if}
+                </button>
+              </div>
+            {/if}
           {/if}
         </div>
       {/if}
