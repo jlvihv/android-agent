@@ -29,6 +29,7 @@
     session_id: string | null;
     session_title: string | null;
     condition_cmd: string | null;
+    auto_delete: boolean;
     enabled: boolean;
     running: boolean;
     created_at: number;
@@ -70,6 +71,7 @@
   let weeklyTime = $state("09:00");
   let cronExpr = $state("0 9 * * 1-5");
   let conditionCmd = $state("");
+  let autoDelete = $state(false);
   let sessionMode = $state<SessionMode>("reuse");
   let sessionId = $state("");
   let enabled = $state(true);
@@ -203,6 +205,7 @@
     weeklyTime = "09:00";
     cronExpr = "0 9 * * 1-5";
     conditionCmd = "";
+    autoDelete = false;
     const def = defaultSessionForForm();
     sessionMode = def.mode;
     sessionId = def.sid;
@@ -222,6 +225,7 @@
     weeklyTime = "09:00";
     cronExpr = "0 9 * * 1-5";
     conditionCmd = it.condition_cmd ?? "";
+    autoDelete = it.auto_delete;
 
     if (it.kind === "once") {
       const ms = Number(it.spec);
@@ -296,6 +300,7 @@
         session_mode: sessionMode,
         session_id: sessionMode === "reuse" ? sessionId : null,
         condition_cmd: conditionCmd.trim() || null,
+        auto_delete: kind === "once" ? true : autoDelete,
         enabled,
       };
       const url =
@@ -477,6 +482,11 @@
                   {#if it.condition_cmd}
                     <span class="rounded-full bg-accent/15 px-2 py-0.5 text-accent">
                       事件唤醒
+                    </span>
+                  {/if}
+                  {#if it.kind !== "once" && it.auto_delete}
+                    <span class="rounded-full bg-control px-2 py-0.5 text-muted">
+                      唤醒即删
                     </span>
                   {/if}
                   {#if it.session_mode === "reuse"}
@@ -714,6 +724,20 @@
         <p class="mt-1.5 text-meta text-faint">
           留空则到点直接唤醒；填写 Shell 脚本后，到点先执行脚本，仅退出码为 0 时才唤醒 AI 并附带脚本输出，非 0 则静默跳过。
         </p>
+        {#if kind === "once"}
+          <p class="mt-2 text-meta text-faint">
+            一次性任务在触发完成后会自动删除（失败或错过时保留以便重试）。
+          </p>
+        {:else}
+          <label class="mt-2.5 flex cursor-pointer items-center gap-2 text-code text-fg">
+            <input
+              type="checkbox"
+              bind:checked={autoDelete}
+              class="size-4 accent-accent"
+            />
+            <span>首次成功唤醒 AI 后自动删除（适合等待一次性事件）</span>
+          </label>
+        {/if}
       </div>
 
       <!-- 会话唤醒设置 -->

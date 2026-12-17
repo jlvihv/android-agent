@@ -46,6 +46,7 @@ pub struct ScheduleView {
     pub session_id: Option<String>,
     pub session_title: Option<String>,
     pub condition_cmd: Option<String>,
+    pub auto_delete: bool,
     pub enabled: bool,
     pub running: bool,
     pub created_at: u64,
@@ -70,6 +71,8 @@ pub struct ScheduleInput {
     pub session_id: Option<String>,
     #[serde(default)]
     pub condition_cmd: Option<String>,
+    #[serde(default)]
+    pub auto_delete: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -664,6 +667,7 @@ async fn to_view(st: &AppState, row: ScheduleRow) -> ScheduleView {
         session_id: row.session_id,
         session_title,
         condition_cmd: row.condition_cmd,
+        auto_delete: row.auto_delete,
         enabled: row.enabled,
         running,
         created_at: row.created_at,
@@ -682,6 +686,7 @@ struct ValidatedSchedule {
     spec: String,
     session_id: Option<String>,
     condition_cmd: Option<String>,
+    auto_delete: bool,
     next_run_ms: Option<u64>,
 }
 
@@ -730,6 +735,9 @@ async fn validate_input(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    // 一次性任务默认执行后自动删除；周期任务按 auto_delete 决定是否在首次唤醒后自动删除。
+    let auto_delete = kind == "once" || input.auto_delete;
+
     let next_run_ms = if input.enabled {
         let next = compute_next_run(&kind, &spec, now)?;
         if kind == "once" && next.is_none() {
@@ -746,6 +754,7 @@ async fn validate_input(
         spec,
         session_id,
         condition_cmd,
+        auto_delete,
         next_run_ms,
     })
 }
@@ -778,6 +787,7 @@ pub async fn create(st: &AppState, input: ScheduleInput) -> Result<ScheduleView,
         session_mode,
         session_id: v.session_id,
         condition_cmd: v.condition_cmd,
+        auto_delete: v.auto_delete,
         enabled: input.enabled,
         created_at: now,
         updated_at: now,
@@ -810,6 +820,7 @@ pub async fn update(st: &AppState, id: &str, input: ScheduleInput) -> Result<Sch
     existing.session_mode = session_mode;
     existing.session_id = v.session_id;
     existing.condition_cmd = v.condition_cmd;
+    existing.auto_delete = v.auto_delete;
     existing.enabled = input.enabled;
     existing.updated_at = now;
     existing.next_run_ms = v.next_run_ms;
@@ -885,7 +896,8 @@ pub async fn trigger_now(core: Core, id: &str) -> Result<ScheduleView, String> {
     let id_owned = id.to_string();
     let core_bg = core.clone();
     tokio::spawn(async move {
-        execute_schedule(core_bg, id_owned).await;
+        // 手动「立即执行」不触发自动删除，避免提前测试把任务删掉。
+        execute_schedule(core_bg, id_owned, false).await;
     });
     Ok(to_view(st, row).await)
 }
@@ -1000,7 +1012,7 @@ async fn tick_once(core: &Core) -> Duration {
 
         let core_bg = core.clone();
         tokio::spawn(async move {
-            execute_schedule(core_bg, row.id).await;
+            execute_schedule(core_bg, row.id, true).await;
         });
     }
 
@@ -1055,9 +1067,38 @@ fn truncate_condition_output(raw: &str) -> String {
     out
 }
 
+/// 正常到期触发结束后，按规则自动删除任务：
+/// - 一次性任务（`once`）：成功（`ok`/`queued`）或未触发（`skipped`）自动删除；出错（`error`）保留以便排查与重试。
+/// - 周期任务配置了 `auto_delete`（`--once`）：仅在真正唤醒 AI（`ok`/`queued`）后自动删除；`skipped` 时继续下一轮轮询。
+fn maybe_auto_delete(st: &AppState, id: &str, scheduled: bool, outcome: &str) {
+    if !scheduled {
+        return;
+    }
+    let Some(db) = st.db() else {
+        return;
+    };
+    let Ok(Some(row)) = db.get_schedule(id) else {
+        return;
+    };
+    let should_delete = if row.kind == "once" {
+        matches!(outcome, "ok" | "queued" | "skipped")
+    } else {
+        row.auto_delete && matches!(outcome, "ok" | "queued")
+    };
+    if should_delete && db.delete_schedule(id).unwrap_or(false) {
+        st.notify_schedules();
+        st.log(
+            "info",
+            format!("定时任务 [{}] 已完成（{outcome}），自动删除", row.name),
+        );
+    }
+}
+
 /// 执行单次定时任务：若配置了事件条件脚本，先运行脚本（仅退出码 0 才唤醒 AI），
 /// 再唤醒已有会话或新建会话并运行一轮 agent。
-async fn execute_schedule(core: Core, id: String) {
+/// `scheduled` 为 true 表示由调度循环正常到期触发（满足条件时执行自动删除）；
+/// false 表示用户手动点击「立即执行」，不自动删除。
+async fn execute_schedule(core: Core, id: String, scheduled: bool) {
     let st = core.state.clone();
     // 按任务 ID 防重入
     {
@@ -1150,6 +1191,7 @@ async fn execute_schedule(core: Core, id: String) {
             }
             Ok(res) if res.code != 0 => {
                 update_status(&st, &id, "skipped", None, true, false, false);
+                maybe_auto_delete(&st, &id, scheduled, "skipped");
                 return;
             }
             Ok(res) => {
@@ -1231,7 +1273,10 @@ async fn execute_schedule(core: Core, id: String) {
             update_status(&st, &id, "running", None, true, true, false);
             st.log("info", format!("定时任务 [{}] 唤醒会话 {sid}", row.name));
             match agent::run_turn(&core, &provider, &wake_text, vec![], &sid, turn).await {
-                Ok(()) => update_status(&st, &id, "ok", None, false, false, false),
+                Ok(()) => {
+                    update_status(&st, &id, "ok", None, false, false, false);
+                    maybe_auto_delete(&st, &id, scheduled, "ok");
+                }
                 Err(e) => update_status(&st, &id, "error", Some(e.to_string()), false, false, false),
             }
         } else {
@@ -1253,6 +1298,7 @@ async fn execute_schedule(core: Core, id: String) {
                             row.name
                         ),
                     );
+                    maybe_auto_delete(&st, &id, scheduled, "queued");
                 }
                 Err(_) => {
                     update_status(
@@ -1294,7 +1340,10 @@ async fn execute_schedule(core: Core, id: String) {
         update_status(&st, &id, "running", None, true, true, false);
         st.log("info", format!("定时任务 [{}] 新建会话 {sid}", row.name));
         match agent::run_turn(&core, &provider, &wake_text, vec![], &sid, turn).await {
-            Ok(()) => update_status(&st, &id, "ok", None, false, false, false),
+            Ok(()) => {
+                update_status(&st, &id, "ok", None, false, false, false);
+                maybe_auto_delete(&st, &id, scheduled, "ok");
+            }
             Err(e) => update_status(&st, &id, "error", Some(e.to_string()), false, false, false),
         }
     }
@@ -1307,19 +1356,23 @@ async fn execute_schedule(core: Core, id: String) {
 const CLI_USAGE: &str = "\
 用法：
   agent schedule list
-  agent schedule add --name <名称> --prompt <内容> <触发条件> [--check <脚本>] [--session <id> | --new-session]
+  agent schedule add --name <名称> --prompt <内容> <触发条件> [--check <脚本>] [--once] [--session <id> | --new-session]
     触发条件（五选一）：
-      --in <时长>                 如 30m / 2h（一次性，从现在起算）
-      --at <时间>                 如 \"2026-12-15 09:00\" 或 \"09:30\"（一次性）
+      --in <时长>                 如 30m / 2h（一次性，执行完自动删除）
+      --at <时间>                 如 \"2026-12-15 09:00\" 或 \"09:30\"（一次性，执行完自动删除）
       --every <间隔>              如 30m / 2h（固定间隔，最小 1m）
       --daily <HH:MM>             每天固定时刻，如 09:00
       --weekly <星期> <HH:MM>     每周固定时刻，如 \"1,3,5\" 09:00（1=周一..7=周日）
       --cron <5段表达式>          如 \"0 9 * * 1-5\"
-    事件唤醒（可选）：
+    事件唤醒与自动删除（可选）：
       --check <脚本>              到点先执行 Shell 脚本，仅退出码为 0 时才唤醒 AI 并附带 stdout（非 0 静默跳过）
+      --once                      周期任务首次成功唤醒 AI 后自动删除（未触发时不删，适合等待一次性事件）
     会话绑定（默认唤醒当前会话 $AGENT_SESSION_ID）：
       --session <id>              唤醒指定会话
       --new-session               每次触发新建会话
+    示例：
+      agent schedule add --name \"10分钟后复查\" --in 10m --prompt \"检查部署结果\"
+      agent schedule add --name \"等构建完成\" --every 2m --check \"test -f /tmp/build.done\" --once --prompt \"继续发布流程\"
   agent schedule toggle <id> [on|off]
   agent schedule delete <id>
   agent schedule run <id>";
@@ -1367,14 +1420,19 @@ pub async fn cli_run(
                 } else {
                     ""
                 };
+                let auto_del_tag = if it.auto_delete && it.kind != "once" {
+                    "[唤醒即删]"
+                } else {
+                    ""
+                };
                 let last = match (it.last_status.as_deref(), it.last_error.as_deref()) {
                     (Some(s), Some(e)) => format!(" | 上次:{s}({e})"),
                     (Some(s), None) => format!(" | 上次:{s}"),
                     _ => String::new(),
                 };
                 lines.push(format!(
-                    "{} [{}]{} {} | {}:{} | {} | 下次:{} | 次数:{}{}",
-                    it.id, state, event_tag, it.name, it.kind, it.spec, target, next, it.run_count, last
+                    "{} [{}]{}{} {} | {}:{} | {} | 下次:{} | 次数:{}{}",
+                    it.id, state, event_tag, auto_del_tag, it.name, it.kind, it.spec, target, next, it.run_count, last
                 ));
             }
             Ok(lines.join("\n"))
@@ -1385,6 +1443,7 @@ pub async fn cli_run(
             let mut kind = String::new();
             let mut spec = String::new();
             let mut condition_cmd: Option<String> = None;
+            let mut auto_delete = false;
             let mut new_session = false;
             let mut session_id = current_session.filter(|s| !s.trim().is_empty());
 
@@ -1403,6 +1462,9 @@ pub async fn cli_run(
                         i += 1;
                         let script = argv.get(i).cloned().ok_or("--check 缺少条件脚本")?;
                         condition_cmd = Some(script);
+                    }
+                    "--once" | "--auto-delete" => {
+                        auto_delete = true;
                     }
                     "--in" => {
                         i += 1;
@@ -1491,6 +1553,7 @@ pub async fn cli_run(
                     session_mode,
                     session_id,
                     condition_cmd,
+                    auto_delete,
                     enabled: true,
                 },
             )
@@ -1510,9 +1573,16 @@ pub async fn cli_run(
             } else {
                 ""
             };
+            let del_str = if view.kind == "once" {
+                "，执行完自动删除"
+            } else if view.auto_delete {
+                "，首次唤醒后自动删除"
+            } else {
+                ""
+            };
             Ok(format!(
-                "已创建定时任务 {} [{}]（{}:{}，{}{}，下次执行：{}）",
-                view.id, view.name, view.kind, view.spec, mode_str, cond_str, next
+                "已创建定时任务 {} [{}]（{}:{}，{}{}{}，下次执行：{}）",
+                view.id, view.name, view.kind, view.spec, mode_str, cond_str, del_str, next
             ))
         }
         "toggle" => {
@@ -1660,7 +1730,7 @@ mod tests {
         let id = items[0].id.clone();
 
         // 2. 条件脚本返回非 0：应记录 skipped 且不递增 run_count，也不报错缺模型
-        execute_schedule(core.clone(), id.clone()).await;
+        execute_schedule(core.clone(), id.clone(), true).await;
         let row = core.state.db().unwrap().get_schedule(&id).unwrap().unwrap();
         assert_eq!(row.last_status.as_deref(), Some("skipped"));
         assert_eq!(row.last_error, None);
@@ -1679,12 +1749,13 @@ mod tests {
                 session_mode: row.session_mode,
                 session_id: row.session_id,
                 condition_cmd: Some("echo 'ready!'; exit 0".into()),
+                auto_delete: true,
                 enabled: true,
             },
         )
         .await
         .unwrap();
-        execute_schedule(core.clone(), id.clone()).await;
+        execute_schedule(core.clone(), id.clone(), true).await;
         let row2 = core.state.db().unwrap().get_schedule(&id).unwrap().unwrap();
         assert_eq!(row2.last_status.as_deref(), Some("error"));
         assert!(
@@ -1694,6 +1765,83 @@ mod tests {
             "应通过条件检查并进入唤醒流程：{:?}",
             row2.last_error
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_delete_rules_for_once_and_recurring_tasks() {
+        let dir = std::env::temp_dir().join(format!("agent-sch-del-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Core::new();
+        core.set_data_dir(dir.clone());
+        core.state
+            .set_linux(Arc::new(crate::linux::LinuxSandbox::native(dir.clone())));
+
+        // 1. 一次性任务（--in）：默认 auto_delete=true；手动触发（scheduled=false）不删，到期触发 skipped 自动删
+        let msg = cli_run(
+            core.clone(),
+            vec![
+                "add".into(),
+                "--name".into(),
+                "一次性检查".into(),
+                "--prompt".into(),
+                "汇报".into(),
+                "--in".into(),
+                "10m".into(),
+                "--check".into(),
+                "exit 1".into(),
+                "--new-session".into(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(msg.contains("执行完自动删除"), "{msg}");
+        let once_id = list_views(&core.state).await.unwrap()[0].id.clone();
+
+        // 手动触发不删除
+        execute_schedule(core.clone(), once_id.clone(), false).await;
+        assert!(core.state.db().unwrap().get_schedule(&once_id).unwrap().is_some());
+
+        // 正常到期触发 skipped 自动删除
+        execute_schedule(core.clone(), once_id.clone(), true).await;
+        assert!(core.state.db().unwrap().get_schedule(&once_id).unwrap().is_none());
+
+        // 2. 周期事件任务加 --once：skipped 不删，ok 自动删，error 不删
+        let msg2 = cli_run(
+            core.clone(),
+            vec![
+                "add".into(),
+                "--name".into(),
+                "等构建完成".into(),
+                "--prompt".into(),
+                "继续发布".into(),
+                "--every".into(),
+                "2m".into(),
+                "--check".into(),
+                "exit 1".into(),
+                "--once".into(),
+                "--new-session".into(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(msg2.contains("首次唤醒后自动删除"), "{msg2}");
+        let list_out = cli_run(core.clone(), vec!["list".into()], None).await.unwrap();
+        assert!(list_out.contains("[事件][唤醒即删]"), "{list_out}");
+        let rec_id = list_views(&core.state).await.unwrap()[0].id.clone();
+
+        // skipped 时保留继续轮询
+        execute_schedule(core.clone(), rec_id.clone(), true).await;
+        assert!(core.state.db().unwrap().get_schedule(&rec_id).unwrap().is_some());
+
+        // error 不删；ok 时自动删
+        maybe_auto_delete(&core.state, &rec_id, true, "error");
+        assert!(core.state.db().unwrap().get_schedule(&rec_id).unwrap().is_some());
+        maybe_auto_delete(&core.state, &rec_id, true, "ok");
+        assert!(core.state.db().unwrap().get_schedule(&rec_id).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

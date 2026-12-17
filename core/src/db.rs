@@ -166,7 +166,7 @@ CREATE TABLE IF NOT EXISTS http_cache (
   fetched_at INTEGER NOT NULL
 );
 
--- 定时任务（唤醒已有会话或新建会话按时执行；可选 condition_cmd 做事件唤醒）
+-- 定时任务（唤醒已有会话或新建会话按时执行；可选 condition_cmd 做事件唤醒，auto_delete 触发一次后自动删除）
 CREATE TABLE IF NOT EXISTS schedules (
   id            TEXT PRIMARY KEY,
   name          TEXT NOT NULL,
@@ -176,6 +176,7 @@ CREATE TABLE IF NOT EXISTS schedules (
   session_mode  TEXT NOT NULL,
   session_id    TEXT,
   condition_cmd TEXT,
+  auto_delete   INTEGER NOT NULL DEFAULT 0,
   enabled       INTEGER NOT NULL DEFAULT 1,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL,
@@ -247,6 +248,7 @@ pub struct ScheduleRow {
     pub session_mode: String,
     pub session_id: Option<String>,
     pub condition_cmd: Option<String>,
+    pub auto_delete: bool,
     pub enabled: bool,
     pub created_at: u64,
     pub updated_at: u64,
@@ -367,6 +369,13 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !sch_cols.iter().any(|c| c == "condition_cmd") {
         conn.execute("ALTER TABLE schedules ADD COLUMN condition_cmd TEXT", [])
             .context("schedules 补列 condition_cmd")?;
+    }
+    if !sch_cols.iter().any(|c| c == "auto_delete") {
+        conn.execute(
+            "ALTER TABLE schedules ADD COLUMN auto_delete INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .context("schedules 补列 auto_delete")?;
     }
     Ok(())
 }
@@ -1269,14 +1278,15 @@ impl Db {
             session_mode: r.get(5)?,
             session_id: r.get(6)?,
             condition_cmd: r.get(7)?,
-            enabled: r.get::<_, i64>(8)? != 0,
-            created_at: r.get::<_, i64>(9)?.max(0) as u64,
-            updated_at: r.get::<_, i64>(10)?.max(0) as u64,
-            next_run_ms: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
-            last_run_ms: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
-            last_status: r.get(13)?,
-            last_error: r.get(14)?,
-            run_count: r.get::<_, i64>(15)?.max(0) as u64,
+            auto_delete: r.get::<_, i64>(8)? != 0,
+            enabled: r.get::<_, i64>(9)? != 0,
+            created_at: r.get::<_, i64>(10)?.max(0) as u64,
+            updated_at: r.get::<_, i64>(11)?.max(0) as u64,
+            next_run_ms: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+            last_run_ms: r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+            last_status: r.get(14)?,
+            last_error: r.get(15)?,
+            run_count: r.get::<_, i64>(16)?.max(0) as u64,
         })
     }
 
@@ -1285,8 +1295,8 @@ impl Db {
         self.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT id, name, prompt, kind, spec, session_mode, session_id, condition_cmd,
-                        enabled, created_at, updated_at, next_run_ms, last_run_ms, last_status,
-                        last_error, run_count
+                        auto_delete, enabled, created_at, updated_at, next_run_ms, last_run_ms,
+                        last_status, last_error, run_count
                  FROM schedules ORDER BY created_at DESC",
             )?;
             let rows = stmt
@@ -1302,8 +1312,8 @@ impl Db {
         self.with(|c| {
             c.query_row(
                 "SELECT id, name, prompt, kind, spec, session_mode, session_id, condition_cmd,
-                        enabled, created_at, updated_at, next_run_ms, last_run_ms, last_status,
-                        last_error, run_count
+                        auto_delete, enabled, created_at, updated_at, next_run_ms, last_run_ms,
+                        last_status, last_error, run_count
                  FROM schedules WHERE id = ?1",
                 params![id],
                 Self::row_to_schedule,
@@ -1318,9 +1328,9 @@ impl Db {
             c.execute(
                 "INSERT OR REPLACE INTO schedules(
                    id, name, prompt, kind, spec, session_mode, session_id, condition_cmd,
-                   enabled, created_at, updated_at, next_run_ms, last_run_ms, last_status,
-                   last_error, run_count
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                   auto_delete, enabled, created_at, updated_at, next_run_ms, last_run_ms,
+                   last_status, last_error, run_count
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 params![
                     s.id,
                     s.name,
@@ -1330,6 +1340,7 @@ impl Db {
                     s.session_mode,
                     s.session_id,
                     s.condition_cmd,
+                    if s.auto_delete { 1i64 } else { 0i64 },
                     if s.enabled { 1i64 } else { 0i64 },
                     s.created_at as i64,
                     s.updated_at as i64,
@@ -1508,6 +1519,7 @@ mod tests {
             session_mode: "reuse".into(),
             session_id: Some("sid_1".into()),
             condition_cmd: Some("test -f /tmp/ready".into()),
+            auto_delete: true,
             enabled: true,
             created_at: 1000,
             updated_at: 1000,
@@ -1532,7 +1544,7 @@ mod tests {
         let path = dir.join("sessions.db");
 
         {
-            // 模拟老库：schedules 表没有 condition_cmd 列
+            // 模拟老库：schedules 表没有 condition_cmd 和 auto_delete 列
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(
                 "CREATE TABLE schedules (
@@ -1561,11 +1573,14 @@ mod tests {
         let db = Db::open(&path).unwrap();
         let mut row = db.get_schedule("sch_old").unwrap().expect("应读出老任务");
         assert_eq!(row.condition_cmd, None);
+        assert!(!row.auto_delete);
 
         row.condition_cmd = Some("exit 0".into());
+        row.auto_delete = true;
         db.put_schedule(&row).unwrap();
         let back = db.get_schedule("sch_old").unwrap().unwrap();
         assert_eq!(back.condition_cmd.as_deref(), Some("exit 0"));
+        assert!(back.auto_delete);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
