@@ -2,7 +2,8 @@
  * Android Agent Browser — Content Script（0 CDP）
  *
  * 独立命名空间（AAB_），与外部 ai-browser-pilot 完全隔离互不冲突。
- * 支持：snapshot（带 @eN 引用）、click、fill、press、scroll、text、html。
+ * 支持穿透开放 Shadow DOM 与同源 iframe。
+ * 动作：snapshot（@eN 引用）、click、hover、fill、select、press、scroll、text、html、wait_text、wait_selector。
  */
 
 (() => {
@@ -43,10 +44,72 @@
     "[contenteditable='']",
   ].join(", ");
 
+  function getDocRoots(root = document, seen = new Set(), out = []) {
+    if (!root || seen.has(root)) return out;
+    seen.add(root);
+    out.push(root);
+
+    let elements;
+    try {
+      elements = root.querySelectorAll("*");
+    } catch {
+      return out;
+    }
+
+    for (const el of elements) {
+      if (el.shadowRoot) {
+        getDocRoots(el.shadowRoot, seen, out);
+      }
+      if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+        try {
+          if (el.contentDocument) {
+            getDocRoots(el.contentDocument, seen, out);
+          }
+        } catch {
+          // 跨域 iframe 无法访问，静默跳过
+        }
+      }
+    }
+    return out;
+  }
+
+  function queryAllDeep(selector) {
+    const results = [];
+    const seen = new Set();
+    for (const root of getDocRoots(document)) {
+      try {
+        for (const el of root.querySelectorAll(selector)) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            results.push(el);
+          }
+        }
+      } catch {
+        // 忽略单个 root 上的选择器异常
+      }
+    }
+    return results;
+  }
+
+  function queryFirstDeep(selector) {
+    for (const root of getDocRoots(document)) {
+      try {
+        const el = root.querySelector(selector);
+        if (el) return el;
+      } catch (e) {
+        if (root === document) {
+          throw new Error(`无效的 CSS 选择器 "${selector}"：${e.message}`);
+        }
+      }
+    }
+    return null;
+  }
+
   function isVisible(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
-    const style = window.getComputedStyle(el);
+    const win = el.ownerDocument?.defaultView || window;
+    const style = win.getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
       return false;
     }
@@ -64,16 +127,17 @@
   function getLabel(el) {
     const aria = el.getAttribute("aria-label");
     if (aria) return cleanText(aria);
+    const doc = el.ownerDocument || document;
     const labelledBy = el.getAttribute("aria-labelledby");
     if (labelledBy) {
       const text = labelledBy
         .split(/\s+/)
-        .map((id) => document.getElementById(id)?.innerText || "")
+        .map((id) => doc.getElementById(id)?.innerText || "")
         .join(" ");
       if (text.trim()) return cleanText(text);
     }
     if (el.id) {
-      const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      const lbl = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`);
       if (lbl) return cleanText(lbl.innerText);
     }
     return cleanText(
@@ -100,12 +164,7 @@
       return el;
     }
 
-    let el = null;
-    try {
-      el = document.querySelector(raw);
-    } catch (e) {
-      throw new Error(`无效的 CSS 选择器 "${raw}"：${e.message}`);
-    }
+    const el = queryFirstDeep(raw);
     if (!el) {
       throw new Error(`找不到元素：${raw}`);
     }
@@ -113,10 +172,11 @@
   }
 
   function setNativeValue(el, value) {
+    const win = el.ownerDocument?.defaultView || window;
     const proto =
       el.tagName === "TEXTAREA"
-        ? window.HTMLTextAreaElement.prototype
-        : window.HTMLInputElement.prototype;
+        ? win.HTMLTextAreaElement.prototype
+        : win.HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, "value");
     if (desc && desc.set) {
       desc.set.call(el, value);
@@ -134,14 +194,13 @@
       "---",
     ];
 
-    // 提取主要标题帮助定位页面结构
-    const headings = Array.from(document.querySelectorAll("h1, h2, h3")).filter(isVisible).slice(0, 15);
+    const headings = queryAllDeep("h1, h2, h3").filter(isVisible).slice(0, 15);
     for (const h of headings) {
       const txt = cleanText(h.innerText, 100);
       if (txt) lines.push(`${h.tagName.toLowerCase()}: ${txt}`);
     }
 
-    const elements = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR)).filter(isVisible);
+    const elements = queryAllDeep(INTERACTIVE_SELECTOR).filter(isVisible);
     let idx = 0;
     for (const el of elements) {
       if (idx >= limit) break;
@@ -164,6 +223,9 @@
         const href = cleanText(el.getAttribute("href"), 60);
         if (href && !href.startsWith("javascript:")) extras.push(`href="${href}"`);
       }
+      if (el.ownerDocument !== document) {
+        extras.push("[iframe]");
+      }
       const suffix = extras.length ? ` ${extras.join(" ")}` : "";
       lines.push(`[${ref}] <${role}> "${label}"${suffix}`);
     }
@@ -185,12 +247,13 @@
 
   async function cmdClick(params = {}) {
     const el = resolveElement(params.target);
+    const win = el.ownerDocument?.defaultView || window;
     el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
     const rect = el.getBoundingClientRect();
     const init = {
       bubbles: true,
       cancelable: true,
-      view: window,
+      view: win,
       clientX: rect.left + rect.width / 2,
       clientY: rect.top + rect.height / 2,
     };
@@ -215,8 +278,36 @@
     return { ok: true, data };
   }
 
+  function cmdHover(params = {}) {
+    const el = resolveElement(params.target);
+    const win = el.ownerDocument?.defaultView || window;
+    el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+    const rect = el.getBoundingClientRect();
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      view: win,
+      clientX: rect.left + rect.width / 2,
+      clientY: rect.top + rect.height / 2,
+    };
+    el.dispatchEvent(new PointerEvent("pointerover", init));
+    el.dispatchEvent(new PointerEvent("pointerenter", { ...init, bubbles: false }));
+    el.dispatchEvent(new MouseEvent("mouseover", init));
+    el.dispatchEvent(new MouseEvent("mouseenter", { ...init, bubbles: false }));
+    el.dispatchEvent(new MouseEvent("mousemove", init));
+    return {
+      ok: true,
+      data: {
+        target: params.target,
+        tag: el.tagName.toLowerCase(),
+        label: getLabel(el),
+      },
+    };
+  }
+
   async function cmdFill(params = {}) {
     const el = resolveElement(params.target);
+    const doc = el.ownerDocument || document;
     const text = String(params.text ?? "");
     const shouldSubmit = Boolean(params.submit);
 
@@ -234,12 +325,12 @@
       el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
     } else {
-      const sel = window.getSelection();
-      const range = document.createRange();
+      const sel = doc.getSelection();
+      const range = doc.createRange();
       range.selectNodeContents(el);
       sel.removeAllRanges();
       sel.addRange(range);
-      if (!document.execCommand("insertText", false, text)) {
+      if (!doc.execCommand("insertText", false, text)) {
         el.innerText = text;
       }
       el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
@@ -264,6 +355,34 @@
         target: params.target,
         length: actual.length,
         matched: actual === text,
+      },
+    };
+  }
+
+  function cmdSelect(params = {}) {
+    const el = resolveElement(params.target);
+    if (el.tagName !== "SELECT") {
+      throw new Error(`目标元素 <${el.tagName.toLowerCase()}> 不是 <select> 下拉框`);
+    }
+    const want = String(params.value ?? "");
+    const options = Array.from(el.options);
+    const match =
+      options.find((o) => o.value === want) ||
+      options.find((o) => o.text.trim() === want) ||
+      options.find((o) => o.text.trim().toLowerCase().includes(want.toLowerCase()));
+    if (!match) {
+      const available = options.slice(0, 15).map((o) => `${o.value} (${o.text.trim()})`).join(", ");
+      throw new Error(`下拉框中找不到选项 "${want}"。可选：${available}`);
+    }
+    el.value = match.value;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return {
+      ok: true,
+      data: {
+        target: params.target,
+        value: match.value,
+        label: match.text.trim(),
       },
     };
   }
@@ -313,27 +432,42 @@
     };
   }
 
-  function cmdText(params = {}) {
-    const maxLen = Math.min(30000, Math.max(500, Number(params.maxLength) || 12000));
-    const root =
-      document.querySelector("main") ||
-      document.querySelector('[role="main"]') ||
-      document.body;
-    const parts = [];
-    const walker = document.createTreeWalker(root || document.body, NodeFilter.SHOW_TEXT);
+  function collectText(root, parts, state, maxLen) {
+    if (!root || state.total >= maxLen) return;
+    const doc = root.ownerDocument || document;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node = walker.nextNode();
-    let total = 0;
-    while (node && total < maxLen) {
+    while (node && state.total < maxLen) {
       const parent = node.parentElement;
       if (parent && !NOISE_TAGS.has(parent.tagName) && isVisible(parent)) {
         const s = node.nodeValue?.replace(/\s+/g, " ").trim();
         if (s) {
           parts.push(s);
-          total += s.length + 1;
+          state.total += s.length + 1;
         }
       }
       node = walker.nextNode();
     }
+  }
+
+  function cmdText(params = {}) {
+    const maxLen = Math.min(30000, Math.max(500, Number(params.maxLength) || 12000));
+    const parts = [];
+    const state = { total: 0 };
+
+    const mainRoot =
+      document.querySelector("main") ||
+      document.querySelector('[role="main"]') ||
+      document.body;
+    collectText(mainRoot, parts, state, maxLen);
+
+    // 追加同源 iframe / 开放 shadowRoot 中的文本
+    for (const root of getDocRoots(document)) {
+      if (root === document) continue;
+      const body = root.body || root;
+      collectText(body, parts, state, maxLen);
+    }
+
     return {
       ok: true,
       data: {
@@ -359,6 +493,53 @@
     };
   }
 
+  async function cmdWaitText(params = {}) {
+    const needle = String(params.text || "").trim();
+    if (!needle) throw new Error("缺少等待的文本参数");
+    const timeoutMs = Math.min(30000, Math.max(500, Number(params.timeout) || 10000));
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      for (const root of getDocRoots(document)) {
+        const body = root.body || root;
+        const txt = String(body.innerText || body.textContent || "");
+        if (txt.includes(needle)) {
+          return {
+            ok: true,
+            data: { text: needle, elapsedMs: Date.now() - start, url: location.href, title: document.title || "" },
+          };
+        }
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error(`等待文本 "${needle}" 超时（${timeoutMs}ms）`);
+  }
+
+  async function cmdWaitSelector(params = {}) {
+    const selector = String(params.selector || "").trim();
+    if (!selector) throw new Error("缺少等待的选择器参数");
+    const wantHidden = String(params.state || "visible").toLowerCase() === "hidden";
+    const timeoutMs = Math.min(30000, Math.max(500, Number(params.timeout) || 10000));
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const el = queryFirstDeep(selector);
+      const visible = Boolean(el && isVisible(el));
+      if (wantHidden ? !visible : visible) {
+        return {
+          ok: true,
+          data: {
+            selector,
+            state: wantHidden ? "hidden" : "visible",
+            elapsedMs: Date.now() - start,
+            url: location.href,
+            title: document.title || "",
+          },
+        };
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error(`等待选择器 "${selector}" (${wantHidden ? "隐藏" : "可见"}) 超时（${timeoutMs}ms）`);
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || msg.type !== "AAB_DOM_COMMAND") return false;
     (async () => {
@@ -367,8 +548,12 @@
           return cmdSnapshot(msg.params);
         case "click":
           return await cmdClick(msg.params);
+        case "hover":
+          return cmdHover(msg.params);
         case "fill":
           return await cmdFill(msg.params);
+        case "select":
+          return cmdSelect(msg.params);
         case "press":
           return cmdPress(msg.params);
         case "scroll":
@@ -377,6 +562,10 @@
           return cmdText(msg.params);
         case "html":
           return cmdHtml(msg.params);
+        case "wait_text":
+          return await cmdWaitText(msg.params);
+        case "wait_selector":
+          return await cmdWaitSelector(msg.params);
         default:
           return { ok: false, error: `未知页面动作：${msg.action}` };
       }

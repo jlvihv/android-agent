@@ -2,7 +2,6 @@ const badgeEl = document.getElementById("badge");
 const wsUrlEl = document.getElementById("wsUrl");
 const authTokenEl = document.getElementById("authToken");
 const saveBtn = document.getElementById("saveBtn");
-const pauseBtn = document.getElementById("pauseBtn");
 const clearBtn = document.getElementById("clearBtn");
 const logListEl = document.getElementById("logList");
 
@@ -11,18 +10,12 @@ let inputsInitialized = false;
 function render(state) {
   if (!state) return;
 
-  if (state.paused) {
-    badgeEl.textContent = "已暂停";
-    badgeEl.className = "badge badge-pause";
-    pauseBtn.textContent = "恢复接管";
-  } else if (state.connected) {
+  if (state.connected) {
     badgeEl.textContent = "已连接";
     badgeEl.className = "badge badge-on";
-    pauseBtn.textContent = "暂停接管";
   } else {
     badgeEl.textContent = "未连接";
     badgeEl.className = "badge badge-off";
-    pauseBtn.textContent = "暂停接管";
   }
 
   if (!inputsInitialized) {
@@ -73,10 +66,6 @@ saveBtn.addEventListener("click", () => {
     },
     render
   );
-});
-
-pauseBtn.addEventListener("click", () => {
-  chrome.runtime.sendMessage({ type: "AAB_TOGGLE_PAUSE" }, render);
 });
 
 clearBtn.addEventListener("click", () => {

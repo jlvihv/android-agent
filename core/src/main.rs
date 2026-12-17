@@ -100,6 +100,7 @@ async fn run() -> anyhow::Result<()> {
         Some(t) if !trusted => println!("  → http://127.0.0.1:{actual}/auth?t={t}"),
         _ => println!("  → http://127.0.0.1:{actual}"),
     }
+    println!("  → 浏览器扩展 WS：ws://127.0.0.1:{actual}/api/browser/ws（在 Chrome 加载 browser-extension/）");
     // 局域网：广播自己 + 配对码（手机 App 的「选择机器」自动发现、第一次连时输码）。
     // `_advert` 活到 main 结束：Drop 就停广播
     let mut _advert = None;

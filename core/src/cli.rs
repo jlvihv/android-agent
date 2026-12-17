@@ -414,23 +414,28 @@ act() { say "$(post '/api/command?format=text' "{\"cmd\":$1}")"; }
 /// `agent browser` 的动作和参数（help 和提示词共用这一份）。
 const BROWSER_ACTIONS: &[&str] = &[
     "navigate <url>",
-    "get_backbone [深度]",
-    "click <选择器>",
-    "type <选择器> <文本>",
+    "get_backbone",
+    "click <@eN|选择器>",
+    "hover <@eN|选择器>",
+    "type <@eN|选择器> <文本>",
+    "select <@eN|选择器> <值>",
     "get_text [选择器]",
     "get_readable",
-    "scroll [up|down] [像素]",
-    "screenshot [true=整页]",
+    "scroll [up|down|top|bottom] [像素]",
+    "screenshot",
     "press <键名>",
     "find_elements <选择器>",
-    "user_agent mobile|desktop",
     "back",
+    "forward",
+    "reload",
+    "wait_text <文本> [秒]",
+    "wait_selector <选择器> [秒]",
     "wait_for_dom_stable [秒]",
     "js '<代码>'",
     "new_tab [url]",
     "list_tabs",
-    "switch_tab <编号>",
-    "close_tab [编号]",
+    "switch_tab <tabId>",
+    "close_tab [tabId]",
 ];
 
 fn browser_help() -> String {
@@ -444,7 +449,11 @@ fn browser_help() -> String {
             .map(|c| format!("      {}", c.join(" | "))),
     );
     lines.extend([
-        "    一条命令里可以连做多步：agent browser navigate <url> && agent browser get_backbone 3"
+        "    先 get_backbone 拿到 @e1/@e2 引用，再直接 click @e1 / type @e2 '内容'（穿透 Shadow DOM 与同源 iframe）。"
+            .into(),
+        "    未传 --tab 时自动复用 Agent 专属后台标签，不覆盖用户当前页面；--tab 需传 list_tabs 返回的真实 tabId。"
+            .into(),
+        "    一条命令里可以连做多步：agent browser navigate <url> && agent browser get_backbone"
             .into(),
         "    截图路径在 screenshot 的返回里，要 read 它才看得见。".into(),
         "    复杂参数直接给 JSON：agent browser '{\"action\":\"click\",\"x\":100,\"y\":200}'"
@@ -463,32 +472,35 @@ const BROWSER_BODY: &str = r#"    shift || true
     act_="${1:-}"; shift || true
     usage() {
       cat >&2 <<'EOT'
-用法：agent browser [--tab N] <动作> [参数…]
-  navigate <url>                   打开网页
-  get_backbone [深度]              读页面结构（含可点的 selector）
-  click <选择器>                    点击（也可以用 JSON 给 x/y）
-  type <选择器> <文本>              往输入框里填
-  get_text [选择器]                 读整页/某元素的文本（带导航页脚；文章用 get_readable）
+用法：agent browser [--tab <tabId>] <动作> [参数…]
+  navigate <url>                   在专属工作标签打开网页（不覆盖用户当前页）
+  get_backbone [深度]              扫描可交互元素并返回 @e1/@e2 引用（含 Shadow DOM / 同源 iframe）
+  click <@eN|选择器>               点击（也可以用 JSON 给 x/y）
+  hover <@eN|选择器>               悬停展开菜单
+  type <@eN|选择器> <文本>         往输入框里填
+  select <@eN|选择器> <值>         下拉框选择（匹配 value 或文本）
+  get_text [选择器]                读整页/某元素的文本（文章用 get_readable）
   get_readable                     抽正文（文章页用这个）
-  scroll [up|down] [像素]           滚动
-  screenshot [true]                截图（true = 整页）；路径在返回里，用 read 看
-  press <键名>                      按键：Enter（会提交表单）/Tab/Escape/方向键…
-  find_elements <选择器>            列出匹配到的元素（个数 + 坐标，坐标可直接给 click）
-  new_tab [url]                    开一只新标签（不给 url 就是空白页）
-  list_tabs                        标签列表（含当前是哪一只）
-  switch_tab <编号>                 切到某只标签
-  close_tab [编号]                  关掉某只（不给编号 = 关当前这只）
-  user_agent mobile|desktop        切 UA + 视口（会重载页面）
+  scroll [up|down|top|bottom] [像素] 滚动
+  screenshot                       截图；路径在返回里，用 read 看
+  press <键名>                     按键：Enter（会提交表单）/Tab/Escape/方向键…
+  find_elements <选择器>           列出匹配到的元素（个数 + 坐标，坐标可直接给 click）
+  new_tab [url]                    在后台开一只专属新标签（不给 url 就是空白页）
+  list_tabs                        列出标签及真实 tabId
+  switch_tab <tabId>               将工作标签切到指定 tabId（从 list_tabs 获取）
+  close_tab [tabId]                关掉指定或当前工作标签
   back                             后退
+  forward                          前进
+  reload                           刷新
+  wait_text <文本> [秒]            等待页面出现指定文本（默认 10 秒）
+  wait_selector <选择器> [秒]      等待元素可见（默认 10 秒）
   wait_for_dom_stable [秒]         等动态内容安定（默认 10）
   js '<代码>'                      在页面里跑一段 JS（可以 await）
 
 一条命令里可以连做多步（省轮次）：
-  agent browser navigate <url> && agent browser get_backbone 3 && agent browser click '#x'
---tab N 放在动作前：在第 N 只标签上做（先切过去）。几个网页一起读：
-  agent browser new_tab <url1> & agent browser new_tab <url2> & wait
-  agent browser --tab 1 get_readable > a.txt & agent browser --tab 2 get_readable > b.txt & wait
-参数给不全 / 给多了都会报错，不会静默忽略 —— 少给一个 url 就等于开空白页。
+  agent browser navigate <url> && agent browser get_backbone && agent browser click @e1
+--tab <tabId> 放在动作前：在 list_tabs 返回的真实 tabId 上操作（默认操作 Agent 专属工作标签）。
+参数给不全 / 给多了都会报错，不会静默忽略。
 EOT
     }
     case "$act_" in
@@ -496,13 +508,11 @@ EOT
       "")             usage; exit 2 ;;
     esac
 
-    # 每个动作最多收几个参数，多给就报错。**静默扔掉参数**是这套 CLI 最坑人的错法
-    # （踩过：`agent browser new_tab URL` 把 URL 吃了、开出一只空白标签，模型以为
-    # 页面开了，对着白屏截了三张图 —— 见 docs/08-browser.md）。
+    # 每个动作最多收几个参数，多给就报错。
     max=1
     case "$act_" in
-      get_readable|back|list_tabs) max=0 ;;
-      type|scroll)                 max=2 ;;
+      get_readable|back|forward|reload|list_tabs) max=0 ;;
+      type|select|scroll|wait_text|wait_selector) max=2 ;;
     esac
     [ $# -le "$max" ] || { echo "agent browser ${act_}：最多 $max 个参数，给了 $# 个" >&2; usage; exit 2; }
 
@@ -515,9 +525,15 @@ EOT
       click)
         [ -n "${1:-}" ] || { usage; exit 2; }
         body="{\"action\":\"click\",\"selector\":\"$(esc "$1")\"}" ;;
+      hover)
+        [ -n "${1:-}" ] || { usage; exit 2; }
+        body="{\"action\":\"hover\",\"selector\":\"$(esc "$1")\"}" ;;
       type)
         [ -n "${1:-}" ] && [ -n "${2:-}" ] || { usage; exit 2; }
         body="{\"action\":\"type\",\"selector\":\"$(esc "$1")\",\"text\":\"$(esc "$2")\"}" ;;
+      select)
+        [ -n "${1:-}" ] && [ -n "${2:-}" ] || { usage; exit 2; }
+        body="{\"action\":\"select\",\"selector\":\"$(esc "$1")\",\"value\":\"$(esc "$2")\"}" ;;
       get_text)
         if [ -n "${1:-}" ]; then body="{\"action\":\"get_text\",\"selector\":\"$(esc "$1")\"}"; else body='{"action":"get_text"}'; fi ;;
       scroll)
@@ -526,9 +542,11 @@ EOT
         case "${1:-}" in
           ''|false) body='{"action":"screenshot"}' ;;
           true)     body='{"action":"screenshot","full_page":true}' ;;
-          *)        echo "用法：agent browser screenshot [true]（true = 整页）" >&2; exit 2 ;;
+          *)        echo "用法：agent browser screenshot" >&2; exit 2 ;;
         esac ;;
       back)         body='{"action":"back"}' ;;
+      forward)      body='{"action":"forward"}' ;;
+      reload)       body='{"action":"reload"}' ;;
       get_readable) body='{"action":"get_readable"}' ;;
       press)
         [ -n "${1:-}" ] || { usage; exit 2; }
@@ -539,6 +557,12 @@ EOT
       user_agent)
         case "${1:-}" in mobile|desktop) ;; *) echo "用法：agent browser user_agent mobile|desktop" >&2; exit 2 ;; esac
         body="{\"action\":\"set_user_agent\",\"user_agent\":\"$(esc "$1")\"}" ;;
+      wait_text)
+        [ -n "${1:-}" ] || { usage; exit 2; }
+        if [ -n "${2:-}" ]; then int_arg "$2" "browser wait_text"; body="{\"action\":\"wait_text\",\"text\":\"$(esc "$1")\",\"timeout\":$2}"; else body="{\"action\":\"wait_text\",\"text\":\"$(esc "$1")\"}"; fi ;;
+      wait_selector)
+        [ -n "${1:-}" ] || { usage; exit 2; }
+        if [ -n "${2:-}" ]; then int_arg "$2" "browser wait_selector"; body="{\"action\":\"wait_selector\",\"selector\":\"$(esc "$1")\",\"timeout\":$2}"; else body="{\"action\":\"wait_selector\",\"selector\":\"$(esc "$1")\"}"; fi ;;
       wait_for_dom_stable)
         if [ -n "${1:-}" ]; then int_arg "$1" "browser wait_for_dom_stable"; body="{\"action\":\"wait_for_dom_stable\",\"timeout\":$1}"; else body='{"action":"wait_for_dom_stable"}'; fi ;;
       js)

@@ -1,23 +1,26 @@
 /**
  * Android Agent Browser — MV3 Service Worker（0 CDP）
  *
- * 直连本机 agent-core 的内置 WebSocket Bridge（默认 ws://127.0.0.1:8787/api/browser/ws），
+ * 直连本机 agent-core 的内置 WebSocket Bridge（默认 127.0.0.1:8787/api/browser/ws），
  * 接收 Rust 侧下发的命令并通过 Chrome Extension API 执行，与外部 ai-browser-pilot 完全隔离。
+ *
+ * 专属工作标签：未显式传 tabId 时，`open` / `tab_new` 会维护一只独立的后台工作标签
+ * （`agentTabId`），避免覆盖用户正在浏览的页面。
  */
 
-const EXT_VERSION = "1.0.0";
+const EXT_VERSION = "1.1.0";
 const DEFAULT_WS_URL = "ws" + "://127.0.0.1:8787/api/browser/ws";
 const KEEPALIVE_ALARM = "aab_keepalive";
 const MAX_LOGS = 40;
 
 let ws = null;
 let connected = false;
-let paused = false;
 let wsUrl = DEFAULT_WS_URL;
 let authToken = "";
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let heartbeatTimer = null;
+let agentTabId = null;
 let logs = [];
 
 // ---------------------------------------------------------------------------
@@ -25,14 +28,13 @@ let logs = [];
 // ---------------------------------------------------------------------------
 
 async function loadConfig() {
-  const saved = await chrome.storage.local.get(["aab_ws_url", "aab_token", "aab_paused"]);
+  const saved = await chrome.storage.local.get(["aab_ws_url", "aab_token"]);
   if (typeof saved.aab_ws_url === "string" && saved.aab_ws_url.trim()) {
     wsUrl = saved.aab_ws_url.trim();
   }
   if (typeof saved.aab_token === "string") {
     authToken = saved.aab_token.trim();
   }
-  paused = Boolean(saved.aab_paused);
 }
 
 function addLog(level, action, detail) {
@@ -48,10 +50,7 @@ function addLog(level, action, detail) {
 }
 
 function updateBadge() {
-  if (paused) {
-    chrome.action.setBadgeText({ text: "PAUSE" }).catch(() => {});
-    chrome.action.setBadgeBackgroundColor({ color: "#d97706" }).catch(() => {});
-  } else if (connected) {
+  if (connected) {
     chrome.action.setBadgeText({ text: "ON" }).catch(() => {});
     chrome.action.setBadgeBackgroundColor({ color: "#16a34a" }).catch(() => {});
   } else {
@@ -63,10 +62,10 @@ function updateBadge() {
 function getUiState() {
   return {
     connected,
-    paused,
     wsUrl,
     authToken,
     version: EXT_VERSION,
+    agentTabId,
     logs,
   };
 }
@@ -151,7 +150,7 @@ function connectWs(force = false) {
     reconnectAttempt = 0;
     updateBadge();
     startHeartbeat();
-    sendJson({ type: "hello", version: EXT_VERSION, paused });
+    sendJson({ type: "hello", version: EXT_VERSION });
     addLog("success", "connect", `已连上 ${wsUrl}`);
   };
 
@@ -188,16 +187,47 @@ function connectWs(force = false) {
 }
 
 // ---------------------------------------------------------------------------
-// 标签页与内容脚本辅助
+// 专属工作标签与内容脚本辅助
 // ---------------------------------------------------------------------------
 
-async function resolveTargetTab(tabId) {
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabId === agentTabId) {
+    agentTabId = null;
+    broadcastUiState();
+  }
+});
+
+async function getAgentTabIfAlive() {
+  if (agentTabId === null) return null;
+  try {
+    return await chrome.tabs.get(agentTabId);
+  } catch {
+    agentTabId = null;
+    return null;
+  }
+}
+
+async function resolveTargetTab(tabId, { createIfMissing = false, url = "about:blank" } = {}) {
+  // 1. 显式指定了 tabId
   if (tabId !== undefined && tabId !== null) {
     const id = Number(tabId);
     if (Number.isFinite(id)) {
       return await chrome.tabs.get(id);
     }
   }
+  // 2. 优先复用 Agent 专属工作标签
+  const existing = await getAgentTabIfAlive();
+  if (existing) return existing;
+
+  // 3. navigate 等需要新开页面的动作：后台创建专属标签，不覆盖用户正在看的网页
+  if (createIfMissing) {
+    const created = await chrome.tabs.create({ url, active: false });
+    agentTabId = created.id;
+    broadcastUiState();
+    return created;
+  }
+
+  // 4. 其它读取类动作在还没有专属标签时，回退到当前活动标签
   const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (active) return active;
   const [anyActive] = await chrome.tabs.query({ active: true });
@@ -276,17 +306,6 @@ async function compressDataUrl(dataUrl, quality) {
 // ---------------------------------------------------------------------------
 
 async function handleBridgeCommand(id, action, params) {
-  if (paused) {
-    sendJson({
-      type: "result",
-      id,
-      ok: false,
-      error: "扩展当前处于暂停状态",
-      hint: "请在 Chrome 侧边栏点击「恢复」",
-    });
-    return;
-  }
-
   try {
     const res = await dispatchAction(action, params);
     sendJson({ type: "result", id, ...res });
@@ -312,7 +331,8 @@ async function dispatchAction(action, params) {
           windowId: t.windowId,
           windowFocused,
           active: Boolean(t.active),
-          isCurrent: Boolean(t.active && windowFocused),
+          isAgent: t.id === agentTabId,
+          isCurrent: agentTabId !== null ? t.id === agentTabId : Boolean(t.active && windowFocused),
           title: t.title || "",
           url: t.url || "",
           status: t.status || "",
@@ -326,8 +346,10 @@ async function dispatchAction(action, params) {
       const url = params.url || "about:blank";
       const tab = await chrome.tabs.create({
         url,
-        active: params.active !== false,
+        active: Boolean(params.active),
       });
+      agentTabId = tab.id;
+      broadcastUiState();
       if (params.wait !== false && /^https?:\/\//i.test(url)) {
         await waitForTabComplete(tab.id, params.timeout || 15000);
       }
@@ -339,30 +361,47 @@ async function dispatchAction(action, params) {
     case "tab_switch": {
       const tabId = Number(params.tabId);
       if (!Number.isFinite(tabId)) throw new Error("缺少有效的 tabId");
-      const tab = await chrome.tabs.update(tabId, { active: true });
-      if (tab.windowId) {
-        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-      }
-      addLog("success", "tab_switch", `切换到 [${tab.id}]`);
+      const tab = await chrome.tabs.get(tabId);
+      agentTabId = tab.id;
+      broadcastUiState();
+      addLog("success", "tab_switch", `工作标签切到 [${tab.id}]`);
       return { ok: true, data: { id: tab.id, title: tab.title || "", url: tab.url || "" } };
     }
 
     case "tab_close": {
       const tab = await resolveTargetTab(params.tabId);
       await chrome.tabs.remove(tab.id);
+      if (tab.id === agentTabId) {
+        agentTabId = null;
+        broadcastUiState();
+      }
       addLog("success", "tab_close", `关闭 [${tab.id}]`);
       return { ok: true, data: { closedTabId: tab.id } };
     }
 
     case "open": {
       if (!params.url) throw new Error("缺少 url 参数");
-      const tab = await resolveTargetTab(params.tabId);
-      await chrome.tabs.update(tab.id, { url: params.url });
+      let tab;
+      if (params.tabId !== undefined && params.tabId !== null) {
+        tab = await resolveTargetTab(params.tabId);
+        await chrome.tabs.update(tab.id, { url: params.url });
+      } else {
+        const existing = await getAgentTabIfAlive();
+        if (existing) {
+          tab = existing;
+          await chrome.tabs.update(tab.id, { url: params.url });
+        } else {
+          // 首次 navigate：在后台新建专属工作标签，绝不覆盖用户正在看的网页
+          tab = await chrome.tabs.create({ url: params.url, active: false });
+          agentTabId = tab.id;
+          broadcastUiState();
+        }
+      }
       if (params.wait !== false) {
         await waitForTabComplete(tab.id, params.timeout || 15000);
       }
       const updated = await chrome.tabs.get(tab.id);
-      addLog("success", "open", updated.url || params.url);
+      addLog("success", "open", `[${updated.id}] ${updated.url || params.url}`);
       return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
     }
 
@@ -370,16 +409,18 @@ async function dispatchAction(action, params) {
       const tab = await resolveTargetTab(params.tabId);
       await chrome.tabs.goBack(tab.id);
       await waitForTabComplete(tab.id, 8000);
+      const updated = await chrome.tabs.get(tab.id);
       addLog("info", "back", `标签 [${tab.id}] 后退`);
-      return { ok: true, data: { id: tab.id } };
+      return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
     }
 
     case "forward": {
       const tab = await resolveTargetTab(params.tabId);
       await chrome.tabs.goForward(tab.id);
       await waitForTabComplete(tab.id, 8000);
+      const updated = await chrome.tabs.get(tab.id);
       addLog("info", "forward", `标签 [${tab.id}] 前进`);
-      return { ok: true, data: { id: tab.id } };
+      return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
     }
 
     case "reload": {
@@ -388,17 +429,15 @@ async function dispatchAction(action, params) {
       if (params.wait !== false) {
         await waitForTabComplete(tab.id, 15000);
       }
+      const updated = await chrome.tabs.get(tab.id);
       addLog("info", "reload", `标签 [${tab.id}] 已刷新`);
-      return { ok: true, data: { id: tab.id } };
+      return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
     }
 
     case "screenshot": {
       const tab = await resolveTargetTab(params.tabId);
       if (!tab.active) {
         await chrome.tabs.update(tab.id, { active: true });
-      }
-      if (tab.windowId) {
-        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
       }
       const rawUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
       const processed = await compressDataUrl(rawUrl, params.quality);
@@ -521,17 +560,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       await chrome.storage.local.set({ aab_ws_url: wsUrl, aab_token: authToken });
       reconnectAttempt = 0;
       connectWs(true);
-      sendResponse(getUiState());
-    })();
-    return true;
-  }
-  if (msg.type === "AAB_TOGGLE_PAUSE") {
-    (async () => {
-      paused = !paused;
-      await chrome.storage.local.set({ aab_paused: paused });
-      updateBadge();
-      sendJson({ type: "status", paused });
-      addLog("warn", paused ? "pause" : "resume", paused ? "已暂停接管" : "已恢复接管");
       sendResponse(getUiState());
     })();
     return true;

@@ -41,13 +41,19 @@ pub const ACTIONS: &[&str] = &[
     "navigate",
     "get_backbone",
     "click",
+    "hover",
     "type",
+    "select",
     "get_text",
     "get_readable",
     "wait_for_dom_stable",
+    "wait_text",
+    "wait_selector",
     "scroll",
     "screenshot",
     "back",
+    "forward",
+    "reload",
     "press",
     "find_elements",
     "set_user_agent",
@@ -67,7 +73,6 @@ struct HubInner {
     tx: Option<mpsc::UnboundedSender<String>>,
     pending: HashMap<String, oneshot::Sender<Result<Value, String>>>,
     version: String,
-    paused: bool,
 }
 
 /// `agent-core` 内置的 Chrome 扩展 WebSocket 枢纽。
@@ -88,7 +93,6 @@ impl PilotHub {
                 tx: None,
                 pending: HashMap::new(),
                 version: String::new(),
-                paused: false,
             }),
         })
     }
@@ -102,11 +106,10 @@ impl PilotHub {
 
     pub fn status(&self) -> Value {
         let Ok(g) = self.inner.lock() else {
-            return json!({ "connected": false, "paused": false, "version": "" });
+            return json!({ "connected": false, "version": "" });
         };
         json!({
             "connected": g.tx.is_some(),
-            "paused": g.paused,
             "version": g.version,
             "pending": g.pending.len(),
         })
@@ -124,11 +127,7 @@ impl PilotHub {
         } else {
             format!(" v{}", g.version)
         };
-        if g.paused {
-            format!("内置 Chrome 扩展{ver}（已暂停）")
-        } else {
-            format!("内置 Chrome 扩展{ver}（已连接）")
-        }
+        format!("内置 Chrome 扩展{ver}（已连接）")
     }
 
     /// 绑定一条新连接（返回连接 ID 与接收出站消息的通道）。
@@ -139,7 +138,6 @@ impl PilotHub {
         if let Ok(mut g) = self.inner.lock() {
             g.conn_id = id;
             g.tx = Some(tx);
-            g.paused = false;
             for (_, waiter) in g.pending.drain() {
                 let _ = waiter.send(Err("Chrome 扩展重新连接，上一个命令已中断".into()));
             }
@@ -152,7 +150,6 @@ impl PilotHub {
         if let Ok(mut g) = self.inner.lock() {
             if g.conn_id == conn_id {
                 g.tx = None;
-                g.paused = false;
                 for (_, waiter) in g.pending.drain() {
                     let _ = waiter.send(Err("内置 Chrome 扩展连接已断开".into()));
                 }
@@ -168,28 +165,16 @@ impl PilotHub {
             "ping" => Some(json!({ "type": "pong" }).to_string()),
             "hello" => {
                 let ver = str_field(&msg, "version");
-                let paused = msg.get("paused").and_then(Value::as_bool).unwrap_or(false);
                 if let Ok(mut g) = self.inner.lock() {
                     if g.conn_id == conn_id {
                         g.version = ver.clone();
-                        g.paused = paused;
                     }
                 }
                 tracing::info!(
-                    "内置 Chrome 扩展已连接（version={}, paused={}）",
+                    "内置 Chrome 扩展已连接（version={}）",
                     if ver.is_empty() { "unknown" } else { &ver },
-                    paused
                 );
                 Some(json!({ "type": "hello_ack", "ok": true }).to_string())
-            }
-            "status" => {
-                let paused = msg.get("paused").and_then(Value::as_bool).unwrap_or(false);
-                if let Ok(mut g) = self.inner.lock() {
-                    if g.conn_id == conn_id {
-                        g.paused = paused;
-                    }
-                }
-                None
             }
             "result" => {
                 let id = str_field(&msg, "id");
@@ -293,14 +278,9 @@ impl PilotHub {
                 .inner
                 .lock()
                 .map_err(|_| "内置浏览器 Bridge 状态锁损坏".to_string())?;
-            if g.paused {
-                return Err(
-                    "内置 Chrome 扩展当前已暂停：请在 Chrome 侧边栏点击「恢复」后再试".into(),
-                );
-            }
             let Some(tx) = g.tx.clone() else {
                 return Err(
-                    "内置 Chrome 扩展未连接：请在 Chrome 扩展页加载本仓库的 `browser-extension/` 目录，并确认侧边栏显示「已连接」"
+                    "内置 Chrome 扩展未连接：请在 Chrome 扩展页加载本仓库的 `browser-extension/` 目录，并确认图标显示 ON"
                         .into(),
                 );
             };
@@ -411,13 +391,19 @@ impl PilotBrowser {
             "navigate" => self.act_navigate(a, tab),
             "get_backbone" => self.act_backbone(tab),
             "click" => self.act_click(a, tab),
+            "hover" => self.act_hover(a, tab),
             "type" => self.act_type(a, tab),
+            "select" => self.act_select(a, tab),
             "get_text" => self.act_get_text(a, tab),
             "get_readable" => self.act_get_readable(tab),
             "wait_for_dom_stable" => self.act_wait_stable(a, tab),
+            "wait_text" => self.act_wait_text(a, tab),
+            "wait_selector" => self.act_wait_selector(a, tab),
             "scroll" => self.act_scroll(a, tab),
             "screenshot" => self.act_screenshot(a, tab),
             "back" => self.act_back(tab),
+            "forward" => self.act_forward(tab),
+            "reload" => self.act_reload(tab),
             "press" => self.act_press(a, tab),
             "find_elements" => self.act_find_elements(a, tab),
             "set_user_agent" => Err(
@@ -780,15 +766,122 @@ impl PilotBrowser {
         Ok(out)
     }
 
+    fn act_hover(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        if sel.is_empty() {
+            return Err("缺少参数 selector（或 @eN 引用）".into());
+        }
+        let data = self.call(
+            "hover",
+            with_tab(json!({ "target": sel }), tab),
+            DEFAULT_TIMEOUT_MS,
+        )?;
+        let tag = str_field(&data, "tag");
+        let label = crate::text::cap(&str_field(&data, "label"), 80);
+        let text = if tag.is_empty() {
+            format!("已悬停 {sel}")
+        } else {
+            format!("已悬停 <{tag}> {label}")
+        };
+        let mut out = json!({ "ok": true, "text": text });
+        if let Some(t) = tab {
+            out["tab"] = json!(t);
+        }
+        Ok(out)
+    }
+
+    fn act_select(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        if sel.is_empty() {
+            return Err("缺少参数 selector（或 @eN 引用）".into());
+        }
+        let value = a.get("value").and_then(Value::as_str).unwrap_or("");
+        let data = self.call(
+            "select",
+            with_tab(json!({ "target": sel, "value": value }), tab),
+            DEFAULT_TIMEOUT_MS,
+        )?;
+        let label = str_field(&data, "label");
+        let mut out = json!({
+            "ok": true,
+            "text": format!("已在 {sel} 选择 {label}（{value}）"),
+        });
+        if let Some(t) = tab {
+            out["tab"] = json!(t);
+        }
+        Ok(out)
+    }
+
+    fn act_wait_text(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+        let text = a.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        if text.is_empty() {
+            return Err("缺少参数 text".into());
+        }
+        let secs = a.get("timeout").and_then(Value::as_i64).unwrap_or(10).clamp(1, 30);
+        let timeout_ms = (secs as u64) * 1000;
+        let data = self.call(
+            "wait_text",
+            with_tab(json!({ "text": text, "timeout": timeout_ms }), tab),
+            timeout_ms + 5_000,
+        )?;
+        let elapsed = data.get("elapsedMs").and_then(Value::as_i64).unwrap_or(0);
+        let mut out = json!({
+            "ok": true,
+            "text": format!("已出现文本「{text}」（{elapsed}ms）"),
+        });
+        attach_page_meta(&mut out, &data, tab);
+        Ok(out)
+    }
+
+    fn act_wait_selector(&self, a: &Value, tab: Option<i64>) -> Result<Value, String> {
+        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        if sel.is_empty() {
+            return Err("缺少参数 selector".into());
+        }
+        let state = a.get("state").and_then(Value::as_str).unwrap_or("visible");
+        let secs = a.get("timeout").and_then(Value::as_i64).unwrap_or(10).clamp(1, 30);
+        let timeout_ms = (secs as u64) * 1000;
+        let data = self.call(
+            "wait_selector",
+            with_tab(json!({ "selector": sel, "state": state, "timeout": timeout_ms }), tab),
+            timeout_ms + 5_000,
+        )?;
+        let elapsed = data.get("elapsedMs").and_then(Value::as_i64).unwrap_or(0);
+        let mut out = json!({
+            "ok": true,
+            "text": format!("选择器 {sel} 已 {state}（{elapsed}ms）"),
+        });
+        attach_page_meta(&mut out, &data, tab);
+        Ok(out)
+    }
+
     fn act_back(&self, tab: Option<i64>) -> Result<Value, String> {
         let data = self.call("back", with_tab(json!({}), tab), LONG_TIMEOUT_MS)?;
         let mut out = json!({
             "ok": true,
             "text": "已后退",
         });
-        if let Some(id) = data.get("id").and_then(Value::as_i64).or(tab) {
-            out["tab"] = json!(id);
-        }
+        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(tab));
+        Ok(out)
+    }
+
+    fn act_forward(&self, tab: Option<i64>) -> Result<Value, String> {
+        let data = self.call("forward", with_tab(json!({}), tab), LONG_TIMEOUT_MS)?;
+        let mut out = json!({
+            "ok": true,
+            "text": "已前进",
+        });
+        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(tab));
+        Ok(out)
+    }
+
+    fn act_reload(&self, tab: Option<i64>) -> Result<Value, String> {
+        let data = self.call("reload", with_tab(json!({}), tab), LONG_TIMEOUT_MS)?;
+        let mut out = json!({
+            "ok": true,
+            "text": "已刷新",
+        });
+        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(tab));
         Ok(out)
     }
 
@@ -1128,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn hub_roundtrip_and_pause_and_disconnect() {
+    fn hub_roundtrip_and_disconnect() {
         let hub = PilotHub::new();
         assert!(!hub.is_connected());
         assert!(hub.describe().contains("未连接"));
@@ -1136,13 +1229,13 @@ mod tests {
         let (conn_id, mut rx) = hub.attach();
         assert!(hub.is_connected());
 
-        // hello + status
+        // hello
         let ack = hub.handle_incoming(
             conn_id,
-            r#"{"type":"hello","version":"1.0.0","paused":false}"#,
+            r#"{"type":"hello","version":"1.1.0"}"#,
         );
         assert!(ack.unwrap().contains("hello_ack"));
-        assert!(hub.describe().contains("v1.0.0"));
+        assert!(hub.describe().contains("v1.1.0"));
         assert!(hub.describe().contains("已连接"));
 
         // 模拟扩展在后台线程消费命令并回传结果
@@ -1177,17 +1270,50 @@ mod tests {
         assert_eq!(data.as_array().unwrap().len(), 1);
         worker.join().unwrap();
 
-        // 暂停状态应直接拒绝命令
-        hub.handle_incoming(conn_id, r#"{"type":"status","paused":true}"#);
-        assert!(hub.describe().contains("已暂停"));
-        let err = hub
-            .send_command("tabs", json!({}), 1_000, &cancel)
-            .unwrap_err();
-        assert!(err.contains("已暂停"));
-
         // 断开后状态恢复未连接
         hub.detach(conn_id);
         assert!(!hub.is_connected());
+    }
+
+    #[test]
+    fn hover_select_and_wait_text_actions() {
+        let browser = PilotBrowser::with_transport(
+            test_shots("extra"),
+            Arc::new(|action, params, _| match action {
+                "hover" => {
+                    assert_eq!(params["target"], "@e1");
+                    Ok(json!({ "tag": "button", "label": "Menu" }))
+                }
+                "select" => {
+                    assert_eq!(params["target"], "#country");
+                    assert_eq!(params["value"], "SG");
+                    Ok(json!({ "label": "Singapore" }))
+                }
+                "wait_text" => {
+                    assert_eq!(params["text"], "Done");
+                    Ok(json!({ "elapsedMs": 120 }))
+                }
+                other => Err(format!("unexpected {other}")),
+            }),
+        );
+
+        let h: Value = serde_json::from_str(
+            &browser.execute(r#"{"action":"hover","selector":"@e1"}"#).unwrap(),
+        ).unwrap();
+        assert_eq!(h["ok"], true);
+        assert!(h["text"].as_str().unwrap().contains("已悬停"));
+
+        let s: Value = serde_json::from_str(
+            &browser.execute(r##"{"action":"select","selector":"#country","value":"SG"}"##).unwrap(),
+        ).unwrap();
+        assert_eq!(s["ok"], true);
+        assert!(s["text"].as_str().unwrap().contains("Singapore"));
+
+        let w: Value = serde_json::from_str(
+            &browser.execute(r#"{"action":"wait_text","text":"Done","timeout":5}"#).unwrap(),
+        ).unwrap();
+        assert_eq!(w["ok"], true);
+        assert!(w["text"].as_str().unwrap().contains("Done"));
     }
 
     #[test]
