@@ -9,11 +9,12 @@
  * 也避免多个外部 Agent 并发操作时互相抢标签。
  */
 
-const EXT_VERSION = "1.2.0";
+const EXT_VERSION = "1.3.0";
 const DEFAULT_WS_URL = "ws" + "://127.0.0.1:8787/api/browser/ws";
 const DEFAULT_SESSION = "default";
 const KEEPALIVE_ALARM = "aab_keepalive";
 const MAX_LOGS = 40;
+const INTERACTIVE_ACTIONS = new Set(["click", "hover", "fill", "select", "press", "scroll", "back", "forward"]);
 
 let ws = null;
 let connected = false;
@@ -25,6 +26,8 @@ let reconnectAttempt = 0;
 let heartbeatTimer = null;
 // Map<string, number>: sessionId -> Chrome tabId
 const sessionTabs = new Map();
+// Map<number, { loadedAt: number, lastActionAt: number }>: 按标签页节流，避免机械连发
+const tabPacing = new Map();
 let logs = [];
 
 // ---------------------------------------------------------------------------
@@ -258,10 +261,51 @@ function forgetTab(tabId) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  tabPacing.delete(tabId);
   if (forgetTab(tabId)) {
     broadcastUiState();
   }
 });
+
+function isLocalUrl(url) {
+  if (!url) return false;
+  try {
+    const u = new URL(url);
+    if (u.protocol === "file:") return true;
+    const h = u.hostname || "";
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost");
+  } catch {
+    return false;
+  }
+}
+
+function markTabLoaded(tabId) {
+  const rec = tabPacing.get(tabId) || { loadedAt: 0, lastActionAt: 0 };
+  rec.loadedAt = Date.now();
+  tabPacing.set(tabId, rec);
+}
+
+async function applyHumanPacing(tab, action, params) {
+  if (!INTERACTIVE_ACTIONS.has(action)) return;
+  if (params && params.fast === true) return;
+  if (isLocalUrl(tab?.url)) return;
+  const now = Date.now();
+  const rec = tabPacing.get(tab.id) || { loadedAt: 0, lastActionAt: 0 };
+  let waitMs = 0;
+  if (rec.loadedAt > 0) {
+    const minAfterLoad = 350 + Math.floor(Math.random() * 450);
+    waitMs = Math.max(waitMs, minAfterLoad - (now - rec.loadedAt));
+  }
+  if (rec.lastActionAt > 0) {
+    const minBetween = 200 + Math.floor(Math.random() * 350);
+    waitMs = Math.max(waitMs, minBetween - (now - rec.lastActionAt));
+  }
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+  rec.lastActionAt = Date.now();
+  tabPacing.set(tab.id, rec);
+}
 
 async function getSessionTabIfAlive(session) {
   const tid = sessionTabs.get(session);
@@ -433,6 +477,7 @@ async function dispatchAction(action, params) {
       if (params.wait !== false && /^https?:\/\//i.test(url)) {
         await waitForTabComplete(tab.id, params.timeout || 15000);
       }
+      markTabLoaded(tab.id);
       const finalTab = await chrome.tabs.get(tab.id);
       addLog("success", "tab_new", `${stag}[${finalTab.id}] ${finalTab.url}`);
       return { ok: true, data: { id: finalTab.id, title: finalTab.title || "", url: finalTab.url || "", session } };
@@ -451,6 +496,7 @@ async function dispatchAction(action, params) {
     case "tab_close": {
       const tab = await resolveTargetTab(params.tabId, session);
       await chrome.tabs.remove(tab.id);
+      tabPacing.delete(tab.id);
       if (forgetTab(tab.id)) {
         broadcastUiState();
       }
@@ -479,6 +525,7 @@ async function dispatchAction(action, params) {
       if (params.wait !== false) {
         await waitForTabComplete(tab.id, params.timeout || 15000);
       }
+      markTabLoaded(tab.id);
       const updated = await chrome.tabs.get(tab.id);
       addLog("success", "open", `${stag}[${updated.id}] ${updated.url || params.url}`);
       return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "", session } };
@@ -486,8 +533,10 @@ async function dispatchAction(action, params) {
 
     case "back": {
       const tab = await resolveTargetTab(params.tabId, session);
+      await applyHumanPacing(tab, "back", params);
       await chrome.tabs.goBack(tab.id);
       await waitForTabComplete(tab.id, 8000);
+      markTabLoaded(tab.id);
       const updated = await chrome.tabs.get(tab.id);
       addLog("info", "back", `${stag}标签 [${tab.id}] 后退`);
       return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
@@ -495,8 +544,10 @@ async function dispatchAction(action, params) {
 
     case "forward": {
       const tab = await resolveTargetTab(params.tabId, session);
+      await applyHumanPacing(tab, "forward", params);
       await chrome.tabs.goForward(tab.id);
       await waitForTabComplete(tab.id, 8000);
+      markTabLoaded(tab.id);
       const updated = await chrome.tabs.get(tab.id);
       addLog("info", "forward", `${stag}标签 [${tab.id}] 前进`);
       return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
@@ -508,6 +559,7 @@ async function dispatchAction(action, params) {
       if (params.wait !== false) {
         await waitForTabComplete(tab.id, 15000);
       }
+      markTabLoaded(tab.id);
       const updated = await chrome.tabs.get(tab.id);
       addLog("info", "reload", `${stag}标签 [${tab.id}] 已刷新`);
       return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
@@ -596,6 +648,7 @@ async function dispatchAction(action, params) {
       if (!tab.url || !/^(https?|file):\/\//i.test(tab.url)) {
         throw new Error(`当前页面（${tab.url || "空白页"}）不支持 DOM 操作`);
       }
+      await applyHumanPacing(tab, action, params);
       const res = await sendToContentScript(tab.id, {
         type: "AAB_DOM_COMMAND",
         action,

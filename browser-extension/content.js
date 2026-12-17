@@ -245,23 +245,143 @@
     };
   }
 
-  async function cmdClick(params = {}) {
-    const el = resolveElement(params.target);
-    const win = el.ownerDocument?.defaultView || window;
-    el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+  // -------------------------------------------------------------------------
+  // 拟人执行层（随机落点、曲线鼠标轨迹、逐字打字、分段平滑滚动；本地调试自动豁免）
+  // -------------------------------------------------------------------------
+
+  const lastPointer = { x: null, y: null };
+  const HUMAN_TYPE_MAX_CHARS = 80;
+
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  function randBetween(min, max) {
+    return min + Math.random() * (max - min);
+  }
+
+  function randInt(min, max) {
+    return Math.round(randBetween(min, max));
+  }
+
+  function isFastMode(params = {}) {
+    if (params && params.fast === true) return true;
+    try {
+      if (location.protocol === "file:") return true;
+      const h = location.hostname || "";
+      if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost")) {
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function pickHumanPoint(rect, fast) {
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    if (fast || rect.width < 6 || rect.height < 6) {
+      return { x: cx, y: cy };
+    }
+    // 避开元素外缘 15%，用两段均匀分布相加模拟中心偏置的自然落点
+    const jitterX = (Math.random() + Math.random() - 1) * rect.width * 0.35;
+    const jitterY = (Math.random() + Math.random() - 1) * rect.height * 0.35;
+    return {
+      x: Math.round((cx + jitterX) * 10) / 10,
+      y: Math.round((cy + jitterY) * 10) / 10,
+    };
+  }
+
+  async function scrollElementIntoViewHuman(el, fast) {
     const rect = el.getBoundingClientRect();
-    const init = {
+    const inView =
+      rect.top >= 0 &&
+      rect.left >= 0 &&
+      rect.bottom <= window.innerHeight &&
+      rect.right <= window.innerWidth;
+    if (inView) return;
+    if (fast) {
+      el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+      return;
+    }
+    el.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+    await sleep(randInt(140, 280));
+  }
+
+  async function movePointerHuman(el, win, targetX, targetY, fast) {
+    const doc = el.ownerDocument || document;
+    const baseInit = {
       bubbles: true,
       cancelable: true,
       view: win,
-      clientX: rect.left + rect.width / 2,
-      clientY: rect.top + rect.height / 2,
+      pointerType: "mouse",
+      isPrimary: true,
     };
-    el.dispatchEvent(new PointerEvent("pointerdown", init));
-    el.dispatchEvent(new MouseEvent("mousedown", init));
+
+    if (!fast) {
+      const startX =
+        lastPointer.x !== null
+          ? lastPointer.x
+          : Math.max(4, Math.min(win.innerWidth - 4, targetX + randBetween(-140, 140)));
+      const startY =
+        lastPointer.y !== null
+          ? lastPointer.y
+          : Math.max(4, Math.min(win.innerHeight - 4, targetY + randBetween(-110, 110)));
+
+      // 二次贝塞尔曲线控制点，带一点自然弧度
+      const midX = (startX + targetX) / 2 + randBetween(-35, 35);
+      const midY = (startY + targetY) / 2 + randBetween(-28, 28);
+      const steps = randInt(5, 9);
+
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const inv = 1 - t;
+        const x = inv * inv * startX + 2 * inv * t * midX + t * t * targetX;
+        const y = inv * inv * startY + 2 * inv * t * midY + t * t * targetY;
+        const moveInit = { ...baseInit, clientX: x, clientY: y };
+        const overEl = doc.elementFromPoint(x, y) || el;
+        overEl.dispatchEvent(new PointerEvent("pointermove", moveInit));
+        overEl.dispatchEvent(new MouseEvent("mousemove", moveInit));
+        await sleep(randInt(12, 26));
+      }
+    }
+
+    lastPointer.x = targetX;
+    lastPointer.y = targetY;
+
+    const finalInit = { ...baseInit, clientX: targetX, clientY: targetY };
+    el.dispatchEvent(new PointerEvent("pointerover", finalInit));
+    el.dispatchEvent(new PointerEvent("pointerenter", { ...finalInit, bubbles: false }));
+    el.dispatchEvent(new MouseEvent("mouseover", finalInit));
+    el.dispatchEvent(new MouseEvent("mouseenter", { ...finalInit, bubbles: false }));
+    el.dispatchEvent(new PointerEvent("pointermove", finalInit));
+    el.dispatchEvent(new MouseEvent("mousemove", finalInit));
+    return finalInit;
+  }
+
+  async function cmdClick(params = {}) {
+    const el = resolveElement(params.target);
+    const win = el.ownerDocument?.defaultView || window;
+    const fast = isFastMode(params);
+
+    await scrollElementIntoViewHuman(el, fast);
+    const rect = el.getBoundingClientRect();
+    const { x, y } = pickHumanPoint(rect, fast);
+    const init = await movePointerHuman(el, win, x, y, fast);
+
+    if (!fast) {
+      await sleep(randInt(30, 85));
+    }
+
+    el.dispatchEvent(new PointerEvent("pointerdown", { ...init, button: 0, buttons: 1 }));
+    el.dispatchEvent(new MouseEvent("mousedown", { ...init, button: 0, buttons: 1 }));
     if (typeof el.focus === "function") el.focus();
-    el.dispatchEvent(new PointerEvent("pointerup", init));
-    el.dispatchEvent(new MouseEvent("mouseup", init));
+
+    if (!fast) {
+      await sleep(randInt(45, 125));
+    }
+
+    el.dispatchEvent(new PointerEvent("pointerup", { ...init, button: 0, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent("mouseup", { ...init, button: 0, buttons: 0 }));
     el.click();
 
     const data = {
@@ -272,29 +392,22 @@
       title: document.title || "",
     };
     if (el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")) {
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       data.checked = Boolean(el.checked);
     }
     return { ok: true, data };
   }
 
-  function cmdHover(params = {}) {
+  async function cmdHover(params = {}) {
     const el = resolveElement(params.target);
     const win = el.ownerDocument?.defaultView || window;
-    el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+    const fast = isFastMode(params);
+
+    await scrollElementIntoViewHuman(el, fast);
     const rect = el.getBoundingClientRect();
-    const init = {
-      bubbles: true,
-      cancelable: true,
-      view: win,
-      clientX: rect.left + rect.width / 2,
-      clientY: rect.top + rect.height / 2,
-    };
-    el.dispatchEvent(new PointerEvent("pointerover", init));
-    el.dispatchEvent(new PointerEvent("pointerenter", { ...init, bubbles: false }));
-    el.dispatchEvent(new MouseEvent("mouseover", init));
-    el.dispatchEvent(new MouseEvent("mouseenter", { ...init, bubbles: false }));
-    el.dispatchEvent(new MouseEvent("mousemove", init));
+    const { x, y } = pickHumanPoint(rect, fast);
+    await movePointerHuman(el, win, x, y, fast);
+
     return {
       ok: true,
       data: {
@@ -308,11 +421,12 @@
   async function cmdFill(params = {}) {
     const el = resolveElement(params.target);
     const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
     const text = String(params.text ?? "");
     const shouldSubmit = Boolean(params.submit);
+    const fast = isFastMode(params);
 
-    el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
-    if (typeof el.focus === "function") el.focus();
+    await scrollElementIntoViewHuman(el, fast);
 
     const isInput = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
     const isEditable = Boolean(el.isContentEditable);
@@ -320,34 +434,88 @@
       throw new Error(`目标元素 <${el.tagName.toLowerCase()}> 不支持输入`);
     }
 
+    if (!fast) {
+      const rect = el.getBoundingClientRect();
+      const { x, y } = pickHumanPoint(rect, false);
+      const init = await movePointerHuman(el, win, x, y, false);
+      el.dispatchEvent(new PointerEvent("pointerdown", { ...init, button: 0, buttons: 1 }));
+      el.dispatchEvent(new MouseEvent("mousedown", { ...init, button: 0, buttons: 1 }));
+      if (typeof el.focus === "function") el.focus();
+      await sleep(randInt(35, 90));
+      el.dispatchEvent(new PointerEvent("pointerup", { ...init, button: 0, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent("mouseup", { ...init, button: 0, buttons: 0 }));
+      el.click();
+      await sleep(randInt(40, 110));
+    } else if (typeof el.focus === "function") {
+      el.focus();
+    }
+
+    const chars = Array.from(text);
+    const useHumanType = !fast && chars.length > 0 && chars.length <= HUMAN_TYPE_MAX_CHARS;
+
     if (isInput) {
-      setNativeValue(el, text);
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
+      if (useHumanType) {
+        setNativeValue(el, "");
+        let cur = "";
+        for (const ch of chars) {
+          const keyInit = { key: ch, bubbles: true, cancelable: true };
+          el.dispatchEvent(new KeyboardEvent("keydown", keyInit));
+          cur += ch;
+          setNativeValue(el, cur);
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: ch }));
+          el.dispatchEvent(new KeyboardEvent("keyup", keyInit));
+          const isPauseChar = ch === " " || /[.,，。!?！？\n]/.test(ch);
+          const delay = isPauseChar || Math.random() < 0.08 ? randInt(130, 230) : randInt(35, 105);
+          await sleep(delay);
+        }
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      } else {
+        setNativeValue(el, text);
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      }
     } else {
       const sel = doc.getSelection();
       const range = doc.createRange();
       range.selectNodeContents(el);
       sel.removeAllRanges();
       sel.addRange(range);
-      if (!doc.execCommand("insertText", false, text)) {
-        el.innerText = text;
+      if (useHumanType) {
+        doc.execCommand("delete", false);
+        for (const ch of chars) {
+          const keyInit = { key: ch, bubbles: true, cancelable: true };
+          el.dispatchEvent(new KeyboardEvent("keydown", keyInit));
+          if (!doc.execCommand("insertText", false, ch)) {
+            el.innerText = (el.innerText || "") + ch;
+          }
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: ch }));
+          el.dispatchEvent(new KeyboardEvent("keyup", keyInit));
+          const delay = ch === " " || Math.random() < 0.08 ? randInt(130, 230) : randInt(35, 105);
+          await sleep(delay);
+        }
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      } else {
+        if (!doc.execCommand("insertText", false, text)) {
+          el.innerText = text;
+        }
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
       }
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
     }
 
     if (shouldSubmit) {
+      if (!fast) await sleep(randInt(120, 260));
       const keyInit = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
       el.dispatchEvent(new KeyboardEvent("keydown", keyInit));
       el.dispatchEvent(new KeyboardEvent("keypress", keyInit));
+      if (!fast) await sleep(randInt(35, 85));
       el.dispatchEvent(new KeyboardEvent("keyup", keyInit));
       if (el.form && typeof el.form.requestSubmit === "function") {
         el.form.requestSubmit();
       }
     }
 
-    await new Promise((r) => setTimeout(r, 20));
+    await sleep(20);
     const actual = isInput ? String(el.value ?? "") : String(el.innerText ?? "");
     return {
       ok: true,
@@ -387,8 +555,9 @@
     };
   }
 
-  function cmdPress(params = {}) {
+  async function cmdPress(params = {}) {
     const key = String(params.key || "Enter");
+    const fast = isFastMode(params);
     const targetEl = params.target
       ? resolveElement(params.target)
       : document.activeElement || document.body;
@@ -402,6 +571,7 @@
     };
     targetEl.dispatchEvent(new KeyboardEvent("keydown", keyInit));
     targetEl.dispatchEvent(new KeyboardEvent("keypress", keyInit));
+    if (!fast) await sleep(randInt(35, 90));
     targetEl.dispatchEvent(new KeyboardEvent("keyup", keyInit));
 
     if (key === "Enter" && targetEl.form && typeof targetEl.form.requestSubmit === "function") {
@@ -410,18 +580,50 @@
     return { ok: true, data: { key } };
   }
 
-  function cmdScroll(params = {}) {
+  async function cmdScroll(params = {}) {
     const direction = String(params.direction || "down").toLowerCase();
-    const amount = Number(params.amount) || Math.round(window.innerHeight * 0.8);
-    if (direction === "top") {
-      window.scrollTo({ top: 0, behavior: "instant" });
-    } else if (direction === "bottom") {
-      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
-    } else if (direction === "up") {
-      window.scrollBy({ top: -amount, behavior: "instant" });
+    const fast = isFastMode(params);
+    const baseAmount = Number(params.amount) || Math.round(window.innerHeight * 0.8);
+
+    if (fast) {
+      if (direction === "top") {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      } else if (direction === "bottom") {
+        window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
+      } else if (direction === "up") {
+        window.scrollBy({ top: -baseAmount, behavior: "instant" });
+      } else {
+        window.scrollBy({ top: baseAmount, behavior: "instant" });
+      }
     } else {
-      window.scrollBy({ top: amount, behavior: "instant" });
+      let totalDelta;
+      if (direction === "top") {
+        totalDelta = -window.scrollY;
+      } else if (direction === "bottom") {
+        totalDelta = Math.max(0, document.documentElement.scrollHeight - window.innerHeight - window.scrollY);
+      } else {
+        const jittered = Math.round(baseAmount * randBetween(0.85, 1.15));
+        totalDelta = direction === "up" ? -jittered : jittered;
+      }
+
+      if (Math.abs(totalDelta) > 0) {
+        const steps = randInt(6, 11);
+        let moved = 0;
+        for (let i = 1; i <= steps; i++) {
+          const progress = i / steps;
+          // 平滑缓动曲线（先加速后减速）
+          const eased = 0.5 - 0.5 * Math.cos(Math.PI * progress);
+          const targetMoved = Math.round(totalDelta * eased);
+          const step = targetMoved - moved;
+          if (step !== 0) {
+            window.scrollBy(0, step);
+            moved = targetMoved;
+          }
+          await sleep(randInt(18, 38));
+        }
+      }
     }
+
     return {
       ok: true,
       data: {
@@ -549,15 +751,15 @@
         case "click":
           return await cmdClick(msg.params);
         case "hover":
-          return cmdHover(msg.params);
+          return await cmdHover(msg.params);
         case "fill":
           return await cmdFill(msg.params);
         case "select":
           return cmdSelect(msg.params);
         case "press":
-          return cmdPress(msg.params);
+          return await cmdPress(msg.params);
         case "scroll":
-          return cmdScroll(msg.params);
+          return await cmdScroll(msg.params);
         case "text":
           return cmdText(msg.params);
         case "html":

@@ -484,6 +484,7 @@ impl PilotBrowser {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
+            fast: a.get("fast").and_then(Value::as_bool).unwrap_or(false),
         };
         match name {
             "navigate" => self.act_navigate(a, target),
@@ -1114,7 +1115,7 @@ impl PilotBrowser {
         } else {
             normalize_url(raw).ok_or_else(|| format!("只支持 http/https：{raw}"))?
         };
-        let session_only = Target { tab: None, session: target.session };
+        let session_only = Target { tab: None, session: target.session, fast: target.fast };
         let data = self.call(
             "tab_new",
             with_target(json!({ "url": dest, "wait": dest != "about:blank" }), session_only),
@@ -1139,7 +1140,7 @@ impl PilotBrowser {
     }
 
     fn act_list_tabs(&self, target: Target<'_>) -> Result<Value, String> {
-        let session_only = Target { tab: None, session: target.session };
+        let session_only = Target { tab: None, session: target.session, fast: target.fast };
         let data = self.call("tabs", with_target(json!({}), session_only), DEFAULT_TIMEOUT_MS)?;
         let raw_list = data.as_array().cloned().unwrap_or_default();
         let list: Vec<Value> = raw_list
@@ -1169,7 +1170,7 @@ impl PilotBrowser {
             .ok_or_else(|| "缺少参数 tab".to_string())?;
         let data = self.call(
             "tab_switch",
-            with_target(json!({ "tabId": id }), Target { tab: None, session: target.session }),
+            with_target(json!({ "tabId": id }), Target { tab: None, session: target.session, fast: target.fast }),
             DEFAULT_TIMEOUT_MS,
         )?;
         Ok(json!({
@@ -1187,7 +1188,7 @@ impl PilotBrowser {
             .and_then(Value::as_i64)
             .or(target.tab)
             .unwrap_or(0);
-        let session_only = Target { tab: None, session: target.session };
+        let session_only = Target { tab: None, session: target.session, fast: target.fast };
         let remaining = self
             .call("tabs", with_target(json!({}), session_only), DEFAULT_TIMEOUT_MS)
             .ok()
@@ -1232,6 +1233,7 @@ impl PilotBrowser {
 struct Target<'a> {
     tab: Option<i64>,
     session: Option<&'a str>,
+    fast: bool,
 }
 
 impl BrowserApi for PilotBrowser {
@@ -1263,6 +1265,9 @@ fn with_target(mut params: Value, target: Target<'_>) -> Value {
         }
         if let Some(s) = target.session {
             obj.insert("session".to_string(), json!(s));
+        }
+        if target.fast {
+            obj.insert("fast".to_string(), json!(true));
         }
     }
     params
