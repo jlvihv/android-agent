@@ -389,6 +389,8 @@ export type Message = {
    * 几十个只增不减的 part（每条还带着整份 `session` 累计）。
    */
   warnings?: string[];
+  /** 临时重试提示（`transient: true` 的 `data-warning`）：重试成功出内容或本步/本回合结束时自动清除，且不堆叠。 */
+  retryWarning?: string;
   /**
    * 这条消息说完了没有。**两个用途别混**：
    *   - 助手消息：还在流式（`false`）还是结束了（`true`）
@@ -418,9 +420,11 @@ export function applyChunk(msg: Message, c: UiChunk): void {
 
   switch (c.type) {
     case "text-start":
+      msg.retryWarning = undefined;
       if (!findText(c.id)) msg.parts.push({ type: "text", id: c.id, text: "" });
       break;
     case "text-delta": {
+      msg.retryWarning = undefined;
       let p = findText(c.id);
       if (!p) {
         p = { type: "text", id: c.id, text: "" };
@@ -433,10 +437,12 @@ export function applyChunk(msg: Message, c: UiChunk): void {
       break;
 
     case "reasoning-start":
+      msg.retryWarning = undefined;
       if (!findReasoning(c.id))
         msg.parts.push({ type: "reasoning", id: c.id, text: "" });
       break;
     case "reasoning-delta": {
+      msg.retryWarning = undefined;
       let p = findReasoning(c.id);
       if (!p) {
         p = { type: "reasoning", id: c.id, text: "" };
@@ -449,6 +455,7 @@ export function applyChunk(msg: Message, c: UiChunk): void {
       break;
 
     case "tool-input-start":
+      msg.retryWarning = undefined;
       if (!findTool(c.toolCallId)) {
         msg.parts.push({
           type: "tool",
@@ -466,6 +473,7 @@ export function applyChunk(msg: Message, c: UiChunk): void {
       break;
     }
     case "tool-input-available": {
+      msg.retryWarning = undefined;
       let p = findTool(c.toolCallId);
       if (!p) {
         p = {
@@ -495,19 +503,24 @@ export function applyChunk(msg: Message, c: UiChunk): void {
     }
     // 步边界只影响服务端记账（一次 LLM 调用算一步），界面不画它 ——
     // 以前这里还维护 `msg.steps`，全项目没有一处读，删了。
-    case "start-step":
     case "finish-step":
+      msg.retryWarning = undefined;
+      break;
+    case "start-step":
     case "start":
     case "reset-step":
       break;
 
     case "error":
+      msg.retryWarning = undefined;
       msg.parts.push({ type: "error", text: c.errorText });
       break;
     case "abort":
+      msg.retryWarning = undefined;
       msg.done = true;
       break;
     case "finish":
+      msg.retryWarning = undefined;
       msg.done = true;
       break;
 
@@ -515,8 +528,18 @@ export function applyChunk(msg: Message, c: UiChunk): void {
       // `data-*` 是**事件**，不是消息内容 —— 不进 `parts`（理由见 `Message.warnings`）。
       // 消费方（`Live#onData`）通过 `consume` 的 `onChunk` 自己收。
       if (c.type === "data-warning") {
-        const w = (c.data as { message?: string }).message;
-        if (w) (msg.warnings ??= []).push(w);
+        const data = c.data as { message?: string; transient?: boolean };
+        const w = data.message;
+        if (w) {
+          const isRetry =
+            data.transient === true ||
+            /秒后(重试|接着跑)（第 \d+\/\d+ 次）$/.test(w);
+          if (isRetry) {
+            msg.retryWarning = w;
+          } else {
+            (msg.warnings ??= []).push(w);
+          }
+        }
       }
       break;
     }

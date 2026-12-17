@@ -3104,7 +3104,8 @@ async fn backoff(
                     "{what}（{short}），{secs} 秒后{then}（第 {}/{} 次）",
                     attempt + 1,
                     RETRY_DELAYS.len()
-                )
+                ),
+                "transient": true,
             }),
         ),
     )

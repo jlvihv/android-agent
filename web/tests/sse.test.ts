@@ -207,4 +207,33 @@ describe("data-* 不是消息内容", () => {
     expect(out.parts.map((p) => p.type)).toEqual(["text", "text"]);
     expect(out.warnings).toEqual(["输出被截断"]);
   });
+
+  test("临时重试告警不堆叠，且在重试成功或结束后自动清除", () => {
+    const msg = m();
+    applyChunk(msg, {
+      type: "data-warning",
+      data: { message: "请求出错（502），2 秒后重试（第 1/3 次）", transient: true },
+    } as UiChunk);
+    expect(msg.retryWarning).toBe("请求出错（502），2 秒后重试（第 1/3 次）");
+    expect(msg.warnings).toBeUndefined();
+
+    // 第二次重试覆盖旧的，不堆叠
+    applyChunk(msg, {
+      type: "data-warning",
+      data: { message: "请求出错（502），5 秒后重试（第 2/3 次）", transient: true },
+    } as UiChunk);
+    expect(msg.retryWarning).toBe("请求出错（502），5 秒后重试（第 2/3 次）");
+
+    // 重试成功开始出内容 → 立即清空
+    applyChunk(msg, { type: "text-delta", id: "t1", delta: "好了" } as UiChunk);
+    expect(msg.retryWarning).toBeUndefined();
+
+    // 持久性警告（非 transient）不受影响
+    applyChunk(msg, {
+      type: "data-warning",
+      data: { message: "输出达到长度上限被截断" },
+    } as UiChunk);
+    applyChunk(msg, { type: "finish" } as UiChunk);
+    expect(msg.warnings).toEqual(["输出达到长度上限被截断"]);
+  });
 });

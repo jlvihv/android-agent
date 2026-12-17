@@ -922,6 +922,9 @@
           {#each msg.warnings ?? [] as w, i (i)}
             <p class="text-code text-warn">⚠️ {w}</p>
           {/each}
+          {#if msg.retryWarning}
+            <p class="text-code text-warn">⚠️ {msg.retryWarning}</p>
+          {/if}
         </div>
       {/if}
     {/each}
