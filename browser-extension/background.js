@@ -567,10 +567,50 @@ async function dispatchAction(action, params) {
 
     case "screenshot": {
       const tab = await resolveTargetTab(params.tabId, session);
-      if (!tab.active) {
-        await chrome.tabs.update(tab.id, { active: true });
+      try {
+        const win = await chrome.windows.get(tab.windowId);
+        if (win && win.state === "minimized") {
+          throw new Error("目标 Chrome 窗口已最小化，无法截图（请还原窗口后再试）");
+        }
+      } catch (e) {
+        if (String(e?.message || "").includes("最小化")) throw e;
       }
-      const rawUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+
+      let prevActiveId = null;
+      if (!tab.active) {
+        try {
+          const [cur] = await chrome.tabs.query({ windowId: tab.windowId, active: true });
+          if (cur && cur.id && cur.id !== tab.id) prevActiveId = cur.id;
+        } catch {
+          // ignore
+        }
+        await chrome.tabs.update(tab.id, { active: true });
+        // 等 GPU 合成器完成后台标签的首帧绘制，避免立刻 readback 失败
+        await new Promise((r) => setTimeout(r, 250));
+      }
+
+      let rawUrl;
+      const retryDelays = [250, 500];
+      try {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            rawUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+            break;
+          } catch (err) {
+            const msg = err?.message || String(err);
+            const transient = /image readback failed|MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|cannot be edited right now/i.test(msg);
+            if (!transient || attempt >= retryDelays.length) {
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+          }
+        }
+      } finally {
+        if (prevActiveId !== null) {
+          await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
+        }
+      }
+
       const processed = await compressDataUrl(rawUrl, params.quality);
       addLog("success", "screenshot", `${stag}截取标签 [${tab.id}]`);
       return {
