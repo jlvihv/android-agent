@@ -1946,9 +1946,10 @@ async fn turn_once(
         };
         if let Some(workdir) = need_ctx {
             let sb = core.state.linux();
+            let db = core.state.db();
             let sid_owned = sid.to_string();
             tokio::task::spawn_blocking(move || {
-                build_session_context(sb.as_deref(), &sid_owned, workdir.as_deref())
+                build_session_context(sb.as_deref(), db.as_deref(), &sid_owned, workdir.as_deref())
             })
             .await
             .ok()
@@ -3446,9 +3447,10 @@ fn can_run_parallel(calls: &[RecordedToolCall]) -> bool {
     true
 }
 
-/// 新会话首轮冻结注入的环境快照：当前目录、本地日期、以及项目说明文件（AGENTS.md / CLAUDE.md）。
+/// 新会话首轮冻结注入的环境快照：当前目录、本地日期、跨会话记忆摘要，以及项目说明文件（AGENTS.md / CLAUDE.md）。
 fn build_session_context(
     sb: Option<&linux::LinuxSandbox>,
+    db: Option<&crate::db::Db>,
     sid: &str,
     workdir: Option<&str>,
 ) -> Option<String> {
@@ -3465,6 +3467,11 @@ fn build_session_context(
     } else {
         None
     };
+    if let Some(db) = db {
+        if let Some(mem) = crate::memory::render_session_context(db) {
+            let _ = writeln!(out, "\n{mem}");
+        }
+    }
     if let Some(dir) = host_dir {
         if let Some((path, body)) = discover_project_instructions(&dir) {
             let _ = write!(out, "\n项目说明（{}）：\n{body}", path.display());

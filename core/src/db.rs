@@ -187,6 +187,18 @@ CREATE TABLE IF NOT EXISTS schedules (
   run_count     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_schedules_next ON schedules(enabled, next_run_ms);
+
+-- 跨会话、跨设备全局记忆（单条 <= 140 字，按主题限额；软删除留墓碑供多端 LWW 同步）
+CREATE TABLE IF NOT EXISTS memories (
+  id         TEXT PRIMARY KEY,
+  topic      TEXT NOT NULL,
+  content    TEXT NOT NULL,
+  pinned     INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  deleted_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_memories_topic ON memories(topic, updated_at DESC);
 ";
 
 /// 当前在用的 LLM（`llm` 表那一行）。
@@ -235,6 +247,20 @@ pub struct UsageRow {
     pub reasoning: Option<u32>,
     pub finish: Option<String>,
     pub ms: u64,
+}
+
+/// `memories` 表的一行（跨会话、跨设备全局记忆）。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryRow {
+    pub id: String,
+    pub topic: String,
+    pub content: String,
+    #[serde(default)]
+    pub pinned: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub deleted_at: Option<u64>,
 }
 
 /// `schedules` 表的一行（定时任务定义与执行状态）。
@@ -1360,6 +1386,120 @@ impl Db {
         self.with(|c| {
             let n = c.execute("DELETE FROM schedules WHERE id = ?1", params![id])?;
             Ok(n > 0)
+        })
+    }
+
+    /// 列出记忆行（`include_deleted = false` 只返回未删除的有效记忆）。
+    pub fn list_memories(&self, include_deleted: bool) -> Result<Vec<MemoryRow>> {
+        self.with(|c| {
+            let sql = if include_deleted {
+                "SELECT id, topic, content, pinned, created_at, updated_at, deleted_at
+                 FROM memories
+                 ORDER BY pinned DESC, updated_at DESC, id ASC"
+            } else {
+                "SELECT id, topic, content, pinned, created_at, updated_at, deleted_at
+                 FROM memories
+                 WHERE deleted_at IS NULL
+                 ORDER BY pinned DESC, updated_at DESC, id ASC"
+            };
+            let mut stmt = c.prepare(sql)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(MemoryRow {
+                        id: r.get(0)?,
+                        topic: r.get(1)?,
+                        content: r.get(2)?,
+                        pinned: r.get::<_, i64>(3)? != 0,
+                        created_at: r.get::<_, i64>(4)?.max(0) as u64,
+                        updated_at: r.get::<_, i64>(5)?.max(0) as u64,
+                        deleted_at: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// 写入或覆盖单条记忆（按 `id` 主键）。
+    pub fn upsert_memory(&self, row: &MemoryRow) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO memories (id, topic, content, pinned, created_at, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                   topic = excluded.topic,
+                   content = excluded.content,
+                   pinned = excluded.pinned,
+                   created_at = MIN(memories.created_at, excluded.created_at),
+                   updated_at = excluded.updated_at,
+                   deleted_at = excluded.deleted_at",
+                params![
+                    row.id,
+                    row.topic,
+                    row.content,
+                    i64::from(row.pinned),
+                    row.created_at as i64,
+                    row.updated_at as i64,
+                    row.deleted_at.map(|v| v as i64),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 按 LWW（`updated_at` 谁新谁赢；同时刻删除墓碑优先）合并远端同步来的记忆，返回本端采纳的条数。
+    pub fn merge_memories(&self, incoming: &[MemoryRow]) -> Result<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut applied = 0usize;
+            for row in incoming {
+                if row.id.trim().is_empty() || row.topic.trim().is_empty() {
+                    continue;
+                }
+                let existing: Option<(i64, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT updated_at, deleted_at FROM memories WHERE id = ?1",
+                        params![row.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                let should_apply = match existing {
+                    None => true,
+                    Some((cur_upd, cur_del)) => {
+                        let inc_upd = row.updated_at as i64;
+                        inc_upd > cur_upd
+                            || (inc_upd == cur_upd && row.deleted_at.is_some() && cur_del.is_none())
+                    }
+                };
+                if should_apply {
+                    tx.execute(
+                        "INSERT INTO memories (id, topic, content, pinned, created_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(id) DO UPDATE SET
+                           topic = excluded.topic,
+                           content = excluded.content,
+                           pinned = excluded.pinned,
+                           created_at = MIN(memories.created_at, excluded.created_at),
+                           updated_at = excluded.updated_at,
+                           deleted_at = excluded.deleted_at",
+                        params![
+                            row.id,
+                            row.topic,
+                            row.content,
+                            i64::from(row.pinned),
+                            row.created_at as i64,
+                            row.updated_at as i64,
+                            row.deleted_at.map(|v| v as i64),
+                        ],
+                    )?;
+                    applied += 1;
+                }
+            }
+            tx.commit()?;
+            Ok(applied)
         })
     }
 

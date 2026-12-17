@@ -266,6 +266,13 @@ fn subcommands() -> Vec<Sub> {
             SCHEDULE_BODY,
         ),
         sub(
+            "memory",
+            ALL,
+            "`agent memory <list|search|save|update|del|pin|sync>`（跨会话、跨设备全局记忆；单条 ≤140 字、按主题限额）",
+            MEMORY_HELP,
+            MEMORY_BODY,
+        ),
+        sub(
             "debug",
             ALL,
             "",
@@ -765,6 +772,16 @@ const SCHEDULE_HELP: &str = "  agent schedule list                 查看全部�
 const SCHEDULE_BODY: &str = r#"    shift || true
     _body="{\"argv\":$(json_args "$@"),\"session\":\"$(esc "${AGENT_SESSION_ID:-}")\"}"
     say "$(post /api/schedule "$_body")""#;
+
+const MEMORY_HELP: &str = "  agent memory list [主题]                      查看跨会话记忆与各主题配额\n\
+  agent memory search <关键词…> [--topic 主题]  按关键词检索记忆\n\
+  agent memory save <主题> <内容> [--pin]       保存全局记忆（≤140 字；满额先 update 合并或 del）\n\
+  agent memory update <ID> <新内容> [--topic 主题] [--pin|--unpin]  修改/合并已有记忆\n\
+  agent memory del <ID> | pin <ID> | unpin <ID> | topics | sync";
+
+const MEMORY_BODY: &str = r#"    shift || true
+    _body="{\"argv\":$(json_args "$@")}"
+    say "$(post /api/memory/cli "$_body")""#;
 
 const DEBUG_BODY: &str = r#"    case "${2:-}" in
       state)    get /api/debug/state | fmt ;;

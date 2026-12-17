@@ -73,6 +73,15 @@ pub struct Panel {
     pub online: Option<bool>,
 }
 
+/// 一次跨端记忆双向同步的结果摘要。
+#[derive(Clone, Debug)]
+pub struct MemorySyncSummary {
+    pub peer_name: String,
+    pub local_applied: usize,
+    pub peer_applied: usize,
+    pub active_total: usize,
+}
+
 /// 一条连上的隧道：地址由 `Conn` 的两个方法拼（壳和页面拿的不一样，见它们自己的说明）。
 pub struct Conn {
     pub id: String,
@@ -799,7 +808,66 @@ impl Machines {
         if let Some(m) = changed {
             self.save(&m);
         }
+        // 连上已配对机器时顺手做一次跨端记忆双向同步（失败静默跳过，不影响连接）
+        if let Err(e) = sync_memories_over_tunnel(&client, &base, &cookie, &self.db).await {
+            tracing::debug!("连接 {id} 后同步记忆跳过：{e:#}");
+        }
     }
+
+    /// 立即与当前经隧道连接的那台已配对设备做一次记忆双向同步。
+    /// 未连接其他设备时返回 `Ok(None)`。
+    pub async fn sync_memories_now(&self) -> anyhow::Result<Option<MemorySyncSummary>> {
+        let target = self.current.lock().ok().and_then(|g| {
+            g.as_ref().map(|c| {
+                (
+                    c.conn.name.clone(),
+                    c.conn.port,
+                    c.conn.token.clone(),
+                )
+            })
+        });
+        let Some((peer_name, port, token)) = target else {
+            return Ok(None);
+        };
+        crate::llm::install_crypto_provider();
+        let client = reqwest::ClientBuilder::new()
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        let base = format!("http://127.0.0.1:{port}");
+        let cookie = format!("agent_token={token}");
+        let (local_applied, peer_applied, active_total) =
+            sync_memories_over_tunnel(&client, &base, &cookie, &self.db).await?;
+        Ok(Some(MemorySyncSummary {
+            peer_name,
+            local_applied,
+            peer_applied,
+            active_total,
+        }))
+    }
+}
+
+async fn sync_memories_over_tunnel(
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+    db: &Db,
+) -> anyhow::Result<(usize, usize, usize)> {
+    let req = crate::memory::SyncRequest {
+        memories: crate::memory::export_for_sync(db)?,
+    };
+    let r = client
+        .post(format!("{base}/api/memory/sync"))
+        .header("cookie", cookie)
+        .json(&req)
+        .send()
+        .await?;
+    if !r.status().is_success() {
+        anyhow::bail!("对端记忆同步返回 {}", r.status());
+    }
+    let resp: crate::memory::SyncResponse = r.json().await?;
+    let local_applied = db.merge_memories(&resp.memories)?;
+    let active_total = db.list_memories(false)?.len();
+    Ok((local_applied, resp.applied, active_total))
 }
 
 // ---------------------------------------------------------------------------

@@ -41,6 +41,8 @@ pub(crate) mod machines;
 pub(crate) mod mcp;
 /// 这个进程占了多少内存（`/api/debug/state` 的 `memory`）。每个平台都问得出来。
 pub(crate) mod mem;
+/// 跨会话、跨设备全局记忆（140 字上限 + 主题配额 + LWW 多端同步）。
+pub(crate) mod memory;
 pub(crate) mod models;
 pub(crate) mod notify;
 pub(crate) mod openai;

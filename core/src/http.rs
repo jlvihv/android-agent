@@ -39,6 +39,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/schedules/{id}/toggle", post(toggle_schedule))
         .route("/api/schedules/{id}/run", post(run_schedule_now))
         .route("/api/schedule", post(schedule_cli))
+        .route("/api/memories", get(list_memories))
+        .route("/api/memory/cli", post(memory_cli))
+        .route("/api/memory/sync", post(sync_memories))
         .route("/api/command", post(post_command))
         .route("/api/linux", post(bash_run))
         .route("/api/procs", get(list_procs))
@@ -763,6 +766,45 @@ async fn schedule_cli(
     match crate::schedule::cli_run(Core::from(st), body.argv, body.session).await {
         Ok(out) => (StatusCode::OK, out).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, format!("错误：{e}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct MemoryCliBody {
+    #[serde(default)]
+    argv: Vec<String>,
+}
+
+async fn list_memories(State(st): State<Arc<AppState>>) -> Response {
+    let Some(db) = st.db() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "未启用本地数据库").into_response();
+    };
+    match crate::memory::list_json(&db) {
+        Ok(data) => Json(data).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    }
+}
+
+async fn memory_cli(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<MemoryCliBody>,
+) -> Response {
+    match crate::memory::cli_run(st, body.argv).await {
+        Ok(out) => (StatusCode::OK, out).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("错误：{e}")).into_response(),
+    }
+}
+
+async fn sync_memories(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<crate::memory::SyncRequest>,
+) -> Response {
+    let Some(db) = st.db() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "未启用本地数据库").into_response();
+    };
+    match crate::memory::handle_sync(&db, req) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
     }
 }
 
