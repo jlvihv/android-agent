@@ -25,6 +25,8 @@ use std::borrow::Cow;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+#[cfg(debug_assertions)]
+use rust_embed as _;
 #[cfg(not(debug_assertions))]
 use rust_embed::RustEmbed;
 
