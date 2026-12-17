@@ -93,7 +93,7 @@ const HOST: Phrasing = Phrasing {
     // 不说这句它会以为只能链 /workspace 里的，先把截图拷进来再给链接
     link_example: "~/.agents/tmp/报告/index.html",
     link_bullet: "",
-    bash_where: "跑 bash 命令（cwd=启动时的目录，`pwd` 就是它；每次新进程，shell 状态不持久）。",
+    bash_where: "跑 bash 命令（cwd 为当前会话的工作目录，`pwd` 就是它；每次新进程，shell 状态不持久）。",
     bash_env: "优先用已预装的 curl/git/gh/jq/rg/fd 等高性能工具，效率更高。",
 };
 

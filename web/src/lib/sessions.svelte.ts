@@ -28,6 +28,8 @@ export type Session = {
   count: number;
   /** 这条会话此刻有没有回合在跑（那个闪烁的小圆点） */
   busy?: boolean;
+  /** 本会话的工作目录（仅桌面原生模式有效） */
+  workdir?: string | null;
 };
 
 /** 刚落地那份的安静窗口：窗口内再来要就直接复用它 */

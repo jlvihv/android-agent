@@ -229,6 +229,9 @@ pub struct ChatSession {
     pub messages: Vec<ChatMessage>,
     /// 给 provider 做 prompt cache 路由用的稳定会话 ID
     pub provider_session: String,
+    /// 本会话的工作目录（仅桌面原生模式有效；`None` 时落回全局默认工作目录）。
+    #[serde(default)]
+    pub workdir: Option<String>,
     /// 消息**不在内存里**时的摘要；`None` = 消息都在 `messages` 里。
     ///
     /// 不活跃的会话只留元数据（几十个会话、每个带一堆几十 KB 的 bash 输出，
@@ -275,6 +278,7 @@ impl ChatSession {
             updated_at: now,
             messages: Vec::new(),
             provider_session: new_provider_session(),
+            workdir: None,
             stub: None,
             loaded_at: None,
             epoch: 0,
@@ -311,6 +315,30 @@ impl ChatSession {
         // 历史清空了，前缀完全变了：继续用旧 id 就是「同 session 不同前缀」，
         // 只会让 provider 白跑一次冷启动。
         self.rotate_provider_session();
+    }
+
+    /// 设置本会话的工作目录（桌面原生模式）。
+    ///
+    /// 返回是否发生了目录变更并向历史末尾追加了提示消息：
+    /// - 与当前生效目录相同时不重复追加；
+    /// - 空会话（尚无消息）只记录 `workdir`，不追加系统消息，避免空会话被当成
+    ///   `has_content() == true` 入列表或落盘；
+    /// - 已有对话时只向末尾追加一条 `ChatMessage::System`，不改 system prompt，
+    ///   保持前缀缓存不被破坏（界面视图会跳过 `ChatMessage::System`）。
+    pub fn set_workdir(&mut self, dir: String, default_dir: Option<&str>) -> bool {
+        let prev = self.workdir.as_deref().or(default_dir);
+        let changed = prev != Some(dir.as_str());
+        self.workdir = Some(dir.clone());
+        if changed {
+            self.updated_at = now_ms();
+            if !self.messages.is_empty() {
+                self.messages.push(ChatMessage::System(format!(
+                    "工作目录已切换到：{dir}（后续 bash 的 cwd 以及 read/edit 的相对路径均以此目录为基准）。"
+                )));
+                return true;
+            }
+        }
+        false
     }
 
     /// 有内容吗？空会话（建了、没说过话）不入列表、不落盘。
@@ -639,6 +667,7 @@ impl SessionStore {
                     "title": if s.title.is_empty() { "新对话" } else { &s.title },
                     "updatedAt": s.updated_at,
                     "count": s.user_count(),
+                    "workdir": s.workdir,
                 })
             })
             .collect();
@@ -3342,12 +3371,19 @@ async fn execute_tool(
     let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
 
     // 工具的 cwd 和 bash 走同一个函数（`LinuxSandbox::session_cwd`）：手机沙箱里是
-    // 这个会话自己的目录，电脑上（宿主模式）是 workspace 本身。两个门必须一致 ——
-    // 模型在 bash 里 `pwd` 看到哪，`read x.txt` 就得去哪找。
+    // 这个会话自己的目录，电脑上（宿主模式）是本会话的 workdir（未设则落回全局默认）。
+    // 两个门必须一致 —— 模型在 bash 里 `pwd` 看到哪，`read x.txt` 就得去哪找。
     let cwd = core.state.linux().map_or_else(
         || linux::WORKSPACE.to_string(),
         |sb| sb.session_cwd(Some(sid)),
     );
+    let workdir: Option<std::path::PathBuf> = {
+        let store = core.state.chat.read().await;
+        store
+            .get(sid)
+            .and_then(|s| s.workdir.as_deref())
+            .map(std::path::PathBuf::from)
+    };
 
     // read / bash / edit 都不走设备（`DeviceApi`）：read 和 edit 直接
     // 读写 rootfs 里的文件，bash 起 proot 子进程。
@@ -3364,7 +3400,10 @@ async fn execute_tool(
         };
         let numbered = parse_numbered(&args);
 
-        return match core.read_any(path, offset, limit, numbered).await {
+        return match core
+            .read_any_in(path, offset, limit, numbered, workdir.as_deref())
+            .await
+        {
             // 续读提示（还有几行、用 offset= 几继续）已经在正文末尾了
             Ok(linux::ReadResult::Text(view)) => ToolOutcome::text(view.content),
             Ok(linux::ReadResult::Image(img)) => read_image_outcome(core, path, img).await,
@@ -3388,12 +3427,17 @@ async fn execute_tool(
             Some((tx, id)) => {
                 let (btx, brx) = mpsc::unbounded_channel();
                 let pump = tokio::spawn(pump_live_output(brx, tx.clone(), id.to_string()));
-                let r = core.run_linux_live(script, timeout, btx, Some(sid)).await;
+                let r = core
+                    .run_linux_live_in(script, timeout, btx, Some(sid), workdir.as_deref())
+                    .await;
                 // 等最后一批推完，再发最终结果，保证顺序
                 let _ = pump.await;
                 r
             }
-            None => core.run_linux(script, timeout, Some(sid)).await,
+            None => {
+                core.run_linux_in(script, timeout, Some(sid), workdir.as_deref())
+                    .await
+            }
         };
         return match res {
             Ok(r) => {
@@ -3422,7 +3466,7 @@ async fn execute_tool(
             Err(e) => return ToolOutcome::error(format!("{e:#}")),
         };
         if let EditMode::Create(content) = mode {
-            return match core.create_file(path, content).await {
+            return match core.create_file_in(path, content, workdir.as_deref()).await {
                 Ok(c) => ToolOutcome::text(format!(
                     "已创建 {path}（{} 行 / {} 字节）",
                     c.lines, c.bytes
@@ -3437,7 +3481,7 @@ async fn execute_tool(
         };
 
         // 模型看到的就是 diff（`@@` 里有行号，改了几处它自己知道）
-        return match core.edit_file(path, &edits).await {
+        return match core.edit_file_in(path, &edits, workdir.as_deref()).await {
             Ok(out) => ToolOutcome::text(out.patch),
             Err(e) => ToolOutcome::error(format!("{e:#}")),
         };
@@ -4411,5 +4455,46 @@ mod bench_search {
         // replace_from 都是 0 时两边应该是一样的形状
         assert_eq!(patch.replace_from, 0);
         assert_eq!(patch.messages[1]["parts"], head[1]["parts"]);
+    }
+
+    #[test]
+    fn set_workdir_appends_system_notice_without_duplicating_or_dirtying_empty() {
+        let mut sess = ChatSession::new();
+        // 空会话：记录 workdir，但不追加系统消息，不让空会话变成 has_content() == true
+        assert!(!sess.set_workdir("/tmp/a".into(), Some("/tmp/default")));
+        assert_eq!(sess.workdir.as_deref(), Some("/tmp/a"));
+        assert!(!sess.has_content());
+
+        // 已有消息后切换目录：只向末尾追加一条 System，不改前面的消息
+        sess.messages.push(ChatMessage::System("sys".into()));
+        sess.messages.push(ChatMessage::User {
+            text: "hi".into(),
+            attachments: vec![],
+        });
+        let prefix_before = serde_json::to_value(&sess.messages).unwrap();
+
+        // 设成同目录：不重复追加
+        assert!(!sess.set_workdir("/tmp/a".into(), Some("/tmp/default")));
+        assert_eq!(sess.messages.len(), 2);
+
+        // 切到新目录：在末尾追加一条 System
+        assert!(sess.set_workdir("/tmp/b".into(), Some("/tmp/default")));
+        assert_eq!(sess.messages.len(), 3);
+        assert_eq!(
+            serde_json::to_value(&sess.messages[..2]).unwrap(),
+            prefix_before
+        );
+        match &sess.messages[2] {
+            ChatMessage::System(s) => assert!(s.contains("/tmp/b")),
+            other => panic!("期望追加 System 消息，实际为 {other:?}"),
+        }
+
+        // 再次设成 /tmp/b：不重复追加
+        assert!(!sess.set_workdir("/tmp/b".into(), Some("/tmp/default")));
+        assert_eq!(sess.messages.len(), 3);
+
+        // 界面视图跳过 System 消息，只露出那条 User
+        let view = session_view_range_clipped(&sess, 0, sess.messages.len(), PART_PREVIEW_CHARS);
+        assert_eq!(view.len(), 1);
     }
 }

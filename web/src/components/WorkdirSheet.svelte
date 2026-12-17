@@ -24,7 +24,19 @@
     error?: string;
   }
 
-  let { onclose }: { onclose: () => void } = $props();
+  let {
+    onclose,
+    current,
+    sessionId = "",
+    onselect,
+  }: {
+    onclose: () => void;
+    current?: string | null;
+    sessionId?: string;
+    onselect?: (path: string) => void;
+  } = $props();
+
+  const activeWorkdir = $derived(current ?? store.workdir);
 
   let sheet: ReturnType<typeof Sheet> | undefined = $state();
   let browsing = $state("");
@@ -81,22 +93,36 @@
     saving = true;
     error = "";
     try {
-      const r = await fetch("/api/workdir", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ path: trimmed }),
-      });
-      const data = (await r.json().catch(() => null)) as {
-        ok?: boolean;
-        current?: string;
-        home?: string | null;
-        error?: string;
-      } | null;
-      if (!r.ok || !data?.current) {
+      if (sessionId) {
+        const r = await fetch("/api/workdir", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ path: trimmed, session: sessionId }),
+        });
+        const data = (await r.json().catch(() => null)) as {
+          ok?: boolean;
+          current?: string;
+          home?: string | null;
+          error?: string;
+        } | null;
+        if (!r.ok || !data?.current) {
+          error = data?.error || `切换失败（HTTP ${r.status}）`;
+          return;
+        }
+        onselect?.(data.current);
+        sheet?.dismiss();
+        return;
+      }
+
+      // 尚未落库的草稿会话：先通过目录列表接口校验并规范化路径，再暂存到当前草稿。
+      const qs = new URLSearchParams({ path: trimmed });
+      const r = await fetch(`/api/workdir/list?${qs.toString()}`);
+      const data = (await r.json().catch(() => null)) as ListResponse | null;
+      if (!r.ok || !data?.path) {
         error = data?.error || `切换失败（HTTP ${r.status}）`;
         return;
       }
-      store.setWorkdir(data.current, data.home);
+      onselect?.(data.path);
       sheet?.dismiss();
     } catch (e) {
       error = e instanceof Error ? e.message : "切换失败";
@@ -114,7 +140,7 @@
 
   function toggleHidden() {
     showHidden = !showHidden;
-    void browse(browsing || store.workdir || undefined);
+    void browse(browsing || activeWorkdir || undefined);
   }
 
   function goHome() {
@@ -132,12 +158,12 @@
   }
 
   const isCurrentActive = $derived(
-    Boolean(browsing && store.workdir && browsing === store.workdir),
+    Boolean(browsing && activeWorkdir && browsing === activeWorkdir),
   );
 
   $effect(() =>
     untrack(() => {
-      void browse(store.workdir ?? undefined);
+      void browse(activeWorkdir ?? undefined);
     }),
   );
 </script>
@@ -219,7 +245,7 @@
         <p class="px-3.5 py-6 text-center text-code text-faint">没有子目录</p>
       {:else}
         {#each dirs as dir (dir.path)}
-          {@const active = store.workdir === dir.path}
+          {@const active = activeWorkdir === dir.path}
           <button
             type="button"
             onclick={() => void browse(dir.path)}

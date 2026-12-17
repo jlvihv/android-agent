@@ -1766,13 +1766,19 @@ impl LinuxSandbox {
         }
     }
 
-    /// 切换工作目录（只支持桌面原生模式）。
-    pub fn set_workspace(&self, dir: PathBuf) -> anyhow::Result<PathBuf> {
-        let Mode::Native { workspace } = &self.mode else {
-            anyhow::bail!("只有桌面原生模式支持切换工作目录");
-        };
+    /// 校验并规范化桌面工作目录（只支持桌面原生模式，不改全局状态）。
+    pub fn validate_workspace(&self, dir: PathBuf) -> anyhow::Result<PathBuf> {
+        anyhow::ensure!(self.is_native(), "只有桌面原生模式支持切换工作目录");
         anyhow::ensure!(dir.is_dir(), "目录不存在或不是目录: {}", dir.display());
-        let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+        Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
+    }
+
+    /// 切换全局默认工作目录（只支持桌面原生模式）。
+    pub fn set_workspace(&self, dir: PathBuf) -> anyhow::Result<PathBuf> {
+        let canon = self.validate_workspace(dir)?;
+        let Mode::Native { workspace } = &self.mode else {
+            unreachable!()
+        };
         {
             let mut g = workspace
                 .write()
@@ -2152,7 +2158,19 @@ impl LinuxSandbox {
         timeout: Duration,
         session: Option<&str>,
     ) -> anyhow::Result<ExecResult> {
-        self.run_live(script, timeout, None, session).await
+        self.run_in(script, timeout, session, None).await
+    }
+
+    /// 同 `run`，但在桌面原生模式下可用 `workdir` 覆盖本次命令的工作目录。
+    pub async fn run_in(
+        &self,
+        script: &str,
+        timeout: Duration,
+        session: Option<&str>,
+        workdir: Option<&Path>,
+    ) -> anyhow::Result<ExecResult> {
+        self.run_live_in(script, timeout, None, session, workdir)
+            .await
     }
 
     /// 同 `run`，但把输出**边跑边**交给 `live`（stdout/stderr 按到达顺序混在一起）。
@@ -2164,6 +2182,18 @@ impl LinuxSandbox {
         live: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
         session: Option<&str>,
     ) -> anyhow::Result<ExecResult> {
+        self.run_live_in(script, timeout, live, session, None).await
+    }
+
+    /// 同 `run_live`，但在桌面原生模式下可用 `workdir` 覆盖本次命令的工作目录。
+    pub async fn run_live_in(
+        &self,
+        script: &str,
+        timeout: Duration,
+        live: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        session: Option<&str>,
+        workdir: Option<&Path>,
+    ) -> anyhow::Result<ExecResult> {
         anyhow::ensure!(
             !self.maintenance.load(Ordering::Relaxed),
             "沙箱正在升级 Alpine（设置 → Linux 沙箱），这期间不能跑命令；几分钟后再试"
@@ -2171,7 +2201,7 @@ impl LinuxSandbox {
         if self.use_resident.load(Ordering::Relaxed) {
             if let Some(r) = self.resident().await {
                 match self
-                    .exec_resident(&r, script, timeout, live.clone(), session)
+                    .exec_resident(&r, script, timeout, live.clone(), session, workdir)
                     .await
                 {
                     Ok(res) => return Ok(res),
@@ -2187,7 +2217,7 @@ impl LinuxSandbox {
                 }
             }
         }
-        self.exec(script, timeout, live, session).await
+        self.exec(script, timeout, live, session, workdir).await
     }
 
     /// 进入 / 退出维护状态（见 `maintenance` 字段）。
@@ -2220,7 +2250,7 @@ impl LinuxSandbox {
         live: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     ) -> anyhow::Result<ExecResult> {
         // 维护（换 rootfs）期间不碰常驻 shell：每条命令一个新 proot，拿到的是当下的 rootfs
-        self.exec(script, timeout, live, None).await
+        self.exec(script, timeout, live, None, None).await
     }
 
     /// 能用常驻 shell 吗：沙箱里要装过 bash（作业控制 `set -m` 是 bash 的）
@@ -2321,10 +2351,12 @@ impl LinuxSandbox {
 
     /// 一条命令自己的环境（常驻 shell 的作业里 `export`）：所在目录，以及核心的
     /// 端口 / 凭据（它们可能在常驻 shell 起来之后才定下来，所以每条命令现给）。
-    fn job_env(&self, cwd: &str) -> Vec<(String, String)> {
+    fn job_env(&self, cwd: &str, workdir: Option<&Path>) -> Vec<(String, String)> {
         let mut env = match &self.mode {
             Mode::Native { workspace } => {
-                let ws = native_workspace(workspace);
+                let ws = workdir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| native_workspace(workspace));
                 let mut e = self.host_env();
                 e.push(("AGENT_WORKDIR".into(), ws.display().to_string()));
                 e
@@ -2354,6 +2386,7 @@ impl LinuxSandbox {
         timeout: Duration,
         live: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
         session: Option<&str>,
+        workdir: Option<&Path>,
     ) -> anyhow::Result<ExecResult> {
         let started = Instant::now();
         let (exit_dir, exit_guest) = self.layout().exit;
@@ -2370,10 +2403,14 @@ impl LinuxSandbox {
         // 桌面下 `session_cwd` 给的是沙箱里的名字（`/workspace`）—— 老路是拿宿主上
         // 的真目录直接当子进程的 cwd，这里也得是真目录
         let cwd = match &self.mode {
-            Mode::Native { workspace } => native_workspace(workspace).display().to_string(),
+            Mode::Native { workspace } => workdir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| native_workspace(workspace))
+                .display()
+                .to_string(),
             Mode::Proot(_) => self.session_cwd(session),
         };
-        let mut env = self.job_env(&cwd);
+        let mut env = self.job_env(&cwd, workdir);
         env.push(("AGENT_RUN_ID".into(), id.clone()));
         if let Some(sid) = session {
             env.push(("AGENT_SESSION_ID".into(), sid.to_string()));
@@ -2474,12 +2511,13 @@ impl LinuxSandbox {
         timeout: Duration,
         live: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
         session: Option<&str>,
+        workdir: Option<&Path>,
     ) -> anyhow::Result<ExecResult> {
         let started = Instant::now();
         let (exit_dir, exit_guest) = self.layout().exit;
         let status = StatusFile::new(&exit_dir, &exit_guest);
 
-        // cwd：沙箱里是会话自己的目录，桌面是 workspace 本身（见 `session_cwd`）。
+        // cwd：沙箱里是会话自己的目录，桌面是会话 workdir 或全局默认 workspace。
         // 会话目录得**先建好** —— proot 的 `-w` 指向一个不存在的目录时会直接失败，
         // 而 `mkdir` 每次跑一遍也就是一次 stat（已经在了就什么都不做）。
         let host_cwd = session.and_then(|sid| self.session_host_dir(sid));
@@ -2495,8 +2533,10 @@ impl LinuxSandbox {
         cmd.args(args);
         match &self.mode {
             Mode::Native { workspace } => {
-                let ws = native_workspace(workspace);
-                // cwd 就是 workspace（桌面不分会话目录，见 `session_cwd`），
+                let ws = workdir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| native_workspace(workspace));
+                // cwd 是当前会话的 workdir（未设则落回全局默认 workspace），
                 // 环境是**宿主的**（见 `host_env`）
                 cmd.current_dir(&ws);
                 cmd.envs(self.host_env());
@@ -2785,7 +2825,12 @@ impl LinuxSandbox {
     /// 文件存在时再 `canonicalize` 一次，堵住符号链接逃逸 ——
     /// Alpine 里大量条目是指向绝对路径的符号链接。
     pub fn resolve_path(&self, guest: &str) -> anyhow::Result<PathBuf> {
-        self.resolve_path_kind(guest, false)
+        self.resolve_path_in(guest, None)
+    }
+
+    /// 同 `resolve_path`，但在桌面原生模式下可用 `workdir` 覆盖 `/workspace` 基准。
+    pub fn resolve_path_in(&self, guest: &str, workdir: Option<&Path>) -> anyhow::Result<PathBuf> {
+        self.resolve_path_kind(guest, false, workdir)
     }
 
     /// 目标还**不存在**（`edit` 的 create 模式）时的路径解析。
@@ -2793,10 +2838,24 @@ impl LinuxSandbox {
     /// `confine` 的真实路径检查靠 `canonicalize`，新文件查不了 —— 得往上找
     /// 最近一个存在的祖先（见 `confine_new`）。
     pub fn resolve_new_path(&self, guest: &str) -> anyhow::Result<PathBuf> {
-        self.resolve_path_kind(guest, true)
+        self.resolve_new_path_in(guest, None)
     }
 
-    fn resolve_path_kind(&self, guest: &str, for_new: bool) -> anyhow::Result<PathBuf> {
+    /// 同 `resolve_new_path`，但在桌面原生模式下可用 `workdir` 覆盖 `/workspace` 基准。
+    pub fn resolve_new_path_in(
+        &self,
+        guest: &str,
+        workdir: Option<&Path>,
+    ) -> anyhow::Result<PathBuf> {
+        self.resolve_path_kind(guest, true, workdir)
+    }
+
+    fn resolve_path_kind(
+        &self,
+        guest: &str,
+        for_new: bool,
+        workdir: Option<&Path>,
+    ) -> anyhow::Result<PathBuf> {
         anyhow::ensure!(!guest.trim().is_empty(), "路径为空");
 
         // 先在沙箱的视角里归一化，再决定落到哪个宿主目录
@@ -2830,7 +2889,14 @@ impl LinuxSandbox {
             Mode::Proot(cfg) => cfg.shared.as_deref(),
             Mode::Native { .. } => None,
         };
-        let ws = self.workspace();
+        let ws = match &self.mode {
+            Mode::Native { workspace } => Some(
+                workdir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| native_workspace(workspace)),
+            ),
+            Mode::Proot(cfg) => cfg.workspace.clone(),
+        };
         let mounts = [(SHARED, shared), (WORKSPACE, ws.as_deref())];
         for (at, host) in mounts {
             let Some(host) = host else { continue };
@@ -2849,7 +2915,16 @@ impl LinuxSandbox {
     ///
     /// 整个过程读一次写一次，中间不落盘（见 `editor` 模块的设计说明）。
     pub fn edit_file(&self, guest_path: &str, edits: &[Edit]) -> anyhow::Result<EditOutcome> {
-        let host = self.resolve_path(guest_path)?;
+        self.edit_file_in(guest_path, edits, None)
+    }
+
+    pub fn edit_file_in(
+        &self,
+        guest_path: &str,
+        edits: &[Edit],
+        workdir: Option<&Path>,
+    ) -> anyhow::Result<EditOutcome> {
+        let host = self.resolve_path_in(guest_path, workdir)?;
         anyhow::ensure!(
             host.is_file(),
             "不是文件或不存在: {guest_path}（要新建文件就给 content，不要用 edits）"
@@ -2872,7 +2947,16 @@ impl LinuxSandbox {
     /// 临时目录（见 [`Self::spill_new_file`]），报错里说清它在哪、怎么用。不然
     /// 模型辛辛苦苦写的一大段就白写了，只能从头再写一遍。
     pub fn create_file(&self, guest_path: &str, content: &str) -> anyhow::Result<CreatedFile> {
-        let host = self.resolve_new_path(guest_path)?;
+        self.create_file_in(guest_path, content, None)
+    }
+
+    pub fn create_file_in(
+        &self,
+        guest_path: &str,
+        content: &str,
+        workdir: Option<&Path>,
+    ) -> anyhow::Result<CreatedFile> {
+        let host = self.resolve_new_path_in(guest_path, workdir)?;
         if host.exists() {
             let how = "content 只用于新建；要改它请先 read，再用 edits";
             anyhow::bail!(match self.spill_new_file(guest_path, content) {
@@ -2931,7 +3015,18 @@ impl LinuxSandbox {
         limit: Option<usize>,
         numbered: bool,
     ) -> anyhow::Result<ReadResult> {
-        let host = self.resolve_readable(guest_path)?;
+        self.read_any_in(guest_path, offset, limit, numbered, None)
+    }
+
+    pub fn read_any_in(
+        &self,
+        guest_path: &str,
+        offset: usize,
+        limit: Option<usize>,
+        numbered: bool,
+        workdir: Option<&Path>,
+    ) -> anyhow::Result<ReadResult> {
+        let host = self.resolve_readable(guest_path, workdir)?;
         // 先嗅头（只读 12 字节）再决定走哪条路：不能为了判断“是不是图片”
         // 就把一个可能上百 MB 的文本文件整份读进来。
         if crate::imaging::is_image_file(&host)? {
@@ -2945,8 +3040,12 @@ impl LinuxSandbox {
         )?))
     }
 
-    fn resolve_readable(&self, guest_path: &str) -> anyhow::Result<PathBuf> {
-        let host = self.resolve_path(guest_path)?;
+    fn resolve_readable(
+        &self,
+        guest_path: &str,
+        workdir: Option<&Path>,
+    ) -> anyhow::Result<PathBuf> {
+        let host = self.resolve_path_in(guest_path, workdir)?;
         anyhow::ensure!(
             host.is_file(),
             "不是文件或不存在: {guest_path}（目录内容用 bash 的 ls）"
@@ -4021,5 +4120,56 @@ mod tests {
 
         assert!(sb2.set_workspace(t.dir.join("nonexistent")).is_err());
         assert!(t.sandbox().set_workspace(sub).is_err());
+    }
+
+    #[tokio::test]
+    async fn native_per_session_workdir_overrides_without_mutating_global() {
+        let t = TempRoot::new("per_sess_ws");
+        let dir_a = t.dir.join("proj_a");
+        let dir_b = t.dir.join("proj_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let canon_root = std::fs::canonicalize(&t.dir).unwrap();
+        let canon_a = std::fs::canonicalize(&dir_a).unwrap();
+        let canon_b = std::fs::canonicalize(&dir_b).unwrap();
+
+        let sb = LinuxSandbox::native(canon_root.clone());
+
+        // 传入 workdir 覆盖 bash cwd 与文件读写，不动全局 workspace
+        let ra = sb
+            .run_in("pwd", Duration::from_secs(10), Some("s1"), Some(&canon_a))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::canonicalize(ra.stdout.trim()).unwrap(), canon_a);
+
+        let rb = sb
+            .run_in("pwd", Duration::from_secs(10), Some("s2"), Some(&canon_b))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::canonicalize(rb.stdout.trim()).unwrap(), canon_b);
+
+        sb.create_file_in("hello.txt", "from A", Some(&canon_a))
+            .unwrap();
+        sb.create_file_in("hello.txt", "from B", Some(&canon_b))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(canon_a.join("hello.txt")).unwrap(),
+            "from A"
+        );
+        assert_eq!(
+            std::fs::read_to_string(canon_b.join("hello.txt")).unwrap(),
+            "from B"
+        );
+
+        let ReadResult::Text(va) = sb
+            .read_any_in("hello.txt", 1, None, false, Some(&canon_a))
+            .unwrap()
+        else {
+            panic!("应读到文本");
+        };
+        assert!(va.content.contains("from A"));
+
+        // 全局 workspace 保持不变
+        assert_eq!(sb.workspace(), Some(canon_root));
     }
 }

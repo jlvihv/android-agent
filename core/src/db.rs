@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   title            TEXT NOT NULL,
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
-  provider_session TEXT NOT NULL
+  provider_session TEXT NOT NULL,
+  workdir          TEXT
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -276,6 +277,7 @@ struct Saved {
     updated_at: u64,
     title: String,
     provider_session: String,
+    workdir: Option<String>,
 }
 
 /// `Saved` 的公开快照：在**锁外**算、在**锁外**比。
@@ -300,6 +302,7 @@ impl Saved {
             updated_at: s.updated_at,
             title: s.title.clone(),
             provider_session: s.provider_session.clone(),
+            workdir: s.workdir.clone(),
         }
     }
 }
@@ -319,6 +322,7 @@ struct PlannedSession {
     created_at: u64,
     updated_at: u64,
     provider_session: String,
+    workdir: Option<String>,
     /// 消息不在内存里的会话只更新会话头：`None`
     messages: Option<PlannedMessages>,
     /// 写成之后的水位线
@@ -344,6 +348,19 @@ pub struct Db {
     inner: Mutex<Inner>,
 }
 
+/// 幂等补列迁移：老库升级时自动补齐新增列。
+fn migrate(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !cols.iter().any(|c| c == "workdir") {
+        conn.execute("ALTER TABLE sessions ADD COLUMN workdir TEXT", [])
+            .context("sessions 补列 workdir")?;
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -351,6 +368,7 @@ impl Db {
         }
         let conn = Connection::open(path).with_context(|| format!("打开 {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("建表")?;
+        migrate(&conn).context("迁移表结构")?;
         Ok(Self {
             inner: Mutex::new(Inner {
                 conn,
@@ -365,6 +383,7 @@ impl Db {
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self {
             inner: Mutex::new(Inner {
                 conn,
@@ -404,7 +423,7 @@ impl Db {
             // 用户消息条数靠 payload 的开头认：`ChatMessage` 是外部标签的枚举，
             // 用户消息序列化出来是 `{"User":…`（有测试盯着）。
             let mut stmt = g.conn.prepare(
-                r#"SELECT s.id, s.title, s.created_at, s.updated_at, s.provider_session,
+                r#"SELECT s.id, s.title, s.created_at, s.updated_at, s.provider_session, s.workdir,
                           COUNT(m.seq), COALESCE(SUM(m.payload LIKE '{"User%'), 0)
                    FROM sessions s JOIN messages m ON m.session_id = s.id
                    GROUP BY s.id
@@ -417,13 +436,14 @@ impl Db {
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<String>>(5)?,
                     r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             })?;
 
             for row in rows {
-                let (id, title, created_at, updated_at, provider_session, len, users) = row?;
+                let (id, title, created_at, updated_at, provider_session, workdir, len, users) = row?;
                 let s = ChatSession {
                     id,
                     title,
@@ -431,6 +451,7 @@ impl Db {
                     updated_at: updated_at.max(0) as u64,
                     messages: Vec::new(),
                     provider_session,
+                    workdir,
                     stub: Some(Stub {
                         len: len.max(0) as usize,
                         users: users.max(0) as usize,
@@ -597,6 +618,7 @@ impl Db {
                 created_at: s.created_at,
                 updated_at: s.updated_at,
                 provider_session: s.provider_session.clone(),
+                workdir: s.workdir.clone(),
                 messages,
                 saved: now,
             });
@@ -627,18 +649,20 @@ impl Db {
         let tx = g.conn.transaction()?;
         for s in &plan.sessions {
             tx.execute(
-                "INSERT INTO sessions(id, title, created_at, updated_at, provider_session)
-                 VALUES(?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO sessions(id, title, created_at, updated_at, provider_session, workdir)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET
                    title = excluded.title,
                    updated_at = excluded.updated_at,
-                   provider_session = excluded.provider_session",
+                   provider_session = excluded.provider_session,
+                   workdir = excluded.workdir",
                 params![
                     s.id,
                     s.title,
                     s.created_at as i64,
                     s.updated_at as i64,
-                    s.provider_session
+                    s.provider_session,
+                    s.workdir
                 ],
             )?;
             let Some(m) = &s.messages else { continue };
@@ -1486,5 +1510,55 @@ mod tests {
         assert!(db.delete_schedule("sch_test_1").unwrap());
         assert!(!db.delete_schedule("sch_test_1").unwrap());
         assert!(db.schedules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_workdir_persists_and_migrates_old_schema() {
+        let dir = std::env::temp_dir().join(format!("agent-db-wd-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+
+        // 模拟老库：sessions 表没有 workdir 列
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    provider_session TEXT NOT NULL
+                );
+                CREATE TABLE messages (
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (session_id, seq)
+                ) WITHOUT ROWID;
+                INSERT INTO sessions(id, title, created_at, updated_at, provider_session)
+                VALUES('old-1', '旧会话', 100, 200, 'ps-old');
+                INSERT INTO messages(session_id, seq, payload)
+                VALUES('old-1', 0, '{\"User\":\"hello\"}');",
+            )
+            .unwrap();
+        }
+
+        // 重新打开应自动补齐 workdir 列，老会话 workdir 为 None
+        let db = Db::open(&path).unwrap();
+        let mut store = db.load().unwrap();
+        assert_eq!(store.sessions.len(), 1);
+        assert_eq!(store.sessions[0].id, "old-1");
+        assert_eq!(store.sessions[0].workdir, None);
+
+        // 修改 workdir 并落盘，再重新打开应保留
+        store.sessions[0].workdir = Some("/tmp/proj-a".into());
+        let plan = db.plan(&store).unwrap().expect("workdir 变更应产生落盘计划");
+        db.write(plan).unwrap();
+
+        let db2 = Db::open(&path).unwrap();
+        let store2 = db2.load().unwrap();
+        assert_eq!(store2.sessions[0].workdir.as_deref(), Some("/tmp/proj-a"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

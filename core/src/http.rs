@@ -437,8 +437,17 @@ fn expand_tilde(raw: &str, home: Option<&std::path::Path>) -> Result<std::path::
     Ok(std::path::PathBuf::from(s))
 }
 
-/// `GET /api/workdir` → 当前工作目录、家目录与是否支持切换。
-async fn workdir_get(State(st): State<Arc<AppState>>) -> Response {
+#[derive(Deserialize, Default)]
+struct WorkdirGetQuery {
+    #[serde(default)]
+    session: Option<String>,
+}
+
+/// `GET /api/workdir[?session=...]` → 当前工作目录、家目录与是否支持切换。
+async fn workdir_get(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WorkdirGetQuery>,
+) -> Response {
     let Some(sb) = st.linux() else {
         return Json(json!({
             "configurable": false,
@@ -447,9 +456,20 @@ async fn workdir_get(State(st): State<Arc<AppState>>) -> Response {
         }))
         .into_response();
     };
+    let default_dir = sb.workspace().map(|w| w.display().to_string());
+    let current = match (sb.is_native(), q.session.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+        (true, Some(sid)) => {
+            let store = st.chat.read().await;
+            store
+                .get(sid)
+                .and_then(|s| s.workdir.clone())
+                .or(default_dir)
+        }
+        _ => default_dir,
+    };
     Json(json!({
         "configurable": sb.is_native(),
-        "current": sb.workspace().map(|w| w.display().to_string()),
+        "current": current,
         "home": sb.home_dir().map(|h| h.display().to_string()),
     }))
     .into_response()
@@ -458,9 +478,14 @@ async fn workdir_get(State(st): State<Arc<AppState>>) -> Response {
 #[derive(Deserialize)]
 struct WorkdirBody {
     path: String,
+    #[serde(default)]
+    session: Option<String>,
 }
 
-/// `POST /api/workdir { path }` → 切换桌面工作目录并持久化。
+/// `POST /api/workdir { path, session? }` → 切换桌面工作目录。
+///
+/// 带 `session` 时只改该会话自己的 `workdir`（并在已有对话时追加一条只追加的系统提示，
+/// 不动全局默认与 `meta.workdir`）；不带 `session` 时保持老行为（改全局默认并持久化）。
 async fn workdir_set(State(st): State<Arc<AppState>>, Json(body): Json<WorkdirBody>) -> Response {
     let Some(sb) = st.linux() else {
         return bad_request("Linux 环境尚未就绪");
@@ -473,6 +498,51 @@ async fn workdir_set(State(st): State<Arc<AppState>>, Json(body): Json<WorkdirBo
         Ok(p) => p,
         Err(e) => return bad_request(&e),
     };
+    let sid = body
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(sid) = sid {
+        let default_dir = sb.workspace().map(|w| w.display().to_string());
+        let sb_check = sb.clone();
+        let canon = match tokio::task::spawn_blocking(move || {
+            sb_check
+                .validate_workspace(target)
+                .map(|p| p.display().to_string())
+                .map_err(|e| format!("{e:#}"))
+        })
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return bad_request(&e),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+        };
+
+        if let Err(e) = st.ensure_loaded(&sid).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+        }
+        let changed = {
+            let mut store = st.chat.write().await;
+            let Some(sess) = store.sessions.iter_mut().find(|s| s.id == sid) else {
+                return (StatusCode::NOT_FOUND, "没有这个会话").into_response();
+            };
+            sess.set_workdir(canon.clone(), default_dir.as_deref())
+        };
+        st.mark_sessions_dirty();
+        st.log("info", format!("会话 {sid} 工作目录已切换为 {canon}"));
+        return Json(json!({
+            "ok": true,
+            "configurable": true,
+            "current": canon,
+            "home": home.map(|h| h.display().to_string()),
+            "changed": changed,
+        }))
+        .into_response();
+    }
+
     let db = st.db();
     let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let canon = sb.set_workspace(target).map_err(|e| format!("{e:#}"))?;
@@ -2987,19 +3057,32 @@ async fn session_body(
     // 要去阻塞池读库，别拿着锁等。
     let usage = st.usage_of(id).await;
 
+    let default_workdir = st
+        .linux()
+        .filter(|sb| sb.is_native())
+        .and_then(|sb| sb.workspace())
+        .map(|w| w.display().to_string());
+    let is_native = default_workdir.is_some();
+
     let store = st.chat.read().await;
     let Some(sess) = store.get(id) else {
         return json!({
-            "messages": [], "queued": queued, "rev": "", "busy": false, "from": 0, "hasMore": false
+            "messages": [], "queued": queued, "rev": "", "busy": false, "from": 0, "hasMore": false,
+            "workdir": default_workdir,
         });
+    };
+    let workdir = if is_native {
+        sess.workdir.clone().or(default_workdir)
+    } else {
+        None
     };
     if !sess.resident() {
         // 读进来之后、拿锁之前又被放掉了（极少见）：让客户端下次再来
-        return json!({ "unchanged": true, "queued": queued, "rev": client_rev, "busy": busy });
+        return json!({ "unchanged": true, "queued": queued, "rev": client_rev, "busy": busy, "workdir": workdir });
     }
     let rev = session_rev(sess);
     if !client_rev.is_empty() && client_rev == rev {
-        return json!({ "unchanged": true, "queued": queued, "rev": rev, "busy": busy });
+        return json!({ "unchanged": true, "queued": queued, "rev": rev, "busy": busy, "workdir": workdir });
     }
 
     // 增量：客户端上次的 rev 里有 (会话 id, epoch, 已存消息数)。同一个会话、
@@ -3035,6 +3118,7 @@ async fn session_body(
                     "replaceFrom": p.replace_from - base,
                     "keepParts": p.keep_parts,
                     "usage": usage,
+                    "workdir": workdir,
                 });
             }
         }
@@ -3070,6 +3154,7 @@ async fn session_body(
         // 整段换过了（`/api/reset`）：前端要**整份换掉**，不能按 id 和旧消息合并
         // —— 清空后下标从 0 重数，id 会和旧消息撞上。
         "reset": reset,
+        "workdir": workdir,
     })
 }
 
@@ -3423,16 +3508,70 @@ async fn search_sessions(
     Json(json!({ "q": q, "hits": hits }))
 }
 
+#[derive(Deserialize, Default)]
+struct NewSessionBody {
+    #[serde(default)]
+    workdir: Option<String>,
+}
+
 /// `POST /api/sessions` → 新建会话
 ///
-/// 只是建一条空会话并回它的 id。**不动任何「当前会话」** —— 服务端已经没有那个
-/// 概念了（见 `SessionStore` 的注释）。
-async fn new_session(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+/// 只是建一条空会话并回它的 id（可选带 `workdir` 初始化桌面工作目录）。
+/// **不动任何「当前会话」** —— 服务端已经没有那个概念了（见 `SessionStore` 的注释）。
+async fn new_session(
+    State(st): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: NewSessionBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        NewSessionBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(b) => b,
+            Err(e) => return bad_request(&format!("请求体 JSON 无效: {e}")),
+        }
+    };
+    let req_workdir = parsed
+        .workdir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let workdir = if let Some(raw) = req_workdir {
+        let Some(sb) = st.linux() else {
+            return bad_request("Linux 环境尚未就绪");
+        };
+        if !sb.is_native() {
+            return bad_request("只有桌面原生模式支持切换工作目录");
+        }
+        let home = sb.home_dir();
+        let target = match expand_tilde(&raw, home.as_deref()) {
+            Ok(p) => p,
+            Err(e) => return bad_request(&e),
+        };
+        match tokio::task::spawn_blocking(move || {
+            sb.validate_workspace(target)
+                .map(|p| p.display().to_string())
+                .map_err(|e| format!("{e:#}"))
+        })
+        .await
+        {
+            Ok(Ok(c)) => Some(c),
+            Ok(Err(e)) => return bad_request(&e),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+        }
+    } else {
+        None
+    };
+
     let mut store = st.chat.write().await;
     let id = store.create();
+    if let Some(ref wd) = workdir {
+        if let Some(sess) = store.sessions.iter_mut().find(|s| s.id == id) {
+            sess.workdir = Some(wd.clone());
+        }
+    }
     drop(store);
     st.mark_sessions_dirty();
-    Json(json!({ "id": id }))
+    Json(json!({ "id": id, "workdir": workdir })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -4796,6 +4935,177 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 400);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn workdir_api_is_isolated_per_session_and_notifies_model() {
+        use tower::ServiceExt;
+
+        let root =
+            std::env::temp_dir().join(format!("agent-sess-workdir-{}", uuid::Uuid::now_v7()));
+        let dir_a = root.join("proj-a");
+        let dir_b = root.join("proj-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let canon_a = std::fs::canonicalize(&dir_a).unwrap();
+        let canon_b = std::fs::canonicalize(&dir_b).unwrap();
+
+        let core = super::Core::new();
+        let st = core.state.clone();
+        st.set_linux(std::sync::Arc::new(crate::linux::LinuxSandbox::native(
+            canon_root.clone(),
+        )));
+        let (sid1, sid2) = {
+            let mut g = st.chat.write().await;
+            let s1 = g.create();
+            g.get_mut(&s1)
+                .unwrap()
+                .messages
+                .push(crate::agent::ChatMessage::User {
+                    text: "hello".into(),
+                    attachments: vec![],
+                });
+            let s2 = g.create();
+            (s1, s2)
+        };
+        let app = super::router(st.clone());
+
+        // 为 sid1 切换目录到 dir_a，不应影响全局默认或 sid2
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/workdir")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "path": dir_a.display().to_string(),
+                            "session": sid1,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["current"], canon_a.display().to_string());
+        assert_eq!(v["changed"], true);
+
+        // 全局默认不变
+        assert_eq!(st.linux().unwrap().workspace(), Some(canon_root.clone()));
+
+        // GET /api/workdir?session=sid1 vs sid2
+        for (sid, expected) in [(&sid1, &canon_a), (&sid2, &canon_root)] {
+            let r = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/api/workdir?session={sid}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["current"], expected.display().to_string());
+        }
+
+        // sid1 末尾追加了一条 System 通知；同目录重复设不再追加
+        {
+            let g = st.chat.read().await;
+            let s1 = g.get(&sid1).unwrap();
+            assert_eq!(s1.messages.len(), 2);
+            assert!(matches!(
+                &s1.messages[1],
+                crate::agent::ChatMessage::System(txt) if txt.contains(&canon_a.display().to_string())
+            ));
+        }
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/workdir")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "path": dir_a.display().to_string(),
+                            "session": sid1,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["changed"], false);
+        assert_eq!(st.chat.read().await.get(&sid1).unwrap().messages.len(), 2);
+
+        // POST /api/sessions 支持带 workdir 初始化，也兼容空 body
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({ "workdir": dir_b.display().to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        let sid3 = v["id"].as_str().unwrap().to_string();
+        assert_eq!(v["workdir"], canon_b.display().to_string());
+
+        // GET /api/session 返回该会话的 workdir
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/session?id={sid3}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["workdir"], canon_b.display().to_string());
+
+        // POST /api/sessions 空 body + application/json 也能正常创建
+        let r = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
 
         let _ = std::fs::remove_dir_all(&root);
     }

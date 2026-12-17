@@ -67,6 +67,8 @@ export type SessionReply = SessionPayload & {
   turnError?: string;
   /** token 用量（输入框那个圆环）。服务端那份是权威 */
   usage?: unknown;
+  /** 本会话的工作目录（仅桌面原生模式有效） */
+  workdir?: string | null;
 };
 
 /**

@@ -437,11 +437,21 @@ impl Core {
         timeout: std::time::Duration,
         session: Option<&str>,
     ) -> anyhow::Result<linux::ExecResult> {
+        self.run_linux_in(script, timeout, session, None).await
+    }
+
+    pub async fn run_linux_in(
+        &self,
+        script: &str,
+        timeout: std::time::Duration,
+        session: Option<&str>,
+        workdir: Option<&std::path::Path>,
+    ) -> anyhow::Result<linux::ExecResult> {
         let sb = self
             .state
             .linux()
             .ok_or_else(|| anyhow::anyhow!("Linux 沙箱未初始化"))?;
-        sb.run(script, timeout, session).await
+        sb.run_in(script, timeout, session, workdir).await
     }
 
     /// 同 `run_linux`，输出边跑边送进 `live`
@@ -452,11 +462,24 @@ impl Core {
         live: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         session: Option<&str>,
     ) -> anyhow::Result<linux::ExecResult> {
+        self.run_linux_live_in(script, timeout, live, session, None)
+            .await
+    }
+
+    pub async fn run_linux_live_in(
+        &self,
+        script: &str,
+        timeout: std::time::Duration,
+        live: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        session: Option<&str>,
+        workdir: Option<&std::path::Path>,
+    ) -> anyhow::Result<linux::ExecResult> {
         let sb = self
             .state
             .linux()
             .ok_or_else(|| anyhow::anyhow!("Linux 沙箱未初始化"))?;
-        sb.run_live(script, timeout, Some(live), session).await
+        sb.run_live_in(script, timeout, Some(live), session, workdir)
+            .await
     }
 
     /// 读沙箱里的文件（`read` 工具）。
@@ -471,12 +494,27 @@ impl Core {
         limit: Option<usize>,
         numbered: bool,
     ) -> anyhow::Result<linux::ReadResult> {
+        self.read_any_in(path, offset, limit, numbered, None).await
+    }
+
+    pub async fn read_any_in(
+        &self,
+        path: &str,
+        offset: usize,
+        limit: Option<usize>,
+        numbered: bool,
+        workdir: Option<&std::path::Path>,
+    ) -> anyhow::Result<linux::ReadResult> {
         let sb = self
             .state
             .linux()
             .ok_or_else(|| anyhow::anyhow!("Linux 沙箱未初始化"))?;
         let path = path.to_string();
-        tokio::task::spawn_blocking(move || sb.read_any(&path, offset, limit, numbered)).await?
+        let workdir = workdir.map(std::path::Path::to_path_buf);
+        tokio::task::spawn_blocking(move || {
+            sb.read_any_in(&path, offset, limit, numbered, workdir.as_deref())
+        })
+        .await?
     }
 
     /// 跑一个浏览器动作，返回结果 JSON。
@@ -823,13 +861,24 @@ impl Core {
         path: &str,
         edits: &[editor::Edit],
     ) -> anyhow::Result<editor::EditOutcome> {
+        self.edit_file_in(path, edits, None).await
+    }
+
+    pub async fn edit_file_in(
+        &self,
+        path: &str,
+        edits: &[editor::Edit],
+        workdir: Option<&std::path::Path>,
+    ) -> anyhow::Result<editor::EditOutcome> {
         let sb = self
             .state
             .linux()
             .ok_or_else(|| anyhow::anyhow!("Linux 沙箱未初始化"))?;
         let path = path.to_string();
         let edits = edits.to_vec();
-        tokio::task::spawn_blocking(move || sb.edit_file(&path, &edits)).await?
+        let workdir = workdir.map(std::path::Path::to_path_buf);
+        tokio::task::spawn_blocking(move || sb.edit_file_in(&path, &edits, workdir.as_deref()))
+            .await?
     }
 
     /// 新建一个文件（`edit` 工具的 create 模式）。同步本地 I/O，同 `edit_file`
@@ -839,13 +888,26 @@ impl Core {
         path: &str,
         content: &str,
     ) -> anyhow::Result<linux::CreatedFile> {
+        self.create_file_in(path, content, None).await
+    }
+
+    pub async fn create_file_in(
+        &self,
+        path: &str,
+        content: &str,
+        workdir: Option<&std::path::Path>,
+    ) -> anyhow::Result<linux::CreatedFile> {
         let sb = self
             .state
             .linux()
             .ok_or_else(|| anyhow::anyhow!("Linux 沙箱未初始化"))?;
         let path = path.to_string();
         let content = content.to_string();
-        tokio::task::spawn_blocking(move || sb.create_file(&path, &content)).await?
+        let workdir = workdir.map(std::path::Path::to_path_buf);
+        tokio::task::spawn_blocking(move || {
+            sb.create_file_in(&path, &content, workdir.as_deref())
+        })
+        .await?
     }
 
     pub fn port(&self) -> u16 {

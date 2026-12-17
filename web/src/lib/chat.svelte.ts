@@ -138,6 +138,8 @@ export class Live {
   /** 消息窗口（翻页 / 对账 / 收窗口）—— 见 `pager.svelte.ts` */
   readonly page: Pager;
   kind = $state<Kind>("idle");
+  /** 本会话的工作目录（仅桌面原生模式有效；`null` 时回退全局默认） */
+  workdir = $state<string | null>(null);
   /** 本会话的 token 用量（输入框里那个上下文圆环） */
   usage = $state<SessionUsage | null>(null);
   /**
@@ -247,6 +249,7 @@ export class Live {
         // `rev`（那是消息的版本号），光看 rev 看不出「排队里少了一条」。
         const sid = d.session ?? this.sid;
         if (d.queued) this.chat.queue.replace(sid, d.queued);
+        if (d.workdir !== undefined) this.workdir = d.workdir;
         // 服务端说没变：连 JSON 里都不带 messages，窗口不用动
         if (d.unchanged) return false;
         // 用量整份换成服务端的：它数的是这个会话的**全部**调用，而我们手上
@@ -697,6 +700,7 @@ export class Chat {
     }
     if (reset) {
       live.evict();
+      live.workdir = null;
       live.setKind("fresh");
     }
     live.lastUsed = ++this.#clock;
@@ -888,9 +892,13 @@ export class Chat {
   async #ensure(live: Live): Promise<string | null> {
     if (live.sid) return live.sid;
     try {
-      const { id } = await post<{ id: string }>("/api/sessions");
-      this.#adopt(live, id);
-      return id;
+      const res = await post<{ id: string; workdir?: string | null }>(
+        "/api/sessions",
+        live.workdir ? { workdir: live.workdir } : undefined,
+      );
+      if (res.workdir !== undefined) live.workdir = res.workdir;
+      this.#adopt(live, res.id);
+      return res.id;
     } catch {
       return null;
     }

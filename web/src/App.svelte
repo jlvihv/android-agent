@@ -77,8 +77,9 @@
   let workdirSheet = $state(false);
   /** 「定时任务」面板（侧栏底栏时钟图标点开） */
   let scheduleSheet = $state(false);
+  const activeWorkdir = $derived(current?.workdir ?? store.workdir);
   const shortWorkdir = $derived.by(() => {
-    const wd = store.workdir;
+    const wd = activeWorkdir;
     if (!wd) return "";
     const home = store.workdirHome;
     if (home && wd === home) return "~";
@@ -648,7 +649,7 @@
           <button
             onclick={() => (workdirSheet = true)}
             aria-label="选择工作目录"
-            title={`工作目录：${store.workdir}`}
+            title={`工作目录：${activeWorkdir}`}
             class="tap-y flex min-w-0 max-w-[52vw] items-center gap-1.5 rounded-full bg-surface
                    px-2.5 py-1 text-code text-muted sm:max-w-[280px]"
           >
@@ -715,7 +716,14 @@
 
 {#if machineSheet}<MachineSheet onclose={() => (machineSheet = false)} />{/if}
 
-{#if workdirSheet}<WorkdirSheet onclose={() => (workdirSheet = false)} />{/if}
+{#if workdirSheet}<WorkdirSheet
+    onclose={() => (workdirSheet = false)}
+    current={activeWorkdir}
+    {sessionId}
+    onselect={(path) => {
+      if (current) current.workdir = path;
+    }}
+  />{/if}
 
 {#if scheduleSheet}<ScheduleSheet
     onclose={() => (scheduleSheet = false)}
