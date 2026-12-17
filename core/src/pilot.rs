@@ -65,6 +65,58 @@ pub const ACTIONS: &[&str] = &[
 ];
 
 // ---------------------------------------------------------------------------
+// 内置 Chrome 扩展资产同步与热更新指纹
+// ---------------------------------------------------------------------------
+
+const BUNDLED_EXT_FILES: &[(&str, &str)] = &[
+    ("manifest.json", include_str!("../../browser-extension/manifest.json")),
+    ("background.js", include_str!("../../browser-extension/background.js")),
+    ("content.js", include_str!("../../browser-extension/content.js")),
+    ("sidepanel.html", include_str!("../../browser-extension/sidepanel.html")),
+    ("sidepanel.js", include_str!("../../browser-extension/sidepanel.js")),
+    ("sidepanel.css", include_str!("../../browser-extension/sidepanel.css")),
+];
+
+/// 对内嵌的扩展资产计算稳定 64 位指纹（FNV-1a），用于判断是否需要同步及通知扩展热重载。
+pub fn bundled_extension_hash() -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (name, body) in BUNDLED_EXT_FILES {
+        for b in name.as_bytes().iter().chain(b"\0").chain(body.as_bytes()).chain(b"\0") {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// 将内嵌的 Chrome 扩展同步到固定目录（例如 `~/.local/share/android-agent/browser-extension`）。
+/// 若目录里的 `build_info.json` 哈希已一致且文件齐全则跳过写入；返回当前资产哈希。
+pub fn sync_extension_dir(dir: &std::path::Path) -> std::io::Result<String> {
+    let hash = bundled_extension_hash();
+    let info_path = dir.join("build_info.json");
+    let already_synced = std::fs::read_to_string(&info_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("hash").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|h| h == hash)
+        && BUNDLED_EXT_FILES.iter().all(|(name, _)| dir.join(name).is_file());
+    if already_synced {
+        return Ok(hash);
+    }
+    std::fs::create_dir_all(dir)?;
+    for (name, body) in BUNDLED_EXT_FILES {
+        std::fs::write(dir.join(name), body)?;
+    }
+    let version = serde_json::from_str::<Value>(BUNDLED_EXT_FILES[0].1)
+        .ok()
+        .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    let info = json!({ "version": version, "hash": hash });
+    std::fs::write(&info_path, serde_json::to_string_pretty(&info).unwrap_or_default())?;
+    Ok(hash)
+}
+
+// ---------------------------------------------------------------------------
 // 内置 WebSocket Bridge（PilotHub）
 // ---------------------------------------------------------------------------
 
@@ -73,6 +125,9 @@ struct HubInner {
     tx: Option<mpsc::UnboundedSender<String>>,
     pending: HashMap<String, oneshot::Sender<Result<Value, String>>>,
     version: String,
+    ext_hash: String,
+    expected_hash: String,
+    reload_sent_for: Option<(String, std::time::Instant)>,
 }
 
 /// `agent-core` 内置的 Chrome 扩展 WebSocket 枢纽。
@@ -93,8 +148,19 @@ impl PilotHub {
                 tx: None,
                 pending: HashMap::new(),
                 version: String::new(),
+                ext_hash: String::new(),
+                expected_hash: String::new(),
+                reload_sent_for: None,
             }),
         })
+    }
+
+    /// 设置期望的扩展资产哈希：扩展握手时若上报的哈希不一致，自动下发一次 `reload` 让扩展静默热更新。
+    pub fn set_expected_hash(&self, hash: String) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.expected_hash = hash;
+            g.reload_sent_for = None;
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -108,9 +174,13 @@ impl PilotHub {
         let Ok(g) = self.inner.lock() else {
             return json!({ "connected": false, "version": "" });
         };
+        let up_to_date = g.expected_hash.is_empty() || g.ext_hash == g.expected_hash;
         json!({
             "connected": g.tx.is_some(),
             "version": g.version,
+            "hash": g.ext_hash,
+            "expected_hash": g.expected_hash,
+            "up_to_date": up_to_date,
             "pending": g.pending.len(),
         })
     }
@@ -120,7 +190,7 @@ impl PilotHub {
             return "内置 Chrome 扩展（状态不可读）".to_string();
         };
         if g.tx.is_none() {
-            return "内置 Chrome 扩展（未连接 —— 请在 Chrome 加载 browser-extension/）".to_string();
+            return "内置 Chrome 扩展（未连接 —— 请在 Chrome 加载已同步的扩展目录）".to_string();
         }
         let ver = if g.version.is_empty() {
             String::new()
@@ -157,7 +227,7 @@ impl PilotHub {
         }
     }
 
-    /// 处理一条从扩展发来的 JSON 文本消息。返回需要立刻回发给扩展的 JSON（如 pong）。
+    /// 处理一条从扩展发来的 JSON 文本消息。返回需要立刻回发给扩展的 JSON（如 pong / reload）。
     fn handle_incoming(&self, conn_id: u64, raw: &str) -> Option<String> {
         let msg: Value = serde_json::from_str(raw).ok()?;
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
@@ -165,10 +235,31 @@ impl PilotHub {
             "ping" => Some(json!({ "type": "pong" }).to_string()),
             "hello" => {
                 let ver = str_field(&msg, "version");
+                let ext_hash = str_field(&msg, "hash");
+                let mut should_reload: Option<String> = None;
                 if let Ok(mut g) = self.inner.lock() {
                     if g.conn_id == conn_id {
                         g.version = ver.clone();
+                        g.ext_hash = ext_hash.clone();
+                        if !g.expected_hash.is_empty() && ext_hash != g.expected_hash {
+                            let recently_sent = g.reload_sent_for.as_ref().is_some_and(
+                                |(h, at)| h == &g.expected_hash && at.elapsed() < Duration::from_secs(30),
+                            );
+                            if !recently_sent {
+                                g.reload_sent_for =
+                                    Some((g.expected_hash.clone(), std::time::Instant::now()));
+                                should_reload = Some(g.expected_hash.clone());
+                            }
+                        }
                     }
+                }
+                if let Some(expected) = should_reload {
+                    tracing::info!(
+                        "检测到 Chrome 扩展版本落后（当前={}，期望={}），已通知自动热重载",
+                        if ext_hash.is_empty() { "none" } else { &ext_hash },
+                        expected,
+                    );
+                    return Some(json!({ "type": "reload", "hash": expected }).to_string());
                 }
                 tracing::info!(
                     "内置 Chrome 扩展已连接（version={}）",
@@ -1521,5 +1612,59 @@ mod tests {
         assert_eq!(recorded[4].1["session"], "agent-a");
         assert_eq!(recorded[5].0, "snapshot");
         assert!(recorded[5].1.get("session").is_none());
+    }
+
+    #[test]
+    fn sync_extension_dir_writes_files_and_build_info() {
+        let dir = std::env::temp_dir().join(format!("agent-ext-sync-{}", uuid::Uuid::now_v7()));
+        let hash = sync_extension_dir(&dir).unwrap();
+        assert_eq!(hash.len(), 16);
+        assert!(dir.join("manifest.json").is_file());
+        assert!(dir.join("background.js").is_file());
+        assert!(dir.join("content.js").is_file());
+        assert!(dir.join("sidepanel.html").is_file());
+        let info: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("build_info.json")).unwrap())
+                .unwrap();
+        assert_eq!(info["hash"], hash);
+
+        // 第二次同步是幂等快路径
+        let hash2 = sync_extension_dir(&dir).unwrap();
+        assert_eq!(hash2, hash);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_triggers_reload_once_on_hash_mismatch() {
+        let hub = PilotHub::new();
+        hub.set_expected_hash("newhash000000001".to_string());
+
+        let (conn1, _rx1) = hub.attach();
+        let reply1 = hub
+            .handle_incoming(conn1, r#"{"type":"hello","version":"1.2.0","hash":"oldhash"}"#)
+            .unwrap();
+        let v1: Value = serde_json::from_str(&reply1).unwrap();
+        assert_eq!(v1["type"], "reload");
+        assert_eq!(v1["hash"], "newhash000000001");
+
+        // 短时间内哪怕旧哈希又连上来，也不会陷入无限重载循环
+        let (conn2, _rx2) = hub.attach();
+        let reply2 = hub
+            .handle_incoming(conn2, r#"{"type":"hello","version":"1.2.0","hash":"oldhash"}"#)
+            .unwrap();
+        let v2: Value = serde_json::from_str(&reply2).unwrap();
+        assert_eq!(v2["type"], "hello_ack");
+
+        // 新哈希连上后直接通过且 status 标记 up_to_date = true
+        let (conn3, _rx3) = hub.attach();
+        let reply3 = hub
+            .handle_incoming(
+                conn3,
+                r#"{"type":"hello","version":"1.2.0","hash":"newhash000000001"}"#,
+            )
+            .unwrap();
+        let v3: Value = serde_json::from_str(&reply3).unwrap();
+        assert_eq!(v3["type"], "hello_ack");
+        assert_eq!(hub.status()["up_to_date"], true);
     }
 }

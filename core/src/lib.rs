@@ -329,6 +329,14 @@ impl Core {
         // 桌面：浏览器 = 内置 WebSocket Bridge（`/api/browser/ws`）+ 本机 Chrome 扩展（0 CDP）。
         #[cfg(not(target_os = "android"))]
         {
+            let ext_dir = desktop::data_root().join("browser-extension");
+            match pilot::sync_extension_dir(&ext_dir) {
+                Ok(hash) => {
+                    core.state.browser_hub.set_expected_hash(hash);
+                    tracing::info!("内置 Chrome 扩展已同步到: {}", ext_dir.display());
+                }
+                Err(e) => tracing::warn!("同步内置 Chrome 扩展到 {} 失败: {e}", ext_dir.display()),
+            }
             let shots = core.state.linux().map_or_else(
                 || crate::gc::ShotDir {
                     host: std::env::temp_dir().join("android-agent-shots"),

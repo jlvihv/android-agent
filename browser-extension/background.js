@@ -19,6 +19,7 @@ let ws = null;
 let connected = false;
 let wsUrl = DEFAULT_WS_URL;
 let authToken = "";
+let buildHash = "";
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let heartbeatTimer = null;
@@ -38,6 +39,44 @@ async function loadConfig() {
   if (typeof saved.aab_token === "string") {
     authToken = saved.aab_token.trim();
   }
+  try {
+    const resp = await fetch(chrome.runtime.getURL("build_info.json"));
+    if (resp.ok) {
+      const info = await resp.json();
+      if (typeof info?.hash === "string") {
+        buildHash = info.hash.trim();
+      }
+    }
+  } catch {
+    // 直接加载源码目录时可能没有 build_info.json，忽略即可
+  }
+}
+
+async function handleAutoReload(expectedHash) {
+  const targetHash = typeof expectedHash === "string" ? expectedHash.trim() : "";
+  try {
+    const saved = await chrome.storage.local.get(["aab_last_reload_at", "aab_last_reload_hash"]);
+    const lastAt = Number(saved.aab_last_reload_at || 0);
+    const lastHash = String(saved.aab_last_reload_hash || "");
+    if (lastHash === targetHash && Date.now() - lastAt < 30000) {
+      addLog("info", "update", "刚刚已重载过，跳过重复重载");
+      return;
+    }
+    await chrome.storage.local.set({
+      aab_last_reload_at: Date.now(),
+      aab_last_reload_hash: targetHash,
+    });
+  } catch {}
+  addLog("info", "update", "检测到新版本扩展，自动重载中…");
+  try {
+    if (ws) {
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.close();
+      ws = null;
+    }
+  } catch {}
+  chrome.runtime.reload();
 }
 
 function addLog(level, action, detail) {
@@ -153,7 +192,7 @@ function connectWs(force = false) {
     reconnectAttempt = 0;
     updateBadge();
     startHeartbeat();
-    sendJson({ type: "hello", version: EXT_VERSION });
+    sendJson({ type: "hello", version: EXT_VERSION, hash: buildHash });
     addLog("success", "connect", `已连上 ${wsUrl}`);
   };
 
@@ -165,6 +204,10 @@ function connectWs(force = false) {
       return;
     }
     if (msg.type === "pong" || msg.type === "hello_ack") return;
+    if (msg.type === "reload") {
+      await handleAutoReload(msg.hash);
+      return;
+    }
     if (msg.type === "command" && msg.id && msg.action) {
       await handleBridgeCommand(msg.id, msg.action, msg.params || {});
     }
