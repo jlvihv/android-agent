@@ -4307,11 +4307,6 @@ async fn desktop_chrome(
 
             match res {
                 Ok(info) => {
-                    let ext_note = if info.extension_loaded {
-                        "已加载内置扩展"
-                    } else {
-                        "未找到内置扩展"
-                    };
                     if info.already_running {
                         if let Some(u) = req.url.as_deref().filter(|s| !s.trim().is_empty()) {
                             plain(format!(
@@ -4320,14 +4315,14 @@ async fn desktop_chrome(
                             ))
                         } else {
                             plain(format!(
-                                "Chrome 已在虚拟桌面 {} 运行（{}，{}）",
-                                info.display, info.binary, ext_note
+                                "Chrome 已在虚拟桌面 {} 运行（{}）",
+                                info.display, info.binary
                             ))
                         }
                     } else {
                         plain(format!(
-                            "Chrome 已在虚拟桌面 {} 启动（{}，{}，可在 Web UI 顶栏「远程桌面」查看和接管）",
-                            info.display, info.binary, ext_note
+                            "Chrome 已在虚拟桌面 {} 启动（{}，可在 Web UI 顶栏「远程桌面」查看和接管）",
+                            info.display, info.binary
                         ))
                     }
                 }

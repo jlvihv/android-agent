@@ -149,8 +149,8 @@ fn subcommands() -> Vec<Sub> {
         sub(
             "chrome",
             DESKTOP,
-            "`agent chrome [url|status|stop]`（在虚拟屏幕里一键启动/管理带界面的 Chrome，已配好 DISPLAY、独立配置目录与内置扩展）",
-            "  agent chrome [url]                  在虚拟屏幕里一键启动带界面的 Chrome（自动按需拉起虚拟屏幕与内置扩展）\n\
+            "`agent chrome [url|status|stop]`（在虚拟屏幕里一键启动/管理带界面的 Chrome，沿用默认用户目录保留已有登录态）",
+            "  agent chrome [url]                  在虚拟屏幕里一键启动带界面的 Chrome（自动按需拉起虚拟屏幕，沿用默认用户目录）\n\
              \x20 agent chrome status|stop            查看 / 关闭托管的 Chrome",
             CHROME_BODY,
         ),

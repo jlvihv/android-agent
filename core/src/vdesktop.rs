@@ -32,8 +32,6 @@ pub struct ChromeLaunchInfo {
     pub already_running: bool,
     pub binary: String,
     pub display: String,
-    pub profile: String,
-    pub extension_loaded: bool,
 }
 
 pub struct VirtualDesktop {
@@ -331,7 +329,7 @@ impl VirtualDesktop {
         false
     }
 
-    /// 在当前虚拟桌面里一键启动带界面的 Chrome（独立用户目录 + 强制 X11 + 自动加载内置扩展）。
+    /// 在当前虚拟桌面里一键启动带界面的 Chrome（默认沿用系统原有用户目录保留登录态与已装扩展，强制 X11）。
     pub fn launch_chrome(&self, url: Option<&str>) -> Result<ChromeLaunchInfo, String> {
         let display = self
             .status
@@ -347,37 +345,36 @@ impl VirtualDesktop {
             .unwrap_or("chromium")
             .to_string();
 
-        let profile = crate::desktop::data_root().join("chrome-profile");
-        let _ = std::fs::create_dir_all(&profile);
-
-        let ext_dir = crate::desktop::browser_extension_dir();
-        let extension_loaded = ext_dir.join("manifest.json").is_file();
+        // 默认不传 --user-data-dir，沿用用户原有的默认目录（保留登录态、Cookie 和手动加载过的扩展）；
+        // 如需隔离目录可通过 AGENT_CHROME_PROFILE 显式指定。
+        let custom_profile = std::env::var("AGENT_CHROME_PROFILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let mut guard = self
             .chrome
             .lock()
             .map_err(|_| "无法锁定 Chrome 进程状态".to_string())?;
 
-        // 若已有托管 Chrome 在运行：带 url 时往同一 profile 发新标签，不带 url 直接返回
+        // 若已有托管 Chrome 在运行：带 url 时发新标签，不带 url 直接返回
         if let Some(child) = guard.as_mut() {
             if matches!(child.try_wait(), Ok(None)) {
                 if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
-                    let mut cmd = build_chrome_cmd(&bin, &display, &profile, &ext_dir, extension_loaded, Some(u));
+                    let mut cmd = build_chrome_cmd(&bin, &display, custom_profile.as_deref(), Some(u));
                     let _ = cmd.spawn();
                 }
                 return Ok(ChromeLaunchInfo {
                     already_running: true,
                     binary: bin_name,
                     display,
-                    profile: profile.display().to_string(),
-                    extension_loaded,
                 });
             }
             *guard = None;
         }
 
-        let target_url = url.map(str::trim).filter(|s| !s.is_empty()).or(Some("about:blank"));
-        let mut child = build_chrome_cmd(&bin, &display, &profile, &ext_dir, extension_loaded, target_url)
+        let target_url = url.map(str::trim).filter(|s| !s.is_empty());
+        let mut child = build_chrome_cmd(&bin, &display, custom_profile.as_deref(), target_url)
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("启动 {bin_name} 失败：{e}"))?;
@@ -407,8 +404,6 @@ impl VirtualDesktop {
             already_running: false,
             binary: bin_name,
             display,
-            profile: profile.display().to_string(),
-            extension_loaded,
         })
     }
 
@@ -462,16 +457,13 @@ fn find_chrome_binary() -> Option<PathBuf> {
 fn build_chrome_cmd(
     bin: &PathBuf,
     display: &str,
-    profile: &std::path::Path,
-    ext_dir: &std::path::Path,
-    load_ext: bool,
+    custom_profile: Option<&str>,
     url: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(bin);
     cmd.env("DISPLAY", display)
         .env_remove("WAYLAND_DISPLAY")
         .env("XDG_SESSION_TYPE", "x11")
-        .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-dev-shm-usage")
@@ -480,10 +472,9 @@ fn build_chrome_cmd(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if load_ext {
-        let ext = ext_dir.display().to_string();
-        cmd.arg(format!("--disable-extensions-except={ext}"));
-        cmd.arg(format!("--load-extension={ext}"));
+    if let Some(profile) = custom_profile {
+        let _ = std::fs::create_dir_all(profile);
+        cmd.arg(format!("--user-data-dir={profile}"));
     }
     if is_root() {
         cmd.arg("--no-sandbox");
