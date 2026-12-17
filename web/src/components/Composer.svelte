@@ -39,6 +39,7 @@
 
   let ta: HTMLTextAreaElement | null = $state(null);
   let attach = $state(false);
+  let dragging = $state(false);
   let chips = $state<Chip[]>([]);
 
   /** 已上传成功、等着随这条消息发出去的附件 */
@@ -115,42 +116,100 @@
     input?.click();
   }
 
+  function fileNameFor(f: File): string {
+    if (f.name) return f.name;
+    const sub = f.type.split("/")[1]?.split(";")[0]?.toLowerCase();
+    const ext = sub === "jpeg" ? "jpg" : sub || "bin";
+    return `pasted-${Date.now()}.${ext}`;
+  }
+
   /**
-   * 选好文件（可能多选）。**先占位、再上传**：占位那一颗转圈就是「我收到了」
-   * 的即时反馈 —— 没有它的话，大图上传那几秒界面上什么都没发生，用户根本
-   * 不知道选中的文件到底进没进来。
+   * 添加文件（文件选择器 / 粘贴 / 拖拽共用）。**先占位、再上传**：占位那一颗转圈
+   * 就是「我收到了」的即时反馈 —— 没有它的话，大图上传那几秒界面上什么都没发生。
    */
-  async function onPick(e: Event) {
+  async function addFiles(files: File[]) {
+    if (files.length === 0) return;
+    await Promise.all(
+      files.map(async (f) => {
+        const name = fileNameFor(f);
+        const key = `${name}-${f.size}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        chips = [...chips, { key, state: "uploading", name }];
+        try {
+          const up = await upload(f, name);
+          chips = chips.map((c) =>
+            c.key === key ? { key, state: "ready", ...up } : c,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          chips = chips.map((c) =>
+            c.key === key ? { key, state: "error", name, error: msg } : c,
+          );
+        }
+      }),
+    );
+  }
+
+  function onPick(e: Event) {
     const input = e.currentTarget as HTMLInputElement;
     const files = Array.from(input.files ?? []);
     input.value = "";
+    void addFiles(files);
+  }
+
+  function onpaste(e: ClipboardEvent) {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files: File[] = [];
+    if (dt.items && dt.items.length > 0) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length === 0 && dt.files && dt.files.length > 0) {
+      files.push(...Array.from(dt.files));
+    }
     if (files.length === 0) return;
 
-    for (const f of files) {
-      const key = `${f.name}-${f.size}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      chips = [...chips, { key, state: "uploading", name: f.name }];
-      try {
-        const up = await upload(f);
-        chips = chips.map((c) =>
-          c.key === key ? { key, state: "ready", ...up } : c,
-        );
-      } catch (err) {
-        chips = chips.map((c) =>
-          c.key === key
-            ? { key, state: "error", name: f.name, error: String(err) }
-            : c,
-        );
-      }
+    // 剪贴板只有文件（截图）或纯文本仅是 Finder 复制出来的文件名时，阻止把文件名粘进输入框
+    const text = dt.getData("text/plain").trim();
+    if (!text || files.some((f) => f.name && text === f.name)) {
+      e.preventDefault();
+    }
+    void addFiles(files);
+  }
+
+  function ondragover(e: DragEvent) {
+    if (e.dataTransfer?.types.includes("Files")) {
+      e.preventDefault();
+      dragging = true;
     }
   }
 
-  async function upload(f: File): Promise<Upload> {
+  function ondragleave(e: DragEvent) {
+    const cur = e.currentTarget as HTMLElement;
+    if (!cur.contains(e.relatedTarget as Node | null)) {
+      dragging = false;
+    }
+  }
+
+  function ondrop(e: DragEvent) {
+    dragging = false;
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    e.preventDefault();
+    void addFiles(files);
+  }
+
+  async function upload(f: File, name = fileNameFor(f)): Promise<Upload> {
     const r = await fetch("/api/attachment", {
       method: "POST",
       headers: {
         "content-type": f.type || "application/octet-stream",
         // 文件名可能带中文：HTTP 头只能是 ISO-8859-1，先编码
-        "x-filename": encodeURIComponent(f.name),
+        "x-filename": encodeURIComponent(name),
       },
       body: f,
     });
@@ -170,8 +229,14 @@
      内缩 4（于是文字落在 12）、文字区到控件行 16。全都能落在 Tailwind 刻度上：
      mx-4 / p-2 / size-9 / gap-2 / px-1 py-1 / gap-4。 -->
 <div
+  {ondragover}
+  {ondragleave}
+  {ondrop}
+  role="region"
+  aria-label="输入区"
   class="mx-4 mb-[var(--composer-gap)] flex flex-col gap-4
-         rounded-card border border-control bg-surface p-2"
+         rounded-card border bg-surface p-2 transition-colors
+         {dragging ? 'border-fg' : 'border-control'}"
 >
   {#if chips.length > 0}
     <!-- 附件胶囊：上传中转圈 / 失败红条 / 成功给缩略图或文件名 -->
@@ -233,6 +298,7 @@
     rows="1"
     placeholder="与 agent 对话…"
     {onkeydown}
+    {onpaste}
     spellcheck="false"
     class="max-h-[8rem] resize-none overflow-y-auto bg-transparent px-1 py-1 text-base leading-6
            text-fg placeholder:text-muted outline-none"></textarea>
