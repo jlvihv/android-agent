@@ -29,7 +29,7 @@
 //! ...
 
 //! 单独一个文件：改文案是高频操作，别跟循环 / 工具执行 / 历史拼装混在一起（那些在
-//! `agent.rs`）。这里只有字符串、拼装，和三个工具的 schema。
+//! `agent.rs`）。这里只有字符串、拼装，和工具的 schema。
 
 use std::sync::OnceLock;
 
@@ -89,7 +89,7 @@ struct Phrasing {
 const HOST: Phrasing = Phrasing {
     who: "",
     // 只留规则：工具和 shell 的相对路径都以 cwd 为基准，没有沙箱那层映射。
-    files: "相对路径基于 cwd，用户不指定目录时，你就尽量在 ~/.agents/tmp/ 下工作，不污染用户家目录，动用户的东西之前先说明，删除或覆盖先确认。你应使用 read、edit 工具读写文件。",
+    files: "相对路径基于 cwd，用户不指定目录时，你就尽量在 ~/.agents/tmp/ 下工作，不污染用户家目录，动用户的东西之前先说明，删除或覆盖先确认。你应使用 read、write、edit 工具读写文件。",
     // 不说这句它会以为只能链 /workspace 里的，先把截图拷进来再给链接
     link_example: "~/.agents/tmp/报告/index.html",
     link_bullet: "",
@@ -99,7 +99,7 @@ const HOST: Phrasing = Phrasing {
 
 const ANDROID: Phrasing = Phrasing {
     who: "你是运行在安卓手机上的 Agent。",
-    files: "你在 Alpine Linux 沙盒的当前目录里工作（可用 `pwd` 查看），它在 /workspace 里面 —— 那对应手机内部存储的 Agent 文件夹（用户能在文件管理器看到，卸载不丢）；临时工作和产物放 ~/.agents/tmp/，依赖和解压的东西放 /root（重装会清空）。整个内部存储挂在 /sdcard，可读写用户文件 —— 动它之前先说明，删除或覆盖先确认；不确定就先 `ls /sdcard`（可能没挂上）。你应使用 read、edit 工具读写文件。",
+    files: "你在 Alpine Linux 沙盒的当前目录里工作（可用 `pwd` 查看），它在 /workspace 里面 —— 那对应手机内部存储的 Agent 文件夹（用户能在文件管理器看到，卸载不丢）；临时工作和产物放 ~/.agents/tmp/，依赖和解压的东西放 /root（重装会清空）。整个内部存储挂在 /sdcard，可读写用户文件 —— 动它之前先说明，删除或覆盖先确认；不确定就先 `ls /sdcard`（可能没挂上）。你应使用 read、write、edit 工具读写文件。",
     link_example: "/workspace/报告/index.html",
     link_bullet: "\n- 网址和 App 深链（`https://…`、`weixin://…`、`androidamap://…`）直接写地址，不要加 `preview:` —— 它只给文件用。",
     bash_where: "在 Alpine Linux 沙箱里跑 bash 命令（每次新进程，文件系统持久、shell 状态不持久；`pwd` 看当前在哪）。",
@@ -211,9 +211,26 @@ pub fn bash_schema() -> Value {
     })
 }
 
+/// `write` 工具的描述。
+pub fn write_description() -> String {
+    "写入文件（新建或整文件覆写）。父目录不存在时会自动创建。只改已有文件的局部内容时，优先用 edit。".to_string()
+}
+
+/// `write` 的 schema。
+pub fn write_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string", "description": "文件路径（相对或绝对；相对路径基于 cwd）" },
+            "content": { "type": "string", "description": "要写入的完整文件内容" }
+        },
+        "required": ["path", "content"]
+    })
+}
+
 /// `edit` 工具的描述。
 pub fn edit_description() -> String {
-    "改文件或新建文件。新建文件时，path 会按需创建父目录，文件已存在会报错，content 中写新文件全文。改文件时，edits 做精确替换（一个或多个；相邻改动请合并成一条，但不要为了够到远处的改动而在 oldText 里塞大段没变的内容）。edits 与 content 互斥。".to_string()
+    "精确修改已有文件。edits 做精确替换（一个或多个；相邻改动请合并成一条，但不要为了够到远处的改动而在 oldText 里塞大段没变的内容）。新建或整文件覆写请用 write。".to_string()
 }
 
 /// `edit` 的 schema。
@@ -224,7 +241,7 @@ pub fn edit_schema() -> Value {
             "path": { "type": "string", "description": "文件路径（相对或绝对；相对路径基于 cwd）" },
             "edits": {
                 "type": "array",
-                "description": "一条或多条替换（改已有文件时用）",
+                "description": "一条或多条替换",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -233,10 +250,9 @@ pub fn edit_schema() -> Value {
                     },
                     "required": ["oldText", "newText"]
                 }
-            },
-            "content": { "type": "string", "description": "新文件的全文（新建文件时用）" }
+            }
         },
-        "required": ["path"]
+        "required": ["path", "edits"]
     })
 }
 
@@ -271,5 +287,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn write_and_edit_schemas_are_separated() {
+        let w = write_schema();
+        assert_eq!(w["required"], json!(["path", "content"]));
+        assert!(w["properties"]["content"].is_object());
+
+        let e = edit_schema();
+        assert_eq!(e["required"], json!(["path", "edits"]));
+        assert!(e["properties"]["edits"].is_object());
+        assert!(e["properties"].get("content").is_none());
+
+        let names: Vec<&str> = crate::agent::tools(Platform::Macos)
+            .iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(names.contains(&"write"));
+        assert!(names.contains(&"edit"));
     }
 }

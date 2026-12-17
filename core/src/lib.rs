@@ -902,6 +902,34 @@ impl Core {
         .await?
     }
 
+    /// 写入文件（`write` 工具：新建或整文件覆写）。同步本地 I/O，包一层 `spawn_blocking`。
+    pub async fn write_file(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> anyhow::Result<linux::WrittenFile> {
+        self.write_file_in(path, content, None).await
+    }
+
+    pub async fn write_file_in(
+        &self,
+        path: &str,
+        content: &str,
+        workdir: Option<&std::path::Path>,
+    ) -> anyhow::Result<linux::WrittenFile> {
+        let sb = self
+            .state
+            .linux()
+            .ok_or_else(|| anyhow::anyhow!("Linux 沙箱未初始化"))?;
+        let path = path.to_string();
+        let content = content.to_string();
+        let workdir = workdir.map(std::path::Path::to_path_buf);
+        tokio::task::spawn_blocking(move || {
+            sb.write_file_in(&path, &content, workdir.as_deref())
+        })
+        .await?
+    }
+
     pub fn port(&self) -> u16 {
         self.state.port.load(Ordering::Relaxed)
     }

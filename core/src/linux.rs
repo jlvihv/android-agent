@@ -203,7 +203,7 @@ pub enum ReadResult {
     Image(crate::imaging::Encoded),
 }
 
-/// `edit` 工具的 create 模式建出来的文件。
+/// `create_file` 建出来的文件。
 ///
 /// 只回「建好了、多少行 / 字节」：内容是模型自己刚写进来的，原样回显纯属浪费
 /// 上下文（`edit` 回 diff 是因为它没写过改动后的全文）。
@@ -211,6 +211,14 @@ pub enum ReadResult {
 pub struct CreatedFile {
     pub lines: usize,
     pub bytes: usize,
+}
+
+/// `write` 工具写入的结果（新建或整文件覆写）。
+#[derive(Debug)]
+pub struct WrittenFile {
+    pub lines: usize,
+    pub bytes: usize,
+    pub existed: bool,
 }
 
 /// proot 沙箱的配置（安卓；桌面上的 `just dev` 也是它）。桌面不用它 ——
@@ -2969,6 +2977,35 @@ impl LinuxSandbox {
         })
     }
 
+    /// `write` 工具：写入完整文件内容（新建或覆写已有文件，父目录按需自动创建）。
+    pub fn write_file(&self, guest_path: &str, content: &str) -> anyhow::Result<WrittenFile> {
+        self.write_file_in(guest_path, content, None)
+    }
+
+    pub fn write_file_in(
+        &self,
+        guest_path: &str,
+        content: &str,
+        workdir: Option<&Path>,
+    ) -> anyhow::Result<WrittenFile> {
+        let host = self.resolve_new_path_in(guest_path, workdir)?;
+        anyhow::ensure!(!host.is_dir(), "路径是目录，不能作为文件写入: {guest_path}");
+        let existed = host.exists();
+
+        if let Some(dir) = host.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| anyhow::anyhow!("建目录失败 {}: {e}", dir.display()))?;
+        }
+        atomic_write(&host, content.as_bytes())
+            .map_err(|e| anyhow::anyhow!("写入失败 {guest_path}: {e}"))?;
+
+        Ok(WrittenFile {
+            lines: content.lines().count(),
+            bytes: content.len(),
+            existed,
+        })
+    }
+
     /// 目标已存在时，把模型写好的内容放到临时目录，返回**模型看到的路径**。
     ///
     /// 落点就是 `bash` 输出溢出的那个目录（见 `Layout::spills`：沙箱里是 rootfs 的
@@ -4009,6 +4046,57 @@ mod tests {
             .to_string();
         assert!(err.contains("沙箱外"), "{err}");
         assert!(!outside.join("evil.txt").exists(), "不能写到沙箱外面去");
+
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn write_file_creates_overwrites_and_rejects_dir_and_escape() {
+        let t = TempRoot::new("writefile");
+        let sb = t.sandbox();
+        let outside = std::env::temp_dir().join(format!("agent-write-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 新建文件 + 自动创建父目录
+        let created = sb
+            .write_file("/workspace/nested/a/note.txt", "hello\nworld\n")
+            .unwrap();
+        assert!(!created.existed);
+        assert_eq!(created.lines, 2);
+        assert_eq!(created.bytes, 12);
+        assert_eq!(
+            std::fs::read_to_string(t.dir.join("workspace/nested/a/note.txt")).unwrap(),
+            "hello\nworld\n"
+        );
+
+        // 覆写已有文件
+        let overwritten = sb
+            .write_file("/workspace/nested/a/note.txt", "updated")
+            .unwrap();
+        assert!(overwritten.existed);
+        assert_eq!(overwritten.lines, 1);
+        assert_eq!(overwritten.bytes, 7);
+        assert_eq!(
+            std::fs::read_to_string(t.dir.join("workspace/nested/a/note.txt")).unwrap(),
+            "updated"
+        );
+
+        // 拒绝写入目录
+        let dir_err = sb
+            .write_file("/workspace/nested/a", "nope")
+            .unwrap_err()
+            .to_string();
+        assert!(dir_err.contains("目录"), "{dir_err}");
+
+        // 拒绝符号链接越界
+        std::os::unix::fs::symlink(&outside, t.dir.join("workspace/link")).unwrap();
+        let esc_err = sb
+            .write_file("/workspace/link/evil.txt", "x")
+            .unwrap_err()
+            .to_string();
+        assert!(esc_err.contains("沙箱外"), "{esc_err}");
+        assert!(!outside.join("evil.txt").exists());
 
         let _ = std::fs::remove_dir_all(&outside);
     }

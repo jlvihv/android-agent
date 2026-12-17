@@ -13,6 +13,7 @@
     <string name="notif_phase_writing">正在写回复…</string>
     <string name="notif_tool_bash">运行 %1$s</string>
     <string name="notif_tool_read">读取 %1$s</string>
+    <string name="notif_tool_write">写入 %1$s</string>
     <string name="notif_tool_edit">编辑 %1$s</string>
     <string name="notif_tool_other">运行 %1$s</string>
     <string name="notif_more_sessions">（另有 %1$d 个会话在跑）</string>

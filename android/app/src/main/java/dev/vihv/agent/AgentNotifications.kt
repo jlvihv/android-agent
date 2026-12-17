@@ -342,6 +342,7 @@ object AgentNotifications {
         return when (s.tool) {
             "bash" -> ctx.getString(R.string.notif_tool_bash, what)
             "read" -> ctx.getString(R.string.notif_tool_read, what)
+            "write" -> ctx.getString(R.string.notif_tool_write, what)
             "edit" -> ctx.getString(R.string.notif_tool_edit, what)
             else -> ctx.getString(R.string.notif_tool_other, what)
         }
@@ -369,7 +370,7 @@ object AgentNotifications {
         s.phase == Phase.DONE && s.ok && !s.stopped -> R.drawable.ic_notif_done
         s.phase != Phase.TOOL -> R.drawable.ic_notif_work
         s.tool == "bash" -> R.drawable.ic_notif_shell
-        s.tool == "read" || s.tool == "edit" -> R.drawable.ic_notif_file
+        s.tool == "read" || s.tool == "write" || s.tool == "edit" -> R.drawable.ic_notif_file
         else -> R.drawable.ic_notif_work
     }
 

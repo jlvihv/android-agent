@@ -63,6 +63,11 @@ fn build_tools(p: Platform) -> Vec<ToolSpec> {
             schema: prompt::bash_schema,
         },
         ToolSpec {
+            name: "write",
+            description: prompt::write_description(),
+            schema: prompt::write_schema,
+        },
+        ToolSpec {
             name: "edit",
             description: prompt::edit_description(),
             schema: prompt::edit_schema,
@@ -333,7 +338,7 @@ impl ChatSession {
             self.updated_at = now_ms();
             if !self.messages.is_empty() {
                 self.messages.push(ChatMessage::System(format!(
-                    "工作目录已切换到：{dir}（后续 bash 的 cwd 以及 read/edit 的相对路径均以此目录为基准）。"
+                    "工作目录已切换到：{dir}（后续 bash 的 cwd 以及 read/write/edit 的相对路径均以此目录为基准）。"
                 )));
                 return true;
             }
@@ -3197,31 +3202,6 @@ async fn pump_live_output(
 }
 
 /// 把工具参数里的 `edits` 数组解成 `editor::Edit`。
-/// `edit` 的两个模式：`content` 是新建、`edits` 是改；只能给一个。
-#[derive(Debug)]
-enum EditMode<'a> {
-    Create(&'a str),
-    Replace,
-}
-
-fn edit_mode(args: &Value) -> anyhow::Result<EditMode<'_>> {
-    match (args.get("content"), args.get("edits")) {
-        (Some(content), None) => {
-            let text = content
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("content 必须是字符串"))?;
-            Ok(EditMode::Create(text))
-        }
-        (None, Some(_)) => Ok(EditMode::Replace),
-        (Some(_), Some(_)) => {
-            anyhow::bail!("edits 和 content 只能给一个：改已有文件用 edits，新建文件用 content")
-        }
-        (None, None) => {
-            anyhow::bail!("缺少 edits 或 content：改已有文件用 edits，新建文件用 content")
-        }
-    }
-}
-
 fn parse_edits(args: &Value) -> anyhow::Result<Vec<crate::editor::Edit>> {
     let arr = args
         .get("edits")
@@ -3451,6 +3431,28 @@ async fn execute_tool(
         };
     }
 
+    if name == "write" {
+        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        if path.is_empty() {
+            return ToolOutcome::error("缺少参数 path");
+        }
+        let Some(content) = args.get("content") else {
+            return ToolOutcome::error("缺少参数 content");
+        };
+        let Some(content) = content.as_str() else {
+            return ToolOutcome::error("content 必须是字符串");
+        };
+        let path = &in_cwd(path, &cwd);
+
+        return match core.write_file_in(path, content, workdir.as_deref()).await {
+            Ok(w) => {
+                let verb = if w.existed { "已覆写" } else { "已创建" };
+                ToolOutcome::text(format!("{verb} {path}（{} 行 / {} 字节）", w.lines, w.bytes))
+            }
+            Err(e) => ToolOutcome::error(format!("{e:#}")),
+        };
+    }
+
     if name == "edit" {
         let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
         if path.is_empty() {
@@ -3458,21 +3460,10 @@ async fn execute_tool(
         }
         let path = &in_cwd(path, &cwd);
 
-        // 两个模式：`edits` 改已有文件，`content` 新建文件。只能给一个 ——
-        // 两个都给 / 都不给都报错，不做“聪明”的猜测（猜错了要么盖掉原文、
-        // 要么改到错的地方）。
-        let mode = match edit_mode(&args) {
-            Ok(m) => m,
-            Err(e) => return ToolOutcome::error(format!("{e:#}")),
-        };
-        if let EditMode::Create(content) = mode {
-            return match core.create_file_in(path, content, workdir.as_deref()).await {
-                Ok(c) => ToolOutcome::text(format!(
-                    "已创建 {path}（{} 行 / {} 字节）",
-                    c.lines, c.bytes
-                )),
-                Err(e) => ToolOutcome::error(format!("{e:#}")),
-            };
+        if args.get("edits").is_none() && args.get("content").is_some() {
+            return ToolOutcome::error(
+                "edit 只用于修改已有文件（需传 edits）；新建或覆写文件请改用 write 工具",
+            );
         }
 
         let edits = match parse_edits(&args) {

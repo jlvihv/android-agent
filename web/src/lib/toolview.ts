@@ -141,10 +141,14 @@ const FACES: Record<string, ToolFace> = {
     primary: "command",
     summary: (a) => firstLine(a.command) || "执行命令",
   },
+  write: {
+    icon: "newfile",
+    title: "写入文件",
+    primary: "path",
+    summary: (a) => `写入 ${pathOr(a, "文件")}`,
+  },
   edit: {
-    // 图标和说法都看 `content` / `edits`（核心用这两个参数区分新建 / 改写，
-    // 见 `edit_mode`）—— 两个都给是报错的用法，认 `content` 就行（那一行也会
-    // 是红的）。所以 `edit` 的 icon / title / summary 是函数，不是常量。
+    // 兼容历史会话里 `edit` 带 `content` 新建文件的记录（新工具已拆为独立的 `write`）。
     icon: "pencil",
     title: "编辑文件",
     primary: "path",

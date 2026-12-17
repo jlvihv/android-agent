@@ -318,15 +318,15 @@ pub fn string_arg(args: &str, key: &str) -> Option<String> {
     Some(out)
 }
 
-/// 工具那一行的细节：`bash` 取命令行第一行，`read` / `edit` 取路径。
+/// 工具那一行的细节：`bash` 取命令行第一行，`read` / `write` / `edit` 取路径。
 ///
-/// 这里是**原样的事实**（命令 / 路径），「读取 / 编辑」这类动词在壳的
+/// 这里是**原样的事实**（命令 / 路径），「读取 / 写入 / 编辑」这类动词在壳的
 /// `strings.xml` 里 —— 通知栏的话术是界面的事。
 pub fn tool_detail(name: &str, args: &str) -> Option<String> {
     let raw = match name {
         // 一份脚本可以好几行，而通知栏只有一行 —— 取第一行（和前端同一口径）
         "bash" => string_arg(args, "command")?,
-        "read" | "edit" => string_arg(args, "path")?,
+        "read" | "write" | "edit" => string_arg(args, "path")?,
         _ => return None,
     };
     let line = one_line(&raw);
