@@ -433,8 +433,10 @@
    *
    * 不能太小：流式时内容刚长高一截、滚动事件还没派发，一算就超过阈值，会把
    * 「程序刚滚到底」误判成「用户往上翻了」，之后再也不会跟。
+   * 消息底部增加了操作按钮栏（约 34–40px），适当放宽贴底阈值到 80px，
+   * 避免视觉上已经在最底时因为按钮栏高度略超 48px 而漏掉贴底判定。
    */
-  const NEAR_BOTTOM = 48;
+  const NEAR_BOTTOM = 80;
 
   /**
    * 输出在长的时候跟到最底下，像终端一样。
@@ -481,6 +483,9 @@
   const toBottom = () => {
     if (!scroller) return;
     scroller.scrollTop = scroller.scrollHeight;
+    // 同步 lastTop：否则内容曾缩高/收窗后，下一次异步 scroll 事件里
+    // `el.scrollTop < lastTop - 1` 会把程序滚到底误判成用户往上翻而解除贴底。
+    lastTop = scroller.scrollTop;
     // 观察层跟着刷一下（`gap` 是推导出来的）：不刷的话「回到最新」要等下一个
     // 滚动事件才收起来。
     measure();
@@ -650,7 +655,7 @@
   /**
    * 「回到最新」的显示门槛（px）。
    *
-   * 比 `NEAR_BOTTOM`（48，判贴底）大一截：48 那块是「差不多就在底部」的
+   * 比 `NEAR_BOTTOM`（80，判贴底）大一截：80 那块是「差不多就在底部」的
    * 缓冲区，一进去按钮就冒出来会显得毛躁。
    */
   const JUMP_GAP = 120;
@@ -789,7 +794,7 @@
   $effect(() => {
     void contentH;
     void viewH;
-    if (untrack(() => pinned)) toBottom();
+    if (untrack(() => pinned && !loadingEarlier)) toBottom();
   });
 
   // `scrollend` 有就用它（惯性滑完立刻发，比 150ms 准）；老内核靠那个超时兜底。
@@ -974,7 +979,7 @@
         </p>
       {/if}
       {#if !queued}
-        <div class="flex items-center gap-1 pr-0.5 text-faint">
+        <div class="flex items-center gap-1 self-start pl-0.5 text-faint">
           {#if text}
             <button
               type="button"
@@ -1116,15 +1121,12 @@
                   onclick={() => void copyText(copyKey, replyText)}
                   aria-label={copiedKey === copyKey ? "已复制" : "复制回复"}
                   title={copiedKey === copyKey ? "已复制" : "复制最后一段回复"}
-                  class="tap-y flex items-center gap-1 rounded-full px-1.5 py-1 text-meta hover:bg-surface hover:text-fg"
+                  class="tap-y grid size-7 place-items-center rounded-full hover:bg-surface hover:text-fg"
                 >
                   <Icon
                     name={copiedKey === copyKey ? "check" : "copy"}
                     size={15}
                   />
-                  {#if copiedKey === copyKey}
-                    <span>已复制</span>
-                  {/if}
                 </button>
               </div>
             {/if}
