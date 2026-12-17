@@ -65,11 +65,14 @@ pub fn probe_status() -> Option<VirtualDesktopStatus> {
 }
 
 impl VirtualDesktop {
-    /// 启动期自动拉起：仅在 `AGENT_VIRTUAL_DISPLAY=on` 时立即启动；
-    /// 默认 `auto` 模式下不在启动时常驻占用资源，而是在 Web UI 点击「远程桌面」时按需拉起。
+    /// 启动期自动拉起：
+    /// - `auto`（默认）：无头 Linux（既无 `DISPLAY` 也无 `WAYLAND_DISPLAY`）自动拉起，保证 GUI/Chrome 随时可用；有物理桌面时待机，由 Web UI 按需拉起。
+    /// - `on`：无论环境如何，启动时立即拉起。
+    /// - `off`：禁用。
     pub fn auto_start() -> Option<Self> {
         let mode = parse_mode(std::env::var("AGENT_VIRTUAL_DISPLAY").ok().as_deref());
-        if !should_auto_start_on_boot(mode) {
+        let has_display = env_non_empty("DISPLAY") || env_non_empty("WAYLAND_DISPLAY");
+        if !should_auto_start_on_boot(mode, cfg!(target_os = "linux"), has_display) {
             return None;
         }
         Some(Self::start_now())
@@ -358,6 +361,13 @@ fn parse_mode(raw: Option<&str>) -> Mode {
     }
 }
 
+fn env_non_empty(key: &str) -> bool {
+    std::env::var(key)
+        .ok()
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
 fn is_supported(mode: Mode, is_linux: bool) -> bool {
     match mode {
         Mode::Off => false,
@@ -366,8 +376,12 @@ fn is_supported(mode: Mode, is_linux: bool) -> bool {
     }
 }
 
-fn should_auto_start_on_boot(mode: Mode) -> bool {
-    matches!(mode, Mode::On)
+fn should_auto_start_on_boot(mode: Mode, is_linux: bool, has_display: bool) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::On => true,
+        Mode::Auto => is_linux && !has_display,
+    }
 }
 
 fn parse_geometry(raw: Option<&str>) -> String {
@@ -493,9 +507,11 @@ mod tests {
         assert!(is_supported(Mode::On, false));
         assert!(!is_supported(Mode::Off, true));
 
-        assert!(!should_auto_start_on_boot(Mode::Auto));
-        assert!(should_auto_start_on_boot(Mode::On));
-        assert!(!should_auto_start_on_boot(Mode::Off));
+        assert!(should_auto_start_on_boot(Mode::Auto, true, false));
+        assert!(!should_auto_start_on_boot(Mode::Auto, true, true));
+        assert!(!should_auto_start_on_boot(Mode::Auto, false, false));
+        assert!(should_auto_start_on_boot(Mode::On, false, true));
+        assert!(!should_auto_start_on_boot(Mode::Off, true, false));
     }
 
     #[test]
