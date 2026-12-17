@@ -1534,7 +1534,7 @@ struct WeatherBody {
 /// `POST /api/mcp` → `agent mcp …`（`{argv, workdir?}`）。
 ///
 /// 回 `text/plain`：就是给模型看的那段文字，出错时以 `错误：` 开头（CLI 据此以非 0
-/// 退出）。`workdir` 是命令的 cwd（`$AGENT_WORKDIR`）：工具回的图片落在它下面的
+/// 退出）。`workdir` 是命令的 cwd（`$(pwd)`）：工具回的图片落在它下面的
 /// `mcp/`，一个会话的东西都在那个会话的目录里。宿主模式没有会话目录（cwd 是用户的
 /// 项目，不往里写），落在临时目录。
 async fn mcp_run(State(st): State<Arc<AppState>>, Json(body): Json<McpBody>) -> Response {

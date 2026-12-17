@@ -1906,7 +1906,6 @@ impl LinuxSandbox {
         let port = self.agent_port.load(Ordering::Relaxed);
         if port != 0 {
             env.insert("AGENT_PORT".into(), port.to_string());
-            env.insert("AGENT_BASE".into(), format!("http://127.0.0.1:{port}"));
         }
         if let Some(t) = self.agent_token_value() {
             env.insert("AGENT_TOKEN".into(), t);
@@ -2121,7 +2120,6 @@ impl LinuxSandbox {
         let port = self.agent_port.load(Ordering::Relaxed);
         if port != 0 {
             env.insert("AGENT_PORT".into(), port.to_string());
-            env.insert("AGENT_BASE".into(), format!("http://127.0.0.1:{port}"));
         }
         if let Some(t) = self.agent_token_value() {
             env.insert("AGENT_TOKEN".into(), t);
@@ -2349,24 +2347,16 @@ impl LinuxSandbox {
         Ok(r)
     }
 
-    /// 一条命令自己的环境（常驻 shell 的作业里 `export`）：所在目录，以及核心的
-    /// 端口 / 凭据（它们可能在常驻 shell 起来之后才定下来，所以每条命令现给）。
-    fn job_env(&self, cwd: &str, workdir: Option<&Path>) -> Vec<(String, String)> {
+    /// 一条命令自己的环境（常驻 shell 的作业里 `export`）：核心的端口 / 凭据
+    /// （它们可能在常驻 shell 起来之后才定下来，所以每条命令现给）。
+    fn job_env(&self) -> Vec<(String, String)> {
         let mut env = match &self.mode {
-            Mode::Native { workspace } => {
-                let ws = workdir
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| native_workspace(workspace));
-                let mut e = self.host_env();
-                e.push(("AGENT_WORKDIR".into(), ws.display().to_string()));
-                e
-            }
-            Mode::Proot(_) => vec![("AGENT_WORKDIR".into(), cwd.to_string())],
+            Mode::Native { .. } => self.host_env(),
+            Mode::Proot(_) => Vec::new(),
         };
         let port = self.agent_port.load(Ordering::Relaxed);
         if port != 0 {
             env.push(("AGENT_PORT".into(), port.to_string()));
-            env.push(("AGENT_BASE".into(), format!("http://127.0.0.1:{port}")));
         }
         if let Some(t) = self.agent_token_value() {
             env.push(("AGENT_TOKEN".into(), t));
@@ -2410,8 +2400,10 @@ impl LinuxSandbox {
                 .to_string(),
             Mode::Proot(_) => self.session_cwd(session),
         };
-        let mut env = self.job_env(&cwd, workdir);
-        env.push(("AGENT_RUN_ID".into(), id.clone()));
+        let mut env = self.job_env();
+        if matches!(self.mode, Mode::Proot(_)) {
+            env.push(("AGENT_RUN_ID".into(), id.clone()));
+        }
         if let Some(sid) = session {
             env.push(("AGENT_SESSION_ID".into(), sid.to_string()));
         }
@@ -2540,14 +2532,10 @@ impl LinuxSandbox {
                 // 环境是**宿主的**（见 `host_env`）
                 cmd.current_dir(&ws);
                 cmd.envs(self.host_env());
-                // 命令自己看「我在哪个目录」：设备命令（比如 `agent screenshot`）
-                // 靠它决定东西往哪落。桌面下给的是真路径
-                cmd.env("AGENT_WORKDIR", &ws);
             }
             Mode::Proot(cfg) => {
                 cmd.env_clear();
                 cmd.envs(self.guest_env(cfg));
-                cmd.env("AGENT_WORKDIR", &cwd);
                 if let Some(tmp) = &cfg.tmp {
                     let _ = std::fs::create_dir_all(tmp);
                 }
@@ -4035,7 +4023,7 @@ mod tests {
 
         let r = sb
             .run(
-                "pwd; echo WORKDIR=$AGENT_WORKDIR; echo SID=$AGENT_SESSION_ID; touch 落在这里.txt",
+                "pwd; echo \"EXTRA=${AGENT_WORKDIR:-}|${AGENT_BASE:-}|${AGENT_RUN_ID:-}\"; echo SID=$AGENT_SESSION_ID; touch 落在这里.txt",
                 Duration::from_secs(10),
                 Some(sid),
             )
@@ -4045,9 +4033,7 @@ mod tests {
         let pwd = std::fs::canonicalize(lines.next().unwrap().trim()).unwrap();
         let root = std::fs::canonicalize(&t.dir).unwrap();
         assert_eq!(pwd, root, "桌面的 cwd 应该就是 workspace");
-        // 设备命令（截图那些）靠它决定东西往哪落：桌面给真路径
-        let workdir = lines.next().unwrap().trim_start_matches("WORKDIR=");
-        assert_eq!(std::fs::canonicalize(workdir).unwrap(), root);
+        assert_eq!(lines.next().unwrap(), "EXTRA=||");
         assert_eq!(lines.next().unwrap(), format!("SID={sid}"));
         assert!(t.dir.join("落在这里.txt").is_file());
         assert!(

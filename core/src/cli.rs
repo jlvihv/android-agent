@@ -338,11 +338,11 @@ const PRELUDE: &str = r#"#!/bin/sh
 # agent —— 由核心按这台机器生成（core/src/cli.rs），别手改。`agent help` 看用法。
 set -eu
 
-BASE="${AGENT_BASE:-http://127.0.0.1:${AGENT_PORT:-}}"
-if [ -z "$BASE" ] || [ "$BASE" = "http://127.0.0.1:" ]; then
+if [ -z "${AGENT_PORT:-}" ]; then
   echo "AGENT_PORT 没设 —— 不是在 agent 的 bash 里跑？" >&2
   exit 1
 fi
+BASE="http://127.0.0.1:${AGENT_PORT}"
 # 核心的接口要凭据（手机上别的 App 也能连 127.0.0.1）。核心通过环境变量给。
 AUTH="x-agent-token: ${AGENT_TOKEN:-}"
 
@@ -653,22 +653,22 @@ const SHIZUKU_BODY: &str = r#"    shift || true
     say "$(post /api/shizuku "{\"argv\":$(json_args "$@")}")""#;
 
 const PHONE_BODY: &str = r#"    _name="$cmd"; shift || true
-    # 截屏默认落到当前工作目录下面的 screenshots/（核心把它注在 ${AGENT_WORKDIR} 里）。
+    # 截屏默认落到当前工作目录下面的 screenshots/。
     # 显式给了 --path 就按给的来。
-    if [ "$_name" = "screenshot" ] && [ $# -eq 0 ] && [ -n "${AGENT_WORKDIR:-}" ]; then
-      set -- --path "${AGENT_WORKDIR}/screenshots/shot-$(date +%Y%m%d-%H%M%S).png"
+    if [ "$_name" = "screenshot" ] && [ $# -eq 0 ]; then
+      set -- --path "$(pwd)/screenshots/shot-$(date +%Y%m%d-%H%M%S).png"
     fi
     _body="{\"cmd\":\"$_name\",\"argv\":$(json_args "$@")}"
     say "$(post /api/device "$_body")""#;
 
-// 工具回的图片落在当前目录下（`$AGENT_WORKDIR`，核心那边见 `http::mcp_run`）。
+// 工具回的图片落在当前目录下（`$(pwd)`，核心那边见 `http::mcp_run`）。
 // 出错时核心回的文字以「错误：」开头 —— 变成非 0 退出码，`&&` 链才会断。
 //
 // 拼好的 JSON 先落变量再交给 `say`：`say "$(post … "…$(…)" …)"` 这种里外三层的
 // 引号在 macOS 的老 bash（/bin/sh 3.2）里会被拆词，body 从逗号处断成两截，
 // 核心只看到 `"argv":[…]` 和 `"workdir":…` 两段，报 invalid type: string。
 const MCP_BODY: &str = r#"    shift || true
-    _body="{\"argv\":$(json_args "$@"),\"workdir\":\"$(esc "${AGENT_WORKDIR:-}")\"}"
+    _body="{\"argv\":$(json_args "$@"),\"workdir\":\"$(esc "$(pwd)")\"}"
     say "$(post /api/mcp "$_body")""#;
 
 const FILES_BODY: &str = r#"    shift || true
@@ -842,7 +842,10 @@ mod tests {
             ),
             (
                 &["mcp", "list"],
-                serde_json::json!({"argv": ["list"], "workdir": "/wd"}),
+                serde_json::json!({
+                    "argv": ["list"],
+                    "workdir": std::fs::canonicalize(&dir).unwrap().display().to_string(),
+                }),
             ),
             (
                 &["weather", "current", "--lat", "1", "--lon", "2"],
@@ -853,11 +856,11 @@ mod tests {
             let out = std::process::Command::new("sh")
                 .arg(&path)
                 .args(args)
+                .current_dir(&dir)
                 .env("PATH", &path_env)
                 .env("AGENT_PORT", "1")
                 .env("AGENT_TOKEN", "t")
                 .env("AGENT_SESSION_ID", "sess-1")
-                .env("AGENT_WORKDIR", "/wd")
                 .output()
                 .expect("跑不了 sh");
             let body = String::from_utf8_lossy(&out.stdout).trim().to_string();

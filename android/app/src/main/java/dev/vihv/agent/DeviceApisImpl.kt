@@ -622,7 +622,7 @@ class DeviceApisImpl(private val app: android.app.Application) : PhoneHost {
         if (bmp == null) return fail("capture_failed", err ?: "截屏没拿到图")
 
         // 落点：`--path` 是**沙箱里的路径**（`agent screenshot` 默认就给
-        // `$AGENT_WORKDIR/screenshots/shot-….png`，也就是本会话自己的目录下面）。
+        // `$(pwd)/screenshots/shot-….png`，也就是当前会话工作目录下面）。
         val asked = args.get("path") ?: args.positional.getOrNull(1)
         val f = shotTarget(asked) ?: run {
             bmp.recycle()
