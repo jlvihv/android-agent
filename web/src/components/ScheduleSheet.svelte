@@ -28,6 +28,7 @@
     session_mode: SessionMode;
     session_id: string | null;
     session_title: string | null;
+    condition_cmd: string | null;
     enabled: boolean;
     running: boolean;
     created_at: number;
@@ -68,6 +69,7 @@
   let weeklyDays = $state<number[]>([1, 2, 3, 4, 5]);
   let weeklyTime = $state("09:00");
   let cronExpr = $state("0 9 * * 1-5");
+  let conditionCmd = $state("");
   let sessionMode = $state<SessionMode>("reuse");
   let sessionId = $state("");
   let enabled = $state(true);
@@ -146,6 +148,8 @@
         return "运行中";
       case "queued":
         return "已排队";
+      case "skipped":
+        return "未触发";
       case "missed":
         return "已错过";
       case "error":
@@ -198,6 +202,7 @@
     weeklyDays = [1, 2, 3, 4, 5];
     weeklyTime = "09:00";
     cronExpr = "0 9 * * 1-5";
+    conditionCmd = "";
     const def = defaultSessionForForm();
     sessionMode = def.mode;
     sessionId = def.sid;
@@ -216,6 +221,7 @@
     weeklyDays = [1, 2, 3, 4, 5];
     weeklyTime = "09:00";
     cronExpr = "0 9 * * 1-5";
+    conditionCmd = it.condition_cmd ?? "";
 
     if (it.kind === "once") {
       const ms = Number(it.spec);
@@ -289,6 +295,7 @@
         spec: buildSpec(),
         session_mode: sessionMode,
         session_id: sessionMode === "reuse" ? sessionId : null,
+        condition_cmd: conditionCmd.trim() || null,
         enabled,
       };
       const url =
@@ -467,6 +474,11 @@
                   <span class="rounded-full bg-control px-2 py-0.5 text-fg">
                     {formatTrigger(it)}
                   </span>
+                  {#if it.condition_cmd}
+                    <span class="rounded-full bg-accent/15 px-2 py-0.5 text-accent">
+                      事件唤醒
+                    </span>
+                  {/if}
                   {#if it.session_mode === "reuse"}
                     <button
                       type="button"
@@ -509,6 +521,14 @@
             </div>
 
             <p class="mt-2 line-clamp-2 text-code text-muted">{it.prompt}</p>
+            {#if it.condition_cmd}
+              <p
+                class="mt-1.5 truncate rounded-lg bg-ink px-2 py-1 font-mono text-meta text-faint"
+                title={it.condition_cmd}
+              >
+                条件：{it.condition_cmd}
+              </p>
+            {/if}
 
             <div
               class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-faint"
@@ -676,6 +696,24 @@
             </p>
           {/if}
         </div>
+      </div>
+
+      <!-- 事件唤醒条件脚本（可选） -->
+      <div class="rounded-2xl bg-surface p-3.5">
+        <label class="block text-meta text-muted" for="sch-cond">
+          事件唤醒条件脚本（可选）
+        </label>
+        <textarea
+          id="sch-cond"
+          rows={2}
+          bind:value={conditionCmd}
+          spellcheck="false"
+          placeholder="例如：test -f /tmp/done.flag 或 curl -sf http://localhost:8080/health"
+          class="mt-1.5 w-full resize-none rounded-xl bg-ink px-3 py-2 font-mono text-code text-fg placeholder:text-faint"
+        ></textarea>
+        <p class="mt-1.5 text-meta text-faint">
+          留空则到点直接唤醒；填写 Shell 脚本后，到点先执行脚本，仅退出码为 0 时才唤醒 AI 并附带脚本输出，非 0 则静默跳过。
+        </p>
       </div>
 
       <!-- 会话唤醒设置 -->

@@ -28,6 +28,12 @@ const MAX_SLEEP_SECS: u64 = 60;
 /// 周期任务的最小间隔（秒）。
 const MIN_INTERVAL_SECS: u64 = 60;
 
+/// 事件唤醒条件脚本的执行超时（秒）。
+const CONDITION_TIMEOUT_SECS: u64 = 30;
+
+/// 注入到 AI 唤醒消息中的条件脚本输出最大字符数。
+const CONDITION_OUTPUT_MAX_CHARS: usize = 4000;
+
 /// HTTP 响应里的定时任务视图。
 #[derive(Clone, Debug, Serialize)]
 pub struct ScheduleView {
@@ -39,6 +45,7 @@ pub struct ScheduleView {
     pub session_mode: String,
     pub session_id: Option<String>,
     pub session_title: Option<String>,
+    pub condition_cmd: Option<String>,
     pub enabled: bool,
     pub running: bool,
     pub created_at: u64,
@@ -61,6 +68,8 @@ pub struct ScheduleInput {
     pub session_mode: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub condition_cmd: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -654,6 +663,7 @@ async fn to_view(st: &AppState, row: ScheduleRow) -> ScheduleView {
         session_mode: row.session_mode,
         session_id: row.session_id,
         session_title,
+        condition_cmd: row.condition_cmd,
         enabled: row.enabled,
         running,
         created_at: row.created_at,
@@ -666,11 +676,20 @@ async fn to_view(st: &AppState, row: ScheduleRow) -> ScheduleView {
     }
 }
 
+struct ValidatedSchedule {
+    name: String,
+    prompt: String,
+    spec: String,
+    session_id: Option<String>,
+    condition_cmd: Option<String>,
+    next_run_ms: Option<u64>,
+}
+
 async fn validate_input(
     st: &AppState,
     input: &ScheduleInput,
     now: u64,
-) -> Result<(String, String, String, Option<String>, Option<u64>), String> {
+) -> Result<ValidatedSchedule, String> {
     let name = input.name.trim().to_string();
     if name.is_empty() {
         return Err("任务名称不能为空".into());
@@ -704,6 +723,13 @@ async fn validate_input(
         }
     };
 
+    let condition_cmd = input
+        .condition_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let next_run_ms = if input.enabled {
         let next = compute_next_run(&kind, &spec, now)?;
         if kind == "once" && next.is_none() {
@@ -714,7 +740,14 @@ async fn validate_input(
         None
     };
 
-    Ok((name, prompt, spec, session_id, next_run_ms))
+    Ok(ValidatedSchedule {
+        name,
+        prompt,
+        spec,
+        session_id,
+        condition_cmd,
+        next_run_ms,
+    })
 }
 
 pub async fn list_views(st: &AppState) -> Result<Vec<ScheduleView>, String> {
@@ -733,21 +766,22 @@ pub async fn create(st: &AppState, input: ScheduleInput) -> Result<ScheduleView,
     let db = st.db().ok_or_else(|| "数据库未就绪".to_string())?;
     let now = now_ms();
     let kind = input.kind.trim().to_ascii_lowercase();
-    let (name, prompt, spec, session_id, next_run_ms) = validate_input(st, &input, now).await?;
+    let v = validate_input(st, &input, now).await?;
     let session_mode = input.session_mode.trim().to_ascii_lowercase();
 
     let row = ScheduleRow {
         id: gen_id(),
-        name,
-        prompt,
+        name: v.name,
+        prompt: v.prompt,
         kind,
-        spec,
+        spec: v.spec,
         session_mode,
-        session_id,
+        session_id: v.session_id,
+        condition_cmd: v.condition_cmd,
         enabled: input.enabled,
         created_at: now,
         updated_at: now,
-        next_run_ms,
+        next_run_ms: v.next_run_ms,
         last_run_ms: None,
         last_status: None,
         last_error: None,
@@ -766,18 +800,19 @@ pub async fn update(st: &AppState, id: &str, input: ScheduleInput) -> Result<Sch
         .ok_or_else(|| format!("定时任务不存在：{id}"))?;
     let now = now_ms();
     let kind = input.kind.trim().to_ascii_lowercase();
-    let (name, prompt, spec, session_id, next_run_ms) = validate_input(st, &input, now).await?;
+    let v = validate_input(st, &input, now).await?;
     let session_mode = input.session_mode.trim().to_ascii_lowercase();
 
-    existing.name = name;
-    existing.prompt = prompt;
+    existing.name = v.name;
+    existing.prompt = v.prompt;
     existing.kind = kind;
-    existing.spec = spec;
+    existing.spec = v.spec;
     existing.session_mode = session_mode;
-    existing.session_id = session_id;
+    existing.session_id = v.session_id;
+    existing.condition_cmd = v.condition_cmd;
     existing.enabled = input.enabled;
     existing.updated_at = now;
-    existing.next_run_ms = next_run_ms;
+    existing.next_run_ms = v.next_run_ms;
 
     db.put_schedule(&existing).map_err(|e| e.to_string())?;
     st.notify_schedules();
@@ -983,7 +1018,8 @@ fn update_status(
     id: &str,
     status: &str,
     err: Option<String>,
-    bump_run: bool,
+    touch_last_run: bool,
+    bump_count: bool,
     disable: bool,
 ) {
     let Some(db) = st.db() else {
@@ -993,8 +1029,10 @@ fn update_status(
         return;
     };
     let now = now_ms();
-    if bump_run {
+    if touch_last_run {
         row.last_run_ms = Some(now);
+    }
+    if bump_count {
         row.run_count = row.run_count.saturating_add(1);
     }
     row.last_status = Some(status.to_string());
@@ -1007,7 +1045,18 @@ fn update_status(
     let _ = db.put_schedule(&row);
 }
 
-/// 执行单次定时任务：唤醒已有会话或新建会话并运行一轮 agent。
+fn truncate_condition_output(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= CONDITION_OUTPUT_MAX_CHARS {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(CONDITION_OUTPUT_MAX_CHARS).collect();
+    out.push_str("\n…(输出已截断)");
+    out
+}
+
+/// 执行单次定时任务：若配置了事件条件脚本，先运行脚本（仅退出码 0 才唤醒 AI），
+/// 再唤醒已有会话或新建会话并运行一轮 agent。
 async fn execute_schedule(core: Core, id: String) {
     let st = core.state.clone();
     // 按任务 ID 防重入
@@ -1043,8 +1092,85 @@ async fn execute_schedule(core: Core, id: String) {
             Some("沙箱正在维护，跳过本次执行".into()),
             true,
             false,
+            false,
         );
         return;
+    }
+
+    // 事件唤醒：若配置了条件脚本，先在沙箱/宿主中执行；退出码非 0 则静默跳过，不消耗 LLM token。
+    let mut event_output: Option<String> = None;
+    let is_event = row
+        .condition_cmd
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if let Some(cmd) = row
+        .condition_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (sess_arg, workdir) = if row.session_mode == "reuse" {
+            let sid = row.session_id.as_deref().filter(|s| !s.is_empty());
+            let wd = if let Some(s) = sid {
+                st.chat
+                    .read()
+                    .await
+                    .get(s)
+                    .and_then(|sess| sess.workdir.clone())
+                    .map(std::path::PathBuf::from)
+            } else {
+                None
+            };
+            (sid, wd)
+        } else {
+            (None, None)
+        };
+
+        match core
+            .run_linux_in(
+                cmd,
+                Duration::from_secs(CONDITION_TIMEOUT_SECS),
+                sess_arg,
+                workdir.as_deref(),
+            )
+            .await
+        {
+            Ok(res) if res.timed_out => {
+                update_status(
+                    &st,
+                    &id,
+                    "error",
+                    Some(format!("条件脚本执行超时（{CONDITION_TIMEOUT_SECS}s）")),
+                    true,
+                    false,
+                    false,
+                );
+                return;
+            }
+            Ok(res) if res.code != 0 => {
+                update_status(&st, &id, "skipped", None, true, false, false);
+                return;
+            }
+            Ok(res) => {
+                let out = truncate_condition_output(&res.stdout);
+                if !out.is_empty() {
+                    event_output = Some(out);
+                }
+            }
+            Err(e) => {
+                update_status(
+                    &st,
+                    &id,
+                    "error",
+                    Some(format!("条件脚本执行失败：{e}")),
+                    true,
+                    false,
+                    false,
+                );
+                return;
+            }
+        }
     }
 
     let Some(provider) = st.llm() else {
@@ -1055,21 +1181,32 @@ async fn execute_schedule(core: Core, id: String) {
             Some("未配置模型，无法执行定时任务".into()),
             true,
             false,
+            false,
         );
         return;
     };
 
-    let wake_text = format!("[定时唤醒 · {}]\n{}", row.name, row.prompt);
+    let wake_text = if is_event {
+        match event_output {
+            Some(out) => format!(
+                "[事件唤醒 · {}]\n{}\n\n[触发脚本输出]\n{}",
+                row.name, row.prompt, out
+            ),
+            None => format!("[事件唤醒 · {}]\n{}", row.name, row.prompt),
+        }
+    } else {
+        format!("[定时唤醒 · {}]\n{}", row.name, row.prompt)
+    };
 
     if row.session_mode == "reuse" {
         let Some(sid) = row.session_id.clone().filter(|s| !s.is_empty()) else {
-            update_status(&st, &id, "error", Some("未绑定目标会话".into()), true, true);
+            update_status(&st, &id, "error", Some("未绑定目标会话".into()), true, false, true);
             return;
         };
 
         let exists = st.chat.read().await.get(&sid).is_some();
         if !exists {
-            update_status(&st, &id, "error", Some("目标会话已删除".into()), true, true);
+            update_status(&st, &id, "error", Some("目标会话已删除".into()), true, false, true);
             st.log(
                 "warn",
                 format!("定时任务 [{}] 目标会话 {sid} 已删除，已自动停用", row.name),
@@ -1085,16 +1222,17 @@ async fn execute_schedule(core: Core, id: String) {
                 Some(format!("恢复目标会话失败：{e}")),
                 true,
                 false,
+                false,
             );
             return;
         }
 
         if let Some(turn) = st.begin_turn(&sid) {
-            update_status(&st, &id, "running", None, true, false);
+            update_status(&st, &id, "running", None, true, true, false);
             st.log("info", format!("定时任务 [{}] 唤醒会话 {sid}", row.name));
             match agent::run_turn(&core, &provider, &wake_text, vec![], &sid, turn).await {
-                Ok(()) => update_status(&st, &id, "ok", None, false, false),
-                Err(e) => update_status(&st, &id, "error", Some(e.to_string()), false, false),
+                Ok(()) => update_status(&st, &id, "ok", None, false, false, false),
+                Err(e) => update_status(&st, &id, "error", Some(e.to_string()), false, false, false),
             }
         } else {
             // 会话正忙：排入该会话的消息队列，当前回合结束后自动接力执行
@@ -1107,7 +1245,7 @@ async fn execute_schedule(core: Core, id: String) {
             match st.enqueue(&sid, qm) {
                 Ok(()) => {
                     agent::continue_with_queued(&core, &provider, &sid);
-                    update_status(&st, &id, "queued", None, true, false);
+                    update_status(&st, &id, "queued", None, true, true, false);
                     st.log(
                         "info",
                         format!(
@@ -1123,6 +1261,7 @@ async fn execute_schedule(core: Core, id: String) {
                         "error",
                         Some("目标会话排队已满".into()),
                         true,
+                        false,
                         false,
                     );
                 }
@@ -1148,14 +1287,15 @@ async fn execute_schedule(core: Core, id: String) {
                 Some("新建会话启动失败".into()),
                 true,
                 false,
+                false,
             );
             return;
         };
-        update_status(&st, &id, "running", None, true, false);
+        update_status(&st, &id, "running", None, true, true, false);
         st.log("info", format!("定时任务 [{}] 新建会话 {sid}", row.name));
         match agent::run_turn(&core, &provider, &wake_text, vec![], &sid, turn).await {
-            Ok(()) => update_status(&st, &id, "ok", None, false, false),
-            Err(e) => update_status(&st, &id, "error", Some(e.to_string()), false, false),
+            Ok(()) => update_status(&st, &id, "ok", None, false, false, false),
+            Err(e) => update_status(&st, &id, "error", Some(e.to_string()), false, false, false),
         }
     }
 }
@@ -1167,7 +1307,7 @@ async fn execute_schedule(core: Core, id: String) {
 const CLI_USAGE: &str = "\
 用法：
   agent schedule list
-  agent schedule add --name <名称> --prompt <内容> <触发条件> [--session <id> | --new-session]
+  agent schedule add --name <名称> --prompt <内容> <触发条件> [--check <脚本>] [--session <id> | --new-session]
     触发条件（五选一）：
       --in <时长>                 如 30m / 2h（一次性，从现在起算）
       --at <时间>                 如 \"2026-12-15 09:00\" 或 \"09:30\"（一次性）
@@ -1175,6 +1315,8 @@ const CLI_USAGE: &str = "\
       --daily <HH:MM>             每天固定时刻，如 09:00
       --weekly <星期> <HH:MM>     每周固定时刻，如 \"1,3,5\" 09:00（1=周一..7=周日）
       --cron <5段表达式>          如 \"0 9 * * 1-5\"
+    事件唤醒（可选）：
+      --check <脚本>              到点先执行 Shell 脚本，仅退出码为 0 时才唤醒 AI 并附带 stdout（非 0 静默跳过）
     会话绑定（默认唤醒当前会话 $AGENT_SESSION_ID）：
       --session <id>              唤醒指定会话
       --new-session               每次触发新建会话
@@ -1220,14 +1362,19 @@ pub async fn cli_run(
                 } else {
                     "新建会话".into()
                 };
+                let event_tag = if it.condition_cmd.is_some() {
+                    "[事件]"
+                } else {
+                    ""
+                };
                 let last = match (it.last_status.as_deref(), it.last_error.as_deref()) {
                     (Some(s), Some(e)) => format!(" | 上次:{s}({e})"),
                     (Some(s), None) => format!(" | 上次:{s}"),
                     _ => String::new(),
                 };
                 lines.push(format!(
-                    "{} [{}] {} | {}:{} | {} | 下次:{} | 次数:{}{}",
-                    it.id, state, it.name, it.kind, it.spec, target, next, it.run_count, last
+                    "{} [{}]{} {} | {}:{} | {} | 下次:{} | 次数:{}{}",
+                    it.id, state, event_tag, it.name, it.kind, it.spec, target, next, it.run_count, last
                 ));
             }
             Ok(lines.join("\n"))
@@ -1237,6 +1384,7 @@ pub async fn cli_run(
             let mut prompt = String::new();
             let mut kind = String::new();
             let mut spec = String::new();
+            let mut condition_cmd: Option<String> = None;
             let mut new_session = false;
             let mut session_id = current_session.filter(|s| !s.trim().is_empty());
 
@@ -1250,6 +1398,11 @@ pub async fn cli_run(
                     "--prompt" | "-p" => {
                         i += 1;
                         prompt = argv.get(i).cloned().ok_or("--prompt 缺少参数")?;
+                    }
+                    "--check" | "--if" | "--condition" => {
+                        i += 1;
+                        let script = argv.get(i).cloned().ok_or("--check 缺少条件脚本")?;
+                        condition_cmd = Some(script);
                     }
                     "--in" => {
                         i += 1;
@@ -1337,6 +1490,7 @@ pub async fn cli_run(
                     spec,
                     session_mode,
                     session_id,
+                    condition_cmd,
                     enabled: true,
                 },
             )
@@ -1351,9 +1505,14 @@ pub async fn cli_run(
             } else {
                 "每次新建会话".into()
             };
+            let cond_str = if view.condition_cmd.is_some() {
+                "，事件唤醒条件已配置"
+            } else {
+                ""
+            };
             Ok(format!(
-                "已创建定时任务 {} [{}]（{}:{}，{}，下次执行：{}）",
-                view.id, view.name, view.kind, view.spec, mode_str, next
+                "已创建定时任务 {} [{}]（{}:{}，{}{}，下次执行：{}）",
+                view.id, view.name, view.kind, view.spec, mode_str, cond_str, next
             ))
         }
         "toggle" => {
@@ -1459,5 +1618,83 @@ mod tests {
             compute_next_run("once", &future.to_string(), now).unwrap(),
             Some(future)
         );
+    }
+
+    #[tokio::test]
+    async fn event_condition_skips_on_nonzero_and_proceeds_on_zero() {
+        let dir = std::env::temp_dir().join(format!("agent-sch-evt-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Core::new();
+        core.set_data_dir(dir.clone());
+        core.state
+            .set_linux(Arc::new(crate::linux::LinuxSandbox::native(dir.clone())));
+
+        // 1. CLI 创建带 --check 的事件任务
+        let msg = cli_run(
+            core.clone(),
+            vec![
+                "add".into(),
+                "--name".into(),
+                "监听完成标记".into(),
+                "--prompt".into(),
+                "继续后续流程".into(),
+                "--every".into(),
+                "5m".into(),
+                "--check".into(),
+                "exit 1".into(),
+                "--new-session".into(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(msg.contains("事件唤醒条件已配置"), "{msg}");
+
+        let list_out = cli_run(core.clone(), vec!["list".into()], None)
+            .await
+            .unwrap();
+        assert!(list_out.contains("[启用][事件]"), "{list_out}");
+
+        let items = list_views(&core.state).await.unwrap();
+        assert_eq!(items.len(), 1);
+        let id = items[0].id.clone();
+
+        // 2. 条件脚本返回非 0：应记录 skipped 且不递增 run_count，也不报错缺模型
+        execute_schedule(core.clone(), id.clone()).await;
+        let row = core.state.db().unwrap().get_schedule(&id).unwrap().unwrap();
+        assert_eq!(row.last_status.as_deref(), Some("skipped"));
+        assert_eq!(row.last_error, None);
+        assert!(row.last_run_ms.is_some());
+        assert_eq!(row.run_count, 0);
+
+        // 3. 条件脚本返回 0：通过条件闸门并进入唤醒步骤（此处未配置模型，应报缺模型错误）
+        update(
+            &core.state,
+            &id,
+            ScheduleInput {
+                name: row.name,
+                prompt: row.prompt,
+                kind: row.kind,
+                spec: row.spec,
+                session_mode: row.session_mode,
+                session_id: row.session_id,
+                condition_cmd: Some("echo 'ready!'; exit 0".into()),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        execute_schedule(core.clone(), id.clone()).await;
+        let row2 = core.state.db().unwrap().get_schedule(&id).unwrap().unwrap();
+        assert_eq!(row2.last_status.as_deref(), Some("error"));
+        assert!(
+            row2.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("未配置模型")),
+            "应通过条件检查并进入唤醒流程：{:?}",
+            row2.last_error
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

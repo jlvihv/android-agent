@@ -166,23 +166,24 @@ CREATE TABLE IF NOT EXISTS http_cache (
   fetched_at INTEGER NOT NULL
 );
 
--- 定时任务（唤醒已有会话或新建会话按时执行）
+-- 定时任务（唤醒已有会话或新建会话按时执行；可选 condition_cmd 做事件唤醒）
 CREATE TABLE IF NOT EXISTS schedules (
-  id           TEXT PRIMARY KEY,
-  name         TEXT NOT NULL,
-  prompt       TEXT NOT NULL,
-  kind         TEXT NOT NULL,
-  spec         TEXT NOT NULL,
-  session_mode TEXT NOT NULL,
-  session_id   TEXT,
-  enabled      INTEGER NOT NULL DEFAULT 1,
-  created_at   INTEGER NOT NULL,
-  updated_at   INTEGER NOT NULL,
-  next_run_ms  INTEGER,
-  last_run_ms  INTEGER,
-  last_status  TEXT,
-  last_error   TEXT,
-  run_count    INTEGER NOT NULL DEFAULT 0
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  prompt        TEXT NOT NULL,
+  kind          TEXT NOT NULL,
+  spec          TEXT NOT NULL,
+  session_mode  TEXT NOT NULL,
+  session_id    TEXT,
+  condition_cmd TEXT,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  next_run_ms   INTEGER,
+  last_run_ms   INTEGER,
+  last_status   TEXT,
+  last_error    TEXT,
+  run_count     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_schedules_next ON schedules(enabled, next_run_ms);
 ";
@@ -245,6 +246,7 @@ pub struct ScheduleRow {
     pub spec: String,
     pub session_mode: String,
     pub session_id: Option<String>,
+    pub condition_cmd: Option<String>,
     pub enabled: bool,
     pub created_at: u64,
     pub updated_at: u64,
@@ -357,6 +359,14 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !cols.iter().any(|c| c == "workdir") {
         conn.execute("ALTER TABLE sessions ADD COLUMN workdir TEXT", [])
             .context("sessions 补列 workdir")?;
+    }
+    let mut sch_stmt = conn.prepare("PRAGMA table_info(schedules)")?;
+    let sch_cols: Vec<String> = sch_stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !sch_cols.iter().any(|c| c == "condition_cmd") {
+        conn.execute("ALTER TABLE schedules ADD COLUMN condition_cmd TEXT", [])
+            .context("schedules 补列 condition_cmd")?;
     }
     Ok(())
 }
@@ -1258,14 +1268,15 @@ impl Db {
             spec: r.get(4)?,
             session_mode: r.get(5)?,
             session_id: r.get(6)?,
-            enabled: r.get::<_, i64>(7)? != 0,
-            created_at: r.get::<_, i64>(8)?.max(0) as u64,
-            updated_at: r.get::<_, i64>(9)?.max(0) as u64,
-            next_run_ms: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
-            last_run_ms: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
-            last_status: r.get(12)?,
-            last_error: r.get(13)?,
-            run_count: r.get::<_, i64>(14)?.max(0) as u64,
+            condition_cmd: r.get(7)?,
+            enabled: r.get::<_, i64>(8)? != 0,
+            created_at: r.get::<_, i64>(9)?.max(0) as u64,
+            updated_at: r.get::<_, i64>(10)?.max(0) as u64,
+            next_run_ms: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+            last_run_ms: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+            last_status: r.get(13)?,
+            last_error: r.get(14)?,
+            run_count: r.get::<_, i64>(15)?.max(0) as u64,
         })
     }
 
@@ -1273,8 +1284,8 @@ impl Db {
     pub fn schedules(&self) -> Result<Vec<ScheduleRow>> {
         self.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT id, name, prompt, kind, spec, session_mode, session_id, enabled,
-                        created_at, updated_at, next_run_ms, last_run_ms, last_status,
+                "SELECT id, name, prompt, kind, spec, session_mode, session_id, condition_cmd,
+                        enabled, created_at, updated_at, next_run_ms, last_run_ms, last_status,
                         last_error, run_count
                  FROM schedules ORDER BY created_at DESC",
             )?;
@@ -1290,8 +1301,8 @@ impl Db {
         use rusqlite::OptionalExtension;
         self.with(|c| {
             c.query_row(
-                "SELECT id, name, prompt, kind, spec, session_mode, session_id, enabled,
-                        created_at, updated_at, next_run_ms, last_run_ms, last_status,
+                "SELECT id, name, prompt, kind, spec, session_mode, session_id, condition_cmd,
+                        enabled, created_at, updated_at, next_run_ms, last_run_ms, last_status,
                         last_error, run_count
                  FROM schedules WHERE id = ?1",
                 params![id],
@@ -1306,10 +1317,10 @@ impl Db {
         self.with(|c| {
             c.execute(
                 "INSERT OR REPLACE INTO schedules(
-                   id, name, prompt, kind, spec, session_mode, session_id, enabled,
-                   created_at, updated_at, next_run_ms, last_run_ms, last_status,
+                   id, name, prompt, kind, spec, session_mode, session_id, condition_cmd,
+                   enabled, created_at, updated_at, next_run_ms, last_run_ms, last_status,
                    last_error, run_count
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 params![
                     s.id,
                     s.name,
@@ -1318,6 +1329,7 @@ impl Db {
                     s.spec,
                     s.session_mode,
                     s.session_id,
+                    s.condition_cmd,
                     if s.enabled { 1i64 } else { 0i64 },
                     s.created_at as i64,
                     s.updated_at as i64,
@@ -1495,6 +1507,7 @@ mod tests {
             spec: "09:00".into(),
             session_mode: "reuse".into(),
             session_id: Some("sid_1".into()),
+            condition_cmd: Some("test -f /tmp/ready".into()),
             enabled: true,
             created_at: 1000,
             updated_at: 1000,
@@ -1510,6 +1523,51 @@ mod tests {
         assert!(db.delete_schedule("sch_test_1").unwrap());
         assert!(!db.delete_schedule("sch_test_1").unwrap());
         assert!(db.schedules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn schedule_condition_cmd_migrates_old_schema() {
+        let dir = std::env::temp_dir().join(format!("agent-db-sch-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+
+        {
+            // 模拟老库：schedules 表没有 condition_cmd 列
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schedules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    spec TEXT NOT NULL,
+                    session_mode TEXT NOT NULL,
+                    session_id TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    next_run_ms INTEGER,
+                    last_run_ms INTEGER,
+                    last_status TEXT,
+                    last_error TEXT,
+                    run_count INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO schedules(id, name, prompt, kind, spec, session_mode, session_id, enabled, created_at, updated_at, run_count)
+                VALUES('sch_old', '旧任务', '检查', 'interval', '5m', 'new', NULL, 1, 100, 100, 0);",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let mut row = db.get_schedule("sch_old").unwrap().expect("应读出老任务");
+        assert_eq!(row.condition_cmd, None);
+
+        row.condition_cmd = Some("exit 0".into());
+        db.put_schedule(&row).unwrap();
+        let back = db.get_schedule("sch_old").unwrap().unwrap();
+        assert_eq!(back.condition_cmd.as_deref(), Some("exit 0"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
