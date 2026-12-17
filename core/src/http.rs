@@ -51,6 +51,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/browser/ws", get(browser_ws_upgrade))
         .route("/api/browser/status", get(browser_status))
         .route("/api/desktop/status", get(desktop_status))
+        .route("/api/desktop/start", post(desktop_start))
+        .route("/api/desktop/stop", post(desktop_stop))
         .route("/api/desktop/ws", get(desktop_ws_upgrade))
         .route("/api/weather", post(weather_run))
         // HTML → 正文（`agent readable`）。请求体就是 HTML 本身，不包 JSON
@@ -4148,8 +4150,11 @@ async fn browser_status(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
 
 #[cfg(not(target_os = "android"))]
 fn virtual_desktop_json(st: &AppState) -> Value {
-    st.virtual_desktop()
-        .and_then(|vd| serde_json::to_value(vd.status()).ok())
+    if let Some(vd) = st.virtual_desktop() {
+        return serde_json::to_value(vd.status()).unwrap_or(Value::Null);
+    }
+    crate::vdesktop::probe_status()
+        .and_then(|s| serde_json::to_value(s).ok())
         .unwrap_or(Value::Null)
 }
 
@@ -4163,6 +4168,7 @@ async fn desktop_status(State(st): State<Arc<AppState>>) -> Json<Value> {
     let v = virtual_desktop_json(&st);
     if v.is_null() {
         Json(json!({
+            "available": false,
             "active": false,
             "display": Value::Null,
             "vnc": false,
@@ -4174,6 +4180,54 @@ async fn desktop_status(State(st): State<Arc<AppState>>) -> Json<Value> {
     } else {
         Json(v)
     }
+}
+
+/// 按需启动虚拟桌面（`POST /api/desktop/start`）。幂等：已启动直接返回当前状态。
+#[cfg(not(target_os = "android"))]
+async fn desktop_start(State(st): State<Arc<AppState>>) -> Json<Value> {
+    if let Some(vd) = st.virtual_desktop() {
+        if vd.vnc_port().is_some() {
+            return Json(serde_json::to_value(vd.status()).unwrap_or(Value::Null));
+        }
+    }
+    let vd = tokio::task::spawn_blocking(crate::vdesktop::VirtualDesktop::start_now)
+        .await
+        .ok();
+    let Some(vd) = vd else {
+        return Json(virtual_desktop_json(&st));
+    };
+    let status = vd.status();
+    if let Some(disp) = vd.display() {
+        if let Some(sb) = st.linux() {
+            sb.set_display(Some(disp.to_string()));
+        }
+        tracing::info!("虚拟桌面已按需启动: DISPLAY={disp} (vnc={})", status.vnc);
+        st.set_virtual_desktop(Arc::new(vd));
+    } else if let Some(hint) = status.hint.as_deref() {
+        tracing::warn!("{hint}");
+    }
+    Json(serde_json::to_value(status).unwrap_or(Value::Null))
+}
+
+#[cfg(target_os = "android")]
+async fn desktop_start(State(st): State<Arc<AppState>>) -> Json<Value> {
+    desktop_status(State(st)).await
+}
+
+/// 关闭虚拟桌面并释放 Xvnc / WM 进程（`POST /api/desktop/stop`）。
+#[cfg(not(target_os = "android"))]
+async fn desktop_stop(State(st): State<Arc<AppState>>) -> Json<Value> {
+    st.clear_virtual_desktop();
+    if let Some(sb) = st.linux() {
+        sb.set_display(None);
+    }
+    tracing::info!("虚拟桌面已停止");
+    desktop_status(State(st)).await
+}
+
+#[cfg(target_os = "android")]
+async fn desktop_stop(State(st): State<Arc<AppState>>) -> Json<Value> {
+    desktop_status(State(st)).await
 }
 
 /// 虚拟桌面 VNC 的 WebSocket 桥接入口（`/api/desktop/ws`）。

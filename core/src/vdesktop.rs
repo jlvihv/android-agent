@@ -9,6 +9,8 @@ const INSTALL_HINT: &str = "未检测到 Xvnc / Xtigervnc 或 Xvfb，无头 Linu
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VirtualDesktopStatus {
+    /// 当前主机是否已安装可用后端（如 Xvnc / Xtigervnc / Xvfb+x11vnc），可随时按需启动。
+    pub available: bool,
     pub active: bool,
     pub display: Option<String>,
     pub vnc: bool,
@@ -31,32 +33,59 @@ pub struct VirtualDesktop {
     children: Mutex<Vec<Child>>,
 }
 
+/// 当前环境是否允许启用虚拟桌面（Linux 下默认 `auto` 为按需启用；`on` 强制启用；`off` 禁用）。
+pub fn supported() -> bool {
+    let mode = parse_mode(std::env::var("AGENT_VIRTUAL_DISPLAY").ok().as_deref());
+    is_supported(mode, cfg!(target_os = "linux"))
+}
+
+/// 探测本机虚拟桌面可用性（不拉起任何进程），供 `/api/health` 与 `/api/desktop/status` 在待机态返回。
+pub fn probe_status() -> Option<VirtualDesktopStatus> {
+    if !supported() {
+        return None;
+    }
+    let geometry = configured_geometry();
+    let backend = detect_backend_name();
+    let available = backend.is_some();
+    let hint = if available {
+        None
+    } else {
+        Some(INSTALL_HINT.to_string())
+    };
+    Some(VirtualDesktopStatus {
+        available,
+        active: false,
+        display: None,
+        vnc: false,
+        geometry: Some(geometry),
+        backend,
+        wm: None,
+        hint,
+    })
+}
+
 impl VirtualDesktop {
-    /// Start a virtual X desktop if configured and appropriate for the host environment.
-    ///
-    /// Controlled by `AGENT_VIRTUAL_DISPLAY`:
-    /// - `auto` (default): starts only on Linux when both `DISPLAY` and `WAYLAND_DISPLAY` are absent.
-    /// - `on`: attempts to start regardless of existing `DISPLAY`.
-    /// - `off`: disabled; returns `None`.
+    /// 启动期自动拉起：仅在 `AGENT_VIRTUAL_DISPLAY=on` 时立即启动；
+    /// 默认 `auto` 模式下不在启动时常驻占用资源，而是在 Web UI 点击「远程桌面」时按需拉起。
     pub fn auto_start() -> Option<Self> {
         let mode = parse_mode(std::env::var("AGENT_VIRTUAL_DISPLAY").ok().as_deref());
-        let has_display = env_non_empty("DISPLAY") || env_non_empty("WAYLAND_DISPLAY");
-        if !should_start(mode, cfg!(target_os = "linux"), has_display) {
+        if !should_auto_start_on_boot(mode) {
             return None;
         }
+        Some(Self::start_now())
+    }
 
-        let geometry = parse_geometry(
-            std::env::var("AGENT_VIRTUAL_DISPLAY_GEOMETRY")
-                .ok()
-                .as_deref(),
-        );
-        Some(Self::start_with_geometry(&geometry))
+    /// 按需立即拉起虚拟桌面（无论宿主当前是否有 `DISPLAY`）。
+    pub fn start_now() -> Self {
+        let geometry = configured_geometry();
+        Self::start_with_geometry(&geometry)
     }
 
     #[cfg(test)]
     pub fn for_test(display: &str, vnc_port: Option<u16>) -> Self {
         Self {
             status: VirtualDesktopStatus {
+                available: true,
                 active: true,
                 display: Some(display.to_string()),
                 vnc: vnc_port.is_some(),
@@ -107,11 +136,12 @@ impl VirtualDesktop {
     fn inactive(hint: impl Into<String>) -> Self {
         Self {
             status: VirtualDesktopStatus {
+                available: detect_backend_name().is_some(),
                 active: false,
                 display: None,
                 vnc: false,
-                geometry: None,
-                backend: None,
+                geometry: Some(configured_geometry()),
+                backend: detect_backend_name(),
                 wm: None,
                 hint: Some(hint.into()),
             },
@@ -176,6 +206,7 @@ impl VirtualDesktop {
 
         Some(Self {
             status: VirtualDesktopStatus {
+                available: true,
                 active: true,
                 display: Some(display.to_string()),
                 vnc: true,
@@ -253,6 +284,7 @@ impl VirtualDesktop {
 
         Some(Self {
             status: VirtualDesktopStatus {
+                available: vnc_port.is_some(),
                 active: true,
                 display: Some(display.to_string()),
                 vnc: vnc_port.is_some(),
@@ -297,11 +329,25 @@ fn spawn_wm(display: &str, children: &mut Vec<Child>) -> Option<String> {
     None
 }
 
-fn env_non_empty(key: &str) -> bool {
-    std::env::var(key)
-        .ok()
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
+fn configured_geometry() -> String {
+    parse_geometry(
+        std::env::var("AGENT_VIRTUAL_DISPLAY_GEOMETRY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn detect_backend_name() -> Option<String> {
+    if find_in_path("Xtigervnc").is_some() {
+        return Some("Xtigervnc".to_string());
+    }
+    if find_in_path("Xvnc").is_some() {
+        return Some("Xvnc".to_string());
+    }
+    if find_in_path("Xvfb").is_some() && find_in_path("x11vnc").is_some() {
+        return Some("Xvfb+x11vnc".to_string());
+    }
+    None
 }
 
 fn parse_mode(raw: Option<&str>) -> Mode {
@@ -312,12 +358,16 @@ fn parse_mode(raw: Option<&str>) -> Mode {
     }
 }
 
-fn should_start(mode: Mode, is_linux: bool, has_display: bool) -> bool {
+fn is_supported(mode: Mode, is_linux: bool) -> bool {
     match mode {
         Mode::Off => false,
         Mode::On => true,
-        Mode::Auto => is_linux && !has_display,
+        Mode::Auto => is_linux,
     }
+}
+
+fn should_auto_start_on_boot(mode: Mode) -> bool {
+    matches!(mode, Mode::On)
 }
 
 fn parse_geometry(raw: Option<&str>) -> String {
@@ -437,12 +487,15 @@ mod tests {
     }
 
     #[test]
-    fn should_start_respects_mode_and_platform() {
-        assert!(should_start(Mode::Auto, true, false));
-        assert!(!should_start(Mode::Auto, true, true));
-        assert!(!should_start(Mode::Auto, false, false));
-        assert!(should_start(Mode::On, false, true));
-        assert!(!should_start(Mode::Off, true, false));
+    fn mode_support_and_boot_rules() {
+        assert!(is_supported(Mode::Auto, true));
+        assert!(!is_supported(Mode::Auto, false));
+        assert!(is_supported(Mode::On, false));
+        assert!(!is_supported(Mode::Off, true));
+
+        assert!(!should_auto_start_on_boot(Mode::Auto));
+        assert!(should_auto_start_on_boot(Mode::On));
+        assert!(!should_auto_start_on_boot(Mode::Off));
     }
 
     #[test]

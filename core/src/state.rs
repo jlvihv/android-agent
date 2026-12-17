@@ -529,6 +529,13 @@ impl AppState {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    pub fn clear_virtual_desktop(&self) {
+        if let Ok(mut g) = self.virtual_desktop.write() {
+            *g = None;
+        }
+    }
+
     pub fn phone(&self) -> Option<Arc<dyn PhoneApi>> {
         cow_take(&self.phone)
     }

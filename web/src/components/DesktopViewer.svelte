@@ -14,6 +14,8 @@
 
   let status = $state<RfbStatus>("connecting");
   let detail = $state("");
+  let stopping = $state(false);
+  let disposed = false;
   let fbWidth = $state(0);
   let fbHeight = $state(0);
   let pointerMask = 0;
@@ -29,8 +31,39 @@
     return `${proto}//${location.host}/api/desktop/ws`;
   }
 
-  function connect() {
+  async function ensureStarted(): Promise<boolean> {
+    if (store.virtualDesktop?.vnc) return true;
+    status = "connecting";
+    detail = "正在按需启动虚拟桌面…";
+    try {
+      const r = await fetch("/api/desktop/start", { method: "POST" });
+      if (!r.ok) {
+        status = "error";
+        detail = `启动虚拟桌面失败（HTTP ${r.status}）`;
+        return false;
+      }
+      const st = await r.json();
+      if (disposed) return false;
+      store.virtualDesktop = st;
+      if (!st?.vnc) {
+        status = "error";
+        detail = st?.hint || "虚拟桌面未就绪（VNC 不可用）";
+        return false;
+      }
+      return true;
+    } catch (e) {
+      if (!disposed) {
+        status = "error";
+        detail = `启动虚拟桌面失败：${e instanceof Error ? e.message : String(e)}`;
+      }
+      return false;
+    }
+  }
+
+  async function connect() {
     if (!canvas) return;
+    const ready = await ensureStarted();
+    if (!ready || disposed || !canvas) return;
     if (!client) {
       client = new RfbClient(canvas, {
         onStatus(next, info) {
@@ -51,11 +84,31 @@
     stage?.focus();
   }
 
+  async function stopDesktop() {
+    if (stopping) return;
+    stopping = true;
+    client?.disconnect();
+    try {
+      const r = await fetch("/api/desktop/stop", { method: "POST" });
+      if (r.ok) {
+        store.virtualDesktop = await r.json();
+      } else {
+        await store.reloadHealth();
+      }
+    } catch {
+      await store.reloadHealth();
+    } finally {
+      stopping = false;
+      onclose();
+    }
+  }
+
   onMount(() => {
-    connect();
+    void connect();
   });
 
   onDestroy(() => {
+    disposed = true;
     client?.disconnect();
     client = null;
   });
@@ -217,11 +270,21 @@
       </button>
       <button
         class="rounded-full bg-white/10 px-2.5 py-1.5 text-xs text-white/85 hover:bg-white/20"
-        onclick={connect}
+        onclick={() => void connect()}
         title="重新连接"
       >
         重连
       </button>
+      {#if store.virtualDesktop?.active}
+        <button
+          class="rounded-full bg-red-500/20 px-2.5 py-1.5 text-xs text-red-200 hover:bg-red-500/35 disabled:opacity-50"
+          onclick={() => void stopDesktop()}
+          disabled={stopping}
+          title="关闭虚拟桌面并释放 Xvnc / 窗口管理器进程"
+        >
+          {stopping ? "关闭中…" : "关闭桌面"}
+        </button>
+      {/if}
     </div>
   </header>
 
@@ -273,13 +336,13 @@
       <div
         class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/60 px-6 text-center"
       >
-        <p class="text-sm font-medium text-white">
-          {status === "connecting" ? "正在连接虚拟桌面…" : detail || "虚拟桌面连接已断开"}
+        <p class="max-w-md text-sm font-medium whitespace-pre-wrap text-white">
+          {status === "connecting" ? detail || "正在连接虚拟桌面…" : detail || "虚拟桌面连接已断开"}
         </p>
         {#if status !== "connecting"}
           <button
             class="pointer-events-auto rounded-full bg-white px-4 py-1.5 text-xs font-medium text-ink hover:bg-white/90"
-            onclick={connect}
+            onclick={() => void connect()}
           >
             重新连接
           </button>

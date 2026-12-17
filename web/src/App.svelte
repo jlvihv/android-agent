@@ -705,14 +705,21 @@
              也能自己接着操作（壳里那块是**同一只** WebView）。
              **只在它真开着页面时才出现** —— 没开过页面时点它只会弹一句
              「还没打开过网页」，那就不该显示（也少一个常驻图标）。 -->
-        {#if store.virtualDesktop?.vnc}
+        {#if store.virtualDesktop}
           <button
             onclick={() => (desktopOpen = true)}
             aria-label="远程桌面"
-            title="远程桌面 ({store.virtualDesktop.display ?? 'VNC'})"
-            class="tap-y p-1 text-fg"
+            title={store.virtualDesktop.active
+              ? `远程桌面 (${store.virtualDesktop.display ?? "运行中"})`
+              : "开启远程桌面（按需启动）"}
+            class="tap-y relative p-1 text-fg"
           >
             <Icon name="computer" size={20} />
+            {#if store.virtualDesktop.active}
+              <span
+                class="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-emerald-500"
+              ></span>
+            {/if}
           </button>
         {/if}
         {#if browserAvailable}

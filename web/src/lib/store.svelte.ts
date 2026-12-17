@@ -63,8 +63,9 @@ export class AgentStore {
     /** 思考强度（`minimal`/`low`/`medium`/`high`）；null = 默认档（不发这个参数） */
     reasoningEffort?: string | null;
   } | null>(null);
-  /** 无头 Linux 自动拉起的虚拟桌面状态（有 VNC 时顶栏会出现远程桌面按钮）。*/
+  /** Linux 虚拟桌面状态（非 null 时顶栏出现远程桌面按钮，点开按需拉起）。*/
   virtualDesktop = $state<{
+    available?: boolean;
     active: boolean;
     display: string | null;
     vnc: boolean;
@@ -194,6 +195,7 @@ export class AgentStore {
           home?: string | null;
         } | null;
         virtualDesktop?: {
+          available?: boolean;
           active: boolean;
           display: string | null;
           vnc: boolean;

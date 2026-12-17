@@ -117,6 +117,12 @@ async fn run() -> anyhow::Result<()> {
         } else if let Some(hint) = st.hint {
             println!("  ⚠️  {hint}");
         }
+    } else if let Some(st) = agent_core::vdesktop::probe_status() {
+        if st.available {
+            println!("  → 虚拟桌面：按需启动（在 Web UI 顶栏点击远程桌面图标开启）");
+        } else if let Some(hint) = st.hint {
+            println!("  ⚠️  {hint}");
+        }
     }
     // 局域网：广播自己 + 配对码（手机 App 的「选择机器」自动发现、第一次连时输码）。
     // `_advert` 活到 main 结束：Drop 就停广播
