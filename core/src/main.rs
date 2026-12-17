@@ -100,7 +100,7 @@ async fn run() -> anyhow::Result<()> {
         Some(t) if !trusted => println!("  → http://127.0.0.1:{actual}/auth?t={t}"),
         _ => println!("  → http://127.0.0.1:{actual}"),
     }
-    let ext_dir = agent_core::desktop::data_root().join("browser-extension");
+    let ext_dir = agent_core::desktop::browser_extension_dir();
     println!(
         "  → 浏览器扩展目录：{}（首次在 Chrome 加载一次，后续自动热更新）",
         ext_dir.display()

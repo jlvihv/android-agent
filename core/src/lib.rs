@@ -329,7 +329,7 @@ impl Core {
         // 桌面：浏览器 = 内置 WebSocket Bridge（`/api/browser/ws`）+ 本机 Chrome 扩展（0 CDP）。
         #[cfg(not(target_os = "android"))]
         {
-            let ext_dir = desktop::data_root().join("browser-extension");
+            let ext_dir = desktop::browser_extension_dir();
             match pilot::sync_extension_dir(&ext_dir) {
                 Ok(hash) => {
                     core.state.browser_hub.set_expected_hash(hash);

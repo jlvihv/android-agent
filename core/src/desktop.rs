@@ -37,6 +37,30 @@ pub fn data_root() -> PathBuf {
     base.join("android-agent")
 }
 
+/// 内置 Chrome 扩展的同步目录。
+///
+/// macOS 上默认放到可见的非隐藏目录 `~/AndroidAgent/browser-extension`（不带前导点、
+/// 不触发 Documents/Desktop 权限弹窗），方便在 Chrome「加载已解压的扩展程序」文件选择器里
+/// 直接找到；也支持用 `AGENT_BROWSER_EXT_DIR` 覆盖。
+pub fn browser_extension_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("AGENT_BROWSER_EXT_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("AndroidAgent/browser-extension");
+            }
+        }
+    }
+    data_root().join("browser-extension")
+}
+
 // ---------------------------------------------------------------------------
 // 局域网：广播自己 + 配对（手机 App 的「选择机器」用）
 // ---------------------------------------------------------------------------

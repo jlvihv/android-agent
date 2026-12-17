@@ -1146,8 +1146,10 @@ impl PilotBrowser {
         let list: Vec<Value> = raw_list
             .iter()
             .map(|t| {
-                let is_current = t.get("isCurrent").and_then(Value::as_bool).unwrap_or(false)
-                    || t.get("active").and_then(Value::as_bool).unwrap_or(false);
+                let is_current = t
+                    .get("isCurrent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| t.get("active").and_then(Value::as_bool).unwrap_or(false));
                 json!({
                     "id": t.get("id").and_then(Value::as_i64).unwrap_or(0),
                     "url": str_field(t, "url"),
