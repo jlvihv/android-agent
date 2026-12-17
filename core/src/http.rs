@@ -53,6 +53,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/desktop/status", get(desktop_status))
         .route("/api/desktop/start", post(desktop_start))
         .route("/api/desktop/stop", post(desktop_stop))
+        .route("/api/desktop/chrome", post(desktop_chrome))
         .route("/api/desktop/ws", get(desktop_ws_upgrade))
         .route("/api/weather", post(weather_run))
         // HTML → 正文（`agent readable`）。请求体就是 HTML 本身，不包 JSON
@@ -4228,6 +4229,121 @@ async fn desktop_stop(State(st): State<Arc<AppState>>) -> Json<Value> {
 #[cfg(target_os = "android")]
 async fn desktop_stop(State(st): State<Arc<AppState>>) -> Json<Value> {
     desktop_status(State(st)).await
+}
+
+#[derive(Deserialize, Default)]
+struct DesktopChromeReq {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+/// 在虚拟桌面里一键启动 / 查看 / 关闭托管 Chrome（`POST /api/desktop/chrome`，`agent chrome` 走它）。
+#[cfg(not(target_os = "android"))]
+async fn desktop_chrome(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<DesktopChromeReq>,
+) -> Response {
+    let action = req.action.as_deref().unwrap_or("start");
+    match action {
+        "status" => {
+            let vd = st.virtual_desktop();
+            let running = vd.as_ref().is_some_and(|v| v.chrome_running());
+            let disp = vd
+                .as_ref()
+                .and_then(|v| v.display().map(str::to_string))
+                .unwrap_or_else(|| "未启动".to_string());
+            let ext_connected = st.browser_hub.status()["connected"]
+                .as_bool()
+                .unwrap_or(false);
+            plain(format!(
+                "虚拟桌面：{disp}\n托管 Chrome：{}\n内置扩展连接：{}",
+                if running { "运行中" } else { "未运行" },
+                if ext_connected { "已连接" } else { "未连接" }
+            ))
+        }
+        "stop" => {
+            let stopped = st.virtual_desktop().is_some_and(|v| v.stop_chrome());
+            if stopped {
+                plain("已关闭托管 Chrome".to_string())
+            } else {
+                plain("当前没有运行中的托管 Chrome".to_string())
+            }
+        }
+        "start" => {
+            // 1. 确保虚拟桌面已启动（按需拉起）
+            let vd = if let Some(existing) = st.virtual_desktop().filter(|v| v.display().is_some()) {
+                existing
+            } else {
+                let started = tokio::task::spawn_blocking(crate::vdesktop::VirtualDesktop::start_now)
+                    .await
+                    .ok();
+                let Some(started) = started else {
+                    return plain("错误：启动虚拟桌面失败".to_string());
+                };
+                let Some(disp) = started.display().map(str::to_string) else {
+                    let hint = started
+                        .status()
+                        .hint
+                        .unwrap_or_else(|| "虚拟桌面未能启动".to_string());
+                    return plain(format!("错误：{hint}"));
+                };
+                if let Some(sb) = st.linux() {
+                    sb.set_display(Some(disp));
+                }
+                let arc = Arc::new(started);
+                st.set_virtual_desktop(arc.clone());
+                arc
+            };
+
+            // 2. 在该虚拟桌面里启动托管 Chrome
+            let url = req.url.clone();
+            let vd2 = vd.clone();
+            let res = tokio::task::spawn_blocking(move || vd2.launch_chrome(url.as_deref()))
+                .await
+                .map_err(|e| format!("启动任务异常：{e}"))
+                .and_then(|r| r);
+
+            match res {
+                Ok(info) => {
+                    let ext_note = if info.extension_loaded {
+                        "已加载内置扩展"
+                    } else {
+                        "未找到内置扩展"
+                    };
+                    if info.already_running {
+                        if let Some(u) = req.url.as_deref().filter(|s| !s.trim().is_empty()) {
+                            plain(format!(
+                                "已在运行中的 Chrome（{}，{}）打开：{u}",
+                                info.display, info.binary
+                            ))
+                        } else {
+                            plain(format!(
+                                "Chrome 已在虚拟桌面 {} 运行（{}，{}）",
+                                info.display, info.binary, ext_note
+                            ))
+                        }
+                    } else {
+                        plain(format!(
+                            "Chrome 已在虚拟桌面 {} 启动（{}，{}，可在 Web UI 顶栏「远程桌面」查看和接管）",
+                            info.display, info.binary, ext_note
+                        ))
+                    }
+                }
+                Err(e) => plain(format!("错误：{e}")),
+            }
+        }
+        other => plain(format!("错误：不支持的动作「{other}」（可选：start / status / stop）")),
+    }
+}
+
+#[cfg(target_os = "android")]
+async fn desktop_chrome(
+    State(_st): State<Arc<AppState>>,
+    Json(_req): Json<DesktopChromeReq>,
+) -> Response {
+    plain("错误：Android 不支持虚拟桌面 Chrome，请直接使用 agent browser".to_string())
 }
 
 /// 虚拟桌面 VNC 的 WebSocket 桥接入口（`/api/desktop/ws`）。

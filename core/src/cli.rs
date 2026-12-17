@@ -147,6 +147,14 @@ fn subcommands() -> Vec<Sub> {
             OPEN_BODY,
         ),
         sub(
+            "chrome",
+            DESKTOP,
+            "`agent chrome [url|status|stop]`（在虚拟屏幕里一键启动/管理带界面的 Chrome，已配好 DISPLAY、独立配置目录与内置扩展）",
+            "  agent chrome [url]                  在虚拟屏幕里一键启动带界面的 Chrome（自动按需拉起虚拟屏幕与内置扩展）\n\
+             \x20 agent chrome status|stop            查看 / 关闭托管的 Chrome",
+            CHROME_BODY,
+        ),
+        sub(
             "key",
             PHONE,
             "`agent key|tap|swipe|launch`（按键/点击/滑动/启动应用）",
@@ -634,6 +642,22 @@ const READABLE_BODY: &str = r#"    shift || true
 
 const WEATHER_BODY: &str = r#"    shift || true
     say "$(post /api/weather "{\"argv\":$(json_args "$@")}")""#;
+
+const CHROME_BODY: &str = r#"    shift || true
+    case "${1:-}" in
+      -h|--help)
+        echo "用法：agent chrome [url | status | stop]"
+        echo "在虚拟桌面里一键启动带界面的 Chrome（自动配置 DISPLAY、独立用户目录与内置浏览器扩展）。"
+        exit 0 ;;
+      status)
+        say "$(post /api/desktop/chrome '{"action":"status"}')" ;;
+      stop)
+        say "$(post /api/desktop/chrome '{"action":"stop"}')" ;;
+      "")
+        say "$(post /api/desktop/chrome '{"action":"start"}')" ;;
+      *)
+        say "$(post /api/desktop/chrome "{\"action\":\"start\",\"url\":\"$(esc "$1")\"}")" ;;
+    esac"#;
 
 const OPEN_BODY: &str = r#"    shift || true
     uri=""

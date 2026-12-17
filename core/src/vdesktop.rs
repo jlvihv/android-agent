@@ -27,10 +27,20 @@ enum Mode {
     Off,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ChromeLaunchInfo {
+    pub already_running: bool,
+    pub binary: String,
+    pub display: String,
+    pub profile: String,
+    pub extension_loaded: bool,
+}
+
 pub struct VirtualDesktop {
     status: VirtualDesktopStatus,
     vnc_port: Option<u16>,
     children: Mutex<Vec<Child>>,
+    chrome: Mutex<Option<Child>>,
 }
 
 /// 当前环境是否允许启用虚拟桌面（Linux 下默认 `auto` 为按需启用；`on` 强制启用；`off` 禁用）。
@@ -99,6 +109,7 @@ impl VirtualDesktop {
             },
             vnc_port,
             children: Mutex::new(Vec::new()),
+            chrome: Mutex::new(None),
         }
     }
 
@@ -150,6 +161,7 @@ impl VirtualDesktop {
             },
             vnc_port: None,
             children: Mutex::new(Vec::new()),
+            chrome: Mutex::new(None),
         }
     }
 
@@ -220,6 +232,7 @@ impl VirtualDesktop {
             },
             vnc_port: Some(port),
             children: Mutex::new(children),
+            chrome: Mutex::new(None),
         })
     }
 
@@ -298,12 +311,129 @@ impl VirtualDesktop {
             },
             vnc_port,
             children: Mutex::new(children),
+            chrome: Mutex::new(None),
         })
+    }
+
+    /// 托管的 Chrome 是否仍在运行。
+    pub fn chrome_running(&self) -> bool {
+        let Ok(mut guard) = self.chrome.lock() else {
+            return false;
+        };
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return true,
+                _ => {
+                    *guard = None;
+                }
+            }
+        }
+        false
+    }
+
+    /// 在当前虚拟桌面里一键启动带界面的 Chrome（独立用户目录 + 强制 X11 + 自动加载内置扩展）。
+    pub fn launch_chrome(&self, url: Option<&str>) -> Result<ChromeLaunchInfo, String> {
+        let display = self
+            .status
+            .display
+            .clone()
+            .ok_or_else(|| "虚拟桌面未处于运行状态，无法启动 Chrome".to_string())?;
+        let bin = find_chrome_binary().ok_or_else(|| {
+            "未检测到 Chromium / Chrome。安装建议：Arch 用 sudo pacman -S --needed chromium；Debian/Ubuntu 用 sudo apt install -y chromium".to_string()
+        })?;
+        let bin_name = bin
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("chromium")
+            .to_string();
+
+        let profile = crate::desktop::data_root().join("chrome-profile");
+        let _ = std::fs::create_dir_all(&profile);
+
+        let ext_dir = crate::desktop::browser_extension_dir();
+        let extension_loaded = ext_dir.join("manifest.json").is_file();
+
+        let mut guard = self
+            .chrome
+            .lock()
+            .map_err(|_| "无法锁定 Chrome 进程状态".to_string())?;
+
+        // 若已有托管 Chrome 在运行：带 url 时往同一 profile 发新标签，不带 url 直接返回
+        if let Some(child) = guard.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+                    let mut cmd = build_chrome_cmd(&bin, &display, &profile, &ext_dir, extension_loaded, Some(u));
+                    let _ = cmd.spawn();
+                }
+                return Ok(ChromeLaunchInfo {
+                    already_running: true,
+                    binary: bin_name,
+                    display,
+                    profile: profile.display().to_string(),
+                    extension_loaded,
+                });
+            }
+            *guard = None;
+        }
+
+        let target_url = url.map(str::trim).filter(|s| !s.is_empty()).or(Some("about:blank"));
+        let mut child = build_chrome_cmd(&bin, &display, &profile, &ext_dir, extension_loaded, target_url)
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("启动 {bin_name} 失败：{e}"))?;
+
+        // 等一小会确认没有秒退（如缺库或参数报错）
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                let err = child
+                    .wait_with_output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                    .unwrap_or_default();
+                let msg = if err.is_empty() {
+                    format!("{bin_name} 启动后立即退出")
+                } else {
+                    format!("{bin_name} 启动失败：{err}")
+                };
+                return Err(msg);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(child.stderr.take());
+        *guard = Some(child);
+
+        Ok(ChromeLaunchInfo {
+            already_running: false,
+            binary: bin_name,
+            display,
+            profile: profile.display().to_string(),
+            extension_loaded,
+        })
+    }
+
+    /// 关闭托管的 Chrome 进程。
+    pub fn stop_chrome(&self) -> bool {
+        let Ok(mut guard) = self.chrome.lock() else {
+            return false;
+        };
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return true;
+        }
+        false
     }
 }
 
 impl Drop for VirtualDesktop {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.chrome.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
         if let Ok(mut guard) = self.children.lock() {
             // Stop in reverse order (WM/x11vnc first, X server last).
             for mut child in guard.drain(..).rev() {
@@ -311,6 +441,75 @@ impl Drop for VirtualDesktop {
                 let _ = child.wait();
             }
         }
+    }
+}
+
+fn find_chrome_binary() -> Option<PathBuf> {
+    for name in [
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "brave",
+    ] {
+        if let Some(p) = find_in_path(name) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn build_chrome_cmd(
+    bin: &PathBuf,
+    display: &str,
+    profile: &std::path::Path,
+    ext_dir: &std::path::Path,
+    load_ext: bool,
+    url: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("DISPLAY", display)
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_SESSION_TYPE", "x11")
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-dev-shm-usage")
+        .arg("--start-maximized")
+        .arg("--ozone-platform=x11")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if load_ext {
+        let ext = ext_dir.display().to_string();
+        cmd.arg(format!("--disable-extensions-except={ext}"));
+        cmd.arg(format!("--load-extension={ext}"));
+    }
+    if is_root() {
+        cmd.arg("--no-sandbox");
+    }
+    if let Some(u) = url {
+        cmd.arg(u);
+    }
+    cmd
+}
+
+fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("Uid:"))
+                    .and_then(|l| l.split_whitespace().nth(2))
+                    .map(|euid| euid == "0")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 

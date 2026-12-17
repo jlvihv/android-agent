@@ -1934,6 +1934,9 @@ impl LinuxSandbox {
         }
         if let Some(d) = self.display_value() {
             env.insert("DISPLAY".into(), d);
+            // 清掉宿主 Wayland 标识，防止 Arch 等 Wayland 宿主上的 Chrome/GUI 程序绕过虚拟桌面
+            env.remove("WAYLAND_DISPLAY");
+            env.insert("XDG_SESSION_TYPE".into(), "x11".into());
         }
 
         env.into_iter().collect()
