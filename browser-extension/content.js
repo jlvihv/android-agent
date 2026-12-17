@@ -886,7 +886,7 @@
   async function cmdWaitText(params = {}) {
     const needle = String(params.text || "").trim();
     if (!needle) throw new Error("缺少等待的文本参数");
-    const timeoutMs = Math.min(30000, Math.max(500, Number(params.timeout) || 10000));
+    const timeoutMs = Math.min(120000, Math.max(500, Number(params.timeout) || 10000));
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       for (const root of getDocRoots(document)) {
@@ -908,7 +908,7 @@
     const selector = String(params.selector || "").trim();
     if (!selector) throw new Error("缺少等待的选择器参数");
     const wantHidden = String(params.state || "visible").toLowerCase() === "hidden";
-    const timeoutMs = Math.min(30000, Math.max(500, Number(params.timeout) || 10000));
+    const timeoutMs = Math.min(120000, Math.max(500, Number(params.timeout) || 10000));
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       const el = queryFirstDeep(selector);
@@ -928,6 +928,63 @@
       await new Promise((r) => setTimeout(r, 150));
     }
     throw new Error(`等待选择器 "${selector}" (${wantHidden ? "隐藏" : "可见"}) 超时（${timeoutMs}ms）`);
+  }
+
+  function findFileInput(target) {
+    const raw = String(target || "").trim();
+    if (!raw) {
+      const first = queryFirstDeep('input[type="file"]');
+      if (!first) throw new Error('当前页面找不到 input[type="file"]');
+      return first;
+    }
+    const el = resolveElement(raw);
+    if (el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file") {
+      return el;
+    }
+    if (el.tagName === "LABEL" && el.htmlFor) {
+      const linked = el.ownerDocument?.getElementById(el.htmlFor);
+      if (linked && linked.tagName === "INPUT" && String(linked.type || "").toLowerCase() === "file") {
+        return linked;
+      }
+    }
+    const inside = el.querySelector?.('input[type="file"]');
+    if (inside) return inside;
+    const parentFile = el.parentElement?.querySelector?.('input[type="file"]');
+    if (parentFile) return parentFile;
+    throw new Error(`目标元素「${raw}」不是文件上传控件，内部也未找到 input[type="file"]`);
+  }
+
+  function cmdUpload(params = {}) {
+    const filename = String(params.filename || "file").trim() || "file";
+    const mimeType = String(params.mimeType || "application/octet-stream");
+    const b64 = String(params.base64 || "");
+    if (!b64) throw new Error("缺少文件内容");
+
+    const input = findFileInput(params.target);
+    const binStr = atob(b64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    const file = new File([bytes], filename, {
+      type: mimeType,
+      lastModified: Date.now(),
+    });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    return {
+      ok: true,
+      data: {
+        target: params.target || 'input[type="file"]',
+        filename,
+        size: bytes.length,
+        mimeType,
+        filesCount: input.files?.length || 0,
+      },
+    };
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -956,6 +1013,8 @@
           return await cmdWaitText(msg.params);
         case "wait_selector":
           return await cmdWaitSelector(msg.params);
+        case "upload":
+          return cmdUpload(msg.params);
         default:
           return { ok: false, error: `未知页面动作：${msg.action}` };
       }

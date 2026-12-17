@@ -58,6 +58,7 @@ pub const ACTIONS: &[&str] = &[
     "find_elements",
     "set_user_agent",
     "js",
+    "upload",
     "new_tab",
     "list_tabs",
     "switch_tab",
@@ -120,10 +121,18 @@ pub fn sync_extension_dir(dir: &std::path::Path) -> std::io::Result<String> {
 // 内置 WebSocket Bridge（PilotHub）
 // ---------------------------------------------------------------------------
 
+struct StagedFile {
+    path: std::path::PathBuf,
+    filename: String,
+    mime_type: String,
+    expires_at: std::time::Instant,
+}
+
 struct HubInner {
     conn_id: u64,
     tx: Option<mpsc::UnboundedSender<String>>,
     pending: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    staged_files: HashMap<String, StagedFile>,
     version: String,
     ext_hash: String,
     expected_hash: String,
@@ -147,12 +156,83 @@ impl PilotHub {
                 conn_id: 0,
                 tx: None,
                 pending: HashMap::new(),
+                staged_files: HashMap::new(),
                 version: String::new(),
                 ext_hash: String::new(),
                 expected_hash: String::new(),
                 reload_sent_for: None,
             }),
         })
+    }
+
+    /// 暂存一个待上传的本地文件（一次性读取，有效期 2 分钟，上限 50MB），供扩展拉取。
+    pub fn stage_file(&self, path: &std::path::Path) -> Result<(String, String, String, u64), String> {
+        const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("找不到待上传文件 {}：{e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{} 不是普通文件", path.display()));
+        }
+        let size = meta.len();
+        if size == 0 {
+            return Err(format!("文件 {} 为空（0 字节）", path.display()));
+        }
+        if size > MAX_UPLOAD_BYTES {
+            return Err(format!(
+                "文件 {} 超过单次上传上限（{} MB > 50 MB）",
+                path.display(),
+                size / (1024 * 1024)
+            ));
+        }
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let mime_type = guess_mime_from_ext(path).to_string();
+        let id = uuid::Uuid::now_v7().to_string();
+        let now = std::time::Instant::now();
+        if let Ok(mut g) = self.inner.lock() {
+            g.staged_files.retain(|_, f| f.expires_at > now);
+            g.staged_files.insert(
+                id.clone(),
+                StagedFile {
+                    path: path.to_path_buf(),
+                    filename: filename.clone(),
+                    mime_type: mime_type.clone(),
+                    expires_at: now + Duration::from_secs(120),
+                },
+            );
+        }
+        Ok((id, filename, mime_type, size))
+    }
+
+    /// 取出并消费一次暂存的上传文件。
+    pub fn take_staged_file(&self, id: &str) -> Option<(std::path::PathBuf, String, String)> {
+        let now = std::time::Instant::now();
+        let mut g = self.inner.lock().ok()?;
+        g.staged_files.retain(|_, f| f.expires_at > now);
+        let f = g.staged_files.remove(id)?;
+        Some((f.path, f.filename, f.mime_type))
+    }
+
+    /// 异步通知扩展清理某个 session 归属的全部标签页（会话删除时调用）。
+    pub fn cleanup_session_tabs(&self, session: &str) {
+        let session = session.trim();
+        if session.is_empty() {
+            return;
+        }
+        let tx = self.inner.lock().ok().and_then(|g| g.tx.clone());
+        if let Some(tx) = tx {
+            let payload = json!({
+                "type": "command",
+                "id": uuid::Uuid::now_v7().to_string(),
+                "action": "session_cleanup",
+                "params": { "session": session },
+            })
+            .to_string();
+            let _ = tx.send(payload);
+        }
     }
 
     /// 设置期望的扩展资产哈希：扩展握手时若上报的哈希不一致，自动下发一次 `reload` 让扩展静默热更新。
@@ -391,7 +471,10 @@ impl PilotHub {
                 }
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    return Err(format!("内置 Chrome 扩展命令超时（{timeout_ms}ms）"));
+                    let secs = (timeout_ms + 999) / 1000;
+                    return Err(format!(
+                        "内置 Chrome 扩展命令「{action}」超时（{secs}s）。注意：页面上的异步请求或提交可能仍在后台继续，请先用 screenshot / get_text 或查列表确认实际状态，不要直接新开 session 重复提交。"
+                    ));
                 }
                 let slice = (deadline - now).min(Duration::from_millis(120));
                 match tokio::time::timeout(slice, &mut resp_rx).await {
@@ -510,6 +593,7 @@ impl PilotBrowser {
                     .into(),
             ),
             "js" => self.act_js(a, target),
+            "upload" => self.act_upload(a, target),
             "new_tab" => self.act_new_tab(a, target),
             "list_tabs" => self.act_list_tabs(target),
             "switch_tab" => self.act_switch_tab(a, target),
@@ -925,7 +1009,7 @@ impl PilotBrowser {
         if text.is_empty() {
             return Err("缺少参数 text".into());
         }
-        let secs = a.get("timeout").and_then(Value::as_i64).unwrap_or(10).clamp(1, 30);
+        let secs = a.get("timeout").and_then(Value::as_i64).unwrap_or(10).clamp(1, 120);
         let timeout_ms = (secs as u64) * 1000;
         let data = self.call(
             "wait_text",
@@ -947,7 +1031,7 @@ impl PilotBrowser {
             return Err("缺少参数 selector".into());
         }
         let state = a.get("state").and_then(Value::as_str).unwrap_or("visible");
-        let secs = a.get("timeout").and_then(Value::as_i64).unwrap_or(10).clamp(1, 30);
+        let secs = a.get("timeout").and_then(Value::as_i64).unwrap_or(10).clamp(1, 120);
         let timeout_ms = (secs as u64) * 1000;
         let data = self.call(
             "wait_selector",
@@ -1114,6 +1198,47 @@ impl PilotBrowser {
         if let Some(t) = target.tab {
             out["tab"] = json!(t);
         }
+        Ok(out)
+    }
+
+    fn act_upload(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
+        let raw_path = a
+            .get("path")
+            .or_else(|| a.get("file"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if raw_path.is_empty() {
+            return Err("缺少文件路径参数 path（用法：agent browser upload [<@eN|选择器>] <文件路径>）".into());
+        }
+        let sel = a
+            .get("selector")
+            .or_else(|| a.get("target"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let (stage_id, filename, mime_type, size) = self.hub.stage_file(std::path::Path::new(raw_path))?;
+        let data = self.call(
+            "upload",
+            with_target(
+                json!({
+                    "target": sel,
+                    "stageId": stage_id,
+                    "filename": filename,
+                    "mimeType": mime_type,
+                }),
+                target,
+            ),
+            120_000,
+        )?;
+        let kb = (size + 1023) / 1024;
+        let mut out = json!({
+            "ok": true,
+            "filename": filename,
+            "size": size,
+            "text": format!("已上传文件「{filename}」（{kb} KB）到上传控件"),
+        });
+        attach_page_meta(&mut out, &data, target.tab);
         Ok(out)
     }
 
@@ -1345,6 +1470,34 @@ fn parse_data_url(data_url: &str) -> (&'static str, &str) {
         }
     }
     ("png", data_url)
+}
+
+fn guess_mime_from_ext(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("m4a") => "audio/mp4",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("txt") => "text/plain",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
 }
 
 #[cfg(test)]

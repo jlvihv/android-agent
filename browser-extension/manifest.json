@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Android Agent Browser",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "android-agent 内置浏览器控制扩展（0 CDP）：直连本机 agent-core 的 /api/browser/ws，复用已登录 Chrome 状态。",
   "permissions": [
     "tabs",
@@ -31,6 +31,7 @@
       "js": [
         "content.js"
       ],
+      "all_frames": true,
       "run_at": "document_idle"
     }
   ]

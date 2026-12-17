@@ -50,6 +50,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/browser/help", get(browser_help))
         .route("/api/browser/ws", get(browser_ws_upgrade))
         .route("/api/browser/status", get(browser_status))
+        .route("/api/browser/upload-file/{id}", get(browser_upload_file))
         .route("/api/desktop/status", get(desktop_status))
         .route("/api/desktop/start", post(desktop_start))
         .route("/api/desktop/stop", post(desktop_stop))
@@ -3792,6 +3793,8 @@ struct DeleteBody {
 /// `POST /api/sessions/delete` → 删除会话
 async fn delete_session(State(st): State<Arc<AppState>>, Json(body): Json<DeleteBody>) -> Response {
     st.delete_session(&body.id).await;
+    #[cfg(not(target_os = "android"))]
+    st.browser_hub.cleanup_session_tabs(&body.id);
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -4147,6 +4150,34 @@ async fn browser_status(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
         "backend": "webview",
         "android": true,
     }))
+}
+
+/// 一次性读取待上传给浏览器扩展的本地文件（`GET /api/browser/upload-file/{id}`）。
+#[cfg(not(target_os = "android"))]
+async fn browser_upload_file(
+    State(st): State<Arc<AppState>>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    let Some((path, _filename, mime_type)) = st.browser_hub.take_staged_file(&id) else {
+        return (StatusCode::NOT_FOUND, "staged upload file not found or expired").into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, mime_type)],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("read failed: {e}")).into_response(),
+    }
+}
+
+#[cfg(target_os = "android")]
+async fn browser_upload_file(
+    State(_st): State<Arc<AppState>>,
+    UrlPath(_id): UrlPath<String>,
+) -> Response {
+    (StatusCode::NOT_FOUND, "not supported on android").into_response()
 }
 
 #[cfg(not(target_os = "android"))]

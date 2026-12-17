@@ -24,8 +24,13 @@ let buildHash = "";
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let heartbeatTimer = null;
-// Map<string, number>: sessionId -> Chrome tabId
+const MAX_TABS_PER_SESSION = 3;
+const IDLE_TAB_TTL_MS = 30 * 60 * 1000;
+const CLEANUP_ALARM = "aab_tab_cleanup";
+// Map<string, number>: sessionId -> 当前工作 Chrome tabId
 const sessionTabs = new Map();
+// Map<number, { session: string, lastUsedAt: number }>: 归属 Agent 的全部标签页（绝不碰用户手开标签）
+const ownedTabs = new Map();
 // Map<number, { loadedAt: number, lastActionAt: number }>: 按标签页节流，避免机械连发
 const tabPacing = new Map();
 let logs = [];
@@ -250,6 +255,7 @@ function sessionTag(session) {
 }
 
 function forgetTab(tabId) {
+  ownedTabs.delete(tabId);
   let changed = false;
   for (const [sid, tid] of sessionTabs.entries()) {
     if (tid === tabId) {
@@ -259,6 +265,66 @@ function forgetTab(tabId) {
   }
   return changed;
 }
+
+function touchOwnedTab(tabId) {
+  const rec = ownedTabs.get(tabId);
+  if (rec) rec.lastUsedAt = Date.now();
+}
+
+async function enforceSessionTabLimit(session, keepTabId) {
+  const list = [];
+  for (const [tid, rec] of ownedTabs.entries()) {
+    if (rec.session === session) {
+      list.push({ tid, lastUsedAt: rec.lastUsedAt });
+    }
+  }
+  if (list.length <= MAX_TABS_PER_SESSION) return;
+  list.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+  let excess = list.length - MAX_TABS_PER_SESSION;
+  for (const item of list) {
+    if (excess <= 0) break;
+    if (item.tid === keepTabId) continue;
+    ownedTabs.delete(item.tid);
+    tabPacing.delete(item.tid);
+    forgetTab(item.tid);
+    await chrome.tabs.remove(item.tid).catch(() => {});
+    addLog("info", "tab_gc", `${sessionTag(session)}超出单会话上限(${MAX_TABS_PER_SESSION})，自动关闭最旧标签 [${item.tid}]`);
+    excess--;
+  }
+  broadcastUiState();
+}
+
+async function claimTab(tabId, session) {
+  ownedTabs.set(tabId, { session, lastUsedAt: Date.now() });
+  await enforceSessionTabLimit(session, tabId);
+}
+
+async function reapIdleTabs() {
+  const now = Date.now();
+  const stale = [];
+  for (const [tid, rec] of ownedTabs.entries()) {
+    if (now - rec.lastUsedAt > IDLE_TAB_TTL_MS) {
+      stale.push({ tid, session: rec.session });
+    }
+  }
+  for (const item of stale) {
+    ownedTabs.delete(item.tid);
+    tabPacing.delete(item.tid);
+    forgetTab(item.tid);
+    await chrome.tabs.remove(item.tid).catch(() => {});
+    addLog("info", "tab_gc", `${sessionTag(item.session)}空闲超 30 分钟，自动关闭标签 [${item.tid}]`);
+  }
+  if (stale.length > 0) broadcastUiState();
+}
+
+chrome.tabs.onCreated.addListener((tab) => {
+  if (!tab?.id || !tab.openerTabId) return;
+  const parent = ownedTabs.get(tab.openerTabId);
+  if (parent) {
+    // target="_blank" 等由 Agent 标签弹出的新页，自动归入同 session 管理并受上限约束
+    void claimTab(tab.id, parent.session);
+  }
+});
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabPacing.delete(tabId);
@@ -334,6 +400,7 @@ async function resolveTargetTab(tabId, session, { createIfMissing = false, url =
   if (createIfMissing) {
     const created = await chrome.tabs.create({ url, active: false });
     sessionTabs.set(session, created.id);
+    await claimTab(created.id, session);
     broadcastUiState();
     return created;
   }
@@ -369,17 +436,58 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
   });
 }
 
-async function sendToContentScript(tabId, payload) {
+function parseFrameTarget(target) {
+  if (typeof target === "string") {
+    const m = /^@?f(\d+)e(\d+)$/i.exec(target.trim());
+    if (m) {
+      return { frameId: Number(m[1]), innerTarget: `@e${m[2]}` };
+    }
+  }
+  return { frameId: 0, innerTarget: target };
+}
+
+async function sendToContentScript(tabId, payload, frameId = 0) {
   try {
-    return await chrome.tabs.sendMessage(tabId, payload);
+    return await chrome.tabs.sendMessage(tabId, payload, { frameId });
   } catch {
-    // 已打开的旧标签可能尚未注入 content.js，自动补注一次
+    // 已打开的旧标签或跨域 iframe 可能尚未注入 content.js，自动补注一次
     await chrome.scripting.executeScript({
-      target: { tabId },
+      target: { tabId, frameIds: [frameId] },
       files: ["content.js"],
     });
-    return await chrome.tabs.sendMessage(tabId, payload);
+    return await chrome.tabs.sendMessage(tabId, payload, { frameId });
   }
+}
+
+async function listChildFrames(tabId) {
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => location.href,
+    });
+    return (res || [])
+      .filter((r) => r && r.frameId && r.frameId !== 0 && typeof r.result === "string" && /^https?:\/\//i.test(r.result))
+      .slice(0, 6)
+      .map((r) => ({ frameId: r.frameId, url: r.result }));
+  } catch {
+    return [];
+  }
+}
+
+function httpBaseFromWsUrl(u) {
+  return String(u || "ws://127.0.0.1:8787/api/browser/ws")
+    .replace(/^wss:/i, "https:")
+    .replace(/^ws:/i, "http:")
+    .replace(/\/api\/browser\/ws.*$/i, "");
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 async function compressDataUrl(dataUrl, quality) {
@@ -466,6 +574,28 @@ async function dispatchAction(action, params) {
       return { ok: true, data };
     }
 
+    case "session_cleanup": {
+      const toClose = new Set();
+      for (const [tid, rec] of ownedTabs.entries()) {
+        if (rec.session === session) toClose.add(tid);
+      }
+      const cur = sessionTabs.get(session);
+      if (cur !== undefined && ownedTabs.has(cur)) toClose.add(cur);
+      let closed = 0;
+      for (const tid of toClose) {
+        ownedTabs.delete(tid);
+        tabPacing.delete(tid);
+        forgetTab(tid);
+        await chrome.tabs.remove(tid).catch(() => {});
+        closed++;
+      }
+      if (closed > 0) {
+        broadcastUiState();
+        addLog("info", "session_cleanup", `${stag}清理 ${closed} 个标签页`);
+      }
+      return { ok: true, data: { closed, session } };
+    }
+
     case "tab_new": {
       const url = params.url || "about:blank";
       const tab = await chrome.tabs.create({
@@ -473,6 +603,7 @@ async function dispatchAction(action, params) {
         active: Boolean(params.active),
       });
       sessionTabs.set(session, tab.id);
+      await claimTab(tab.id, session);
       broadcastUiState();
       if (params.wait !== false && /^https?:\/\//i.test(url)) {
         await waitForTabComplete(tab.id, params.timeout || 15000);
@@ -488,6 +619,7 @@ async function dispatchAction(action, params) {
       if (!Number.isFinite(tabId)) throw new Error("缺少有效的 tabId");
       const tab = await chrome.tabs.get(tabId);
       sessionTabs.set(session, tab.id);
+      touchOwnedTab(tab.id);
       broadcastUiState();
       addLog("success", "tab_switch", `${stag}工作标签切到 [${tab.id}]`);
       return { ok: true, data: { id: tab.id, title: tab.title || "", url: tab.url || "", session } };
@@ -510,15 +642,18 @@ async function dispatchAction(action, params) {
       if (params.tabId !== undefined && params.tabId !== null) {
         tab = await resolveTargetTab(params.tabId, session);
         await chrome.tabs.update(tab.id, { url: params.url });
+        touchOwnedTab(tab.id);
       } else {
         const existing = await getSessionTabIfAlive(session);
         if (existing) {
           tab = existing;
           await chrome.tabs.update(tab.id, { url: params.url });
+          touchOwnedTab(tab.id);
         } else {
           // 首次 navigate：在后台新建该 session 的专属工作标签，绝不覆盖用户正在看的网页
           tab = await chrome.tabs.create({ url: params.url, active: false });
           sessionTabs.set(session, tab.id);
+          await claimTab(tab.id, session);
           broadcastUiState();
         }
       }
@@ -682,18 +817,109 @@ async function dispatchAction(action, params) {
       };
     }
 
+    case "upload": {
+      const tab = await resolveTargetTab(params.tabId, session);
+      if (!tab.url || !/^(https?|file):\/\//i.test(tab.url)) {
+        throw new Error(`当前页面（${tab.url || "空白页"}）不支持文件上传`);
+      }
+      touchOwnedTab(tab.id);
+      const stageId = String(params.stageId || "").trim();
+      if (!stageId) throw new Error("缺少 stageId");
+      const fileUrl = `${httpBaseFromWsUrl(wsUrl)}/api/browser/upload-file/${encodeURIComponent(stageId)}`;
+      const headers = authToken ? { Authorization: `Bearer ${authToken}` } : {};
+      const resp = await fetch(fileUrl, { headers });
+      if (!resp.ok) {
+        throw new Error(`读取待上传文件失败（HTTP ${resp.status}）`);
+      }
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      const base64 = bytesToBase64(bytes);
+      const { frameId, innerTarget } = parseFrameTarget(params.target);
+      const payload = {
+        type: "AAB_DOM_COMMAND",
+        action: "upload",
+        params: {
+          target: innerTarget || "",
+          filename: params.filename || "file",
+          mimeType: params.mimeType || "application/octet-stream",
+          base64,
+        },
+      };
+      let res = await sendToContentScript(tab.id, payload, frameId);
+      // 若未指定 iframe 引用且主 frame 没找到文件输入框，自动尝试跨域子 iframe
+      if (!res?.ok && frameId === 0) {
+        const children = await listChildFrames(tab.id);
+        for (const f of children) {
+          const childRes = await sendToContentScript(tab.id, payload, f.frameId).catch(() => null);
+          if (childRes?.ok) {
+            res = childRes;
+            break;
+          }
+        }
+      }
+      if (res?.ok) {
+        addLog("success", "upload", `${stag}[${tab.id}] ${params.filename} (${bytes.length}B)`);
+      }
+      return res || { ok: false, error: "文件上传失败" };
+    }
+
     default: {
-      // 其余 DOM 级动作统一转发给目标标签的 content.js
+      // 其余 DOM 级动作统一转发给目标标签的 content.js（支持 @f<frameId>e<N> 穿透跨域 iframe）
       const tab = await resolveTargetTab(params.tabId, session);
       if (!tab.url || !/^(https?|file):\/\//i.test(tab.url)) {
         throw new Error(`当前页面（${tab.url || "空白页"}）不支持 DOM 操作`);
       }
+      touchOwnedTab(tab.id);
       await applyHumanPacing(tab, action, params);
+
+      if (action === "snapshot") {
+        const res = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, 0);
+        if (res?.ok && res.data) {
+          const children = await listChildFrames(tab.id);
+          for (const f of children) {
+            const sub = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, f.frameId).catch(() => null);
+            if (sub?.ok && sub.data && Array.isArray(sub.data.elements) && sub.data.elements.length > 0) {
+              const prefix = `@f${f.frameId}`;
+              const rewritten = sub.data.elements.map((el) => ({
+                ...el,
+                ref: typeof el.ref === "string" ? el.ref.replace(/^@e/i, `${prefix}e`) : el.ref,
+              }));
+              if (Array.isArray(res.data.elements)) {
+                res.data.elements.push(...rewritten);
+              }
+              if (typeof sub.data.text === "string" && sub.data.text.trim()) {
+                const subText = sub.data.text.replace(/@e(\d+)/gi, `${prefix}e$1`);
+                res.data.text = `${res.data.text || ""}\n\n[iframe #${f.frameId} ${f.url}]\n${subText}`;
+              }
+            }
+          }
+        }
+        if (res?.ok) addLog("info", action, `${stag}[${tab.id}] OK`);
+        return res || { ok: false, error: `页面未响应动作：${action}` };
+      }
+
+      if (action === "text") {
+        const res = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, 0);
+        if (res?.ok && res.data) {
+          const children = await listChildFrames(tab.id);
+          for (const f of children) {
+            const sub = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, f.frameId).catch(() => null);
+            const subTxt = sub?.ok && typeof sub.data?.text === "string" ? sub.data.text.trim() : "";
+            if (subTxt) {
+              res.data.text = `${res.data.text || ""}\n\n[iframe #${f.frameId}]\n${subTxt}`;
+            }
+          }
+        }
+        if (res?.ok) addLog("info", action, `${stag}[${tab.id}] OK`);
+        return res || { ok: false, error: `页面未响应动作：${action}` };
+      }
+
+      const { frameId, innerTarget } = parseFrameTarget(params.target);
+      const fwdParams = frameId !== 0 ? { ...params, target: innerTarget } : params;
       const res = await sendToContentScript(tab.id, {
         type: "AAB_DOM_COMMAND",
         action,
-        params,
-      });
+        params: fwdParams,
+      }, frameId);
       if (res?.ok) {
         addLog("info", action, `${stag}[${tab.id}] OK`);
       }
@@ -709,9 +935,12 @@ async function dispatchAction(action, params) {
 chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
 
 chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
+chrome.alarms.create(CLEANUP_ALARM, { periodInMinutes: 5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM && !connected) {
     connectWs();
+  } else if (alarm.name === CLEANUP_ALARM) {
+    void reapIdleTabs();
   }
 });
 

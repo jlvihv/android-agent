@@ -440,6 +440,7 @@ const BROWSER_ACTIONS: &[&str] = &[
     "wait_selector <选择器> [秒]",
     "wait_for_dom_stable [秒]",
     "js '<代码>'",
+    "upload [<@eN|选择器>] <文件>",
     "new_tab [url]",
     "list_tabs",
     "switch_tab <tabId>",
@@ -457,14 +458,13 @@ fn browser_help() -> String {
             .map(|c| format!("      {}", c.join(" | "))),
     );
     lines.extend([
-        "    先 get_backbone 拿到 @e1/@e2 引用，再直接 click @e1 / type @e2 '内容'（穿透 Shadow DOM 与同源 iframe）。"
+        "    先 get_backbone 拿到 @e1/@e2（跨域 iframe 为 @f<id>e<N>），再直接 click / type / upload。"
             .into(),
-        "    未传 --tab 时自动复用 Agent 专属后台标签，不覆盖用户当前页面；--tab 需传 list_tabs 返回的真实 tabId。"
+        "    切页面优先用 navigate 复用当前标签；单 session 最多保留 3 个标签（超限自动关最旧的），空闲 30 分钟自动回收。"
             .into(),
-        "    一条命令里可以连做多步：agent browser navigate <url> && agent browser get_backbone"
+        "    上传文件直接用 upload（如 agent browser upload @e5 /path/a.mp4），不要手写 base64 注入。"
             .into(),
-        "    screenshot 会返回截图文件路径。".into(),
-        "    复杂参数直接给 JSON：agent browser '{\"action\":\"click\",\"x\":100,\"y\":200}'"
+        "    screenshot 会返回截图文件路径；复杂参数可直接给 JSON。"
             .into(),
     ]);
     lines.join("\n")
@@ -576,6 +576,14 @@ EOT
       js)
         [ -n "${1:-}" ] || { usage; exit 2; }
         body="{\"action\":\"js\",\"script\":\"$(esc "$1")\"}" ;;
+      upload)
+        if [ -n "${2:-}" ]; then
+          body="{\"action\":\"upload\",\"selector\":\"$(esc "$1")\",\"path\":\"$(esc "$2")\"}"
+        elif [ -n "${1:-}" ]; then
+          body="{\"action\":\"upload\",\"path\":\"$(esc "$1")\"}"
+        else
+          echo "用法：agent browser upload [<@eN|选择器>] <文件路径>" >&2; exit 2
+        fi ;;
       new_tab)
         if [ -n "${1:-}" ]; then body="{\"action\":\"new_tab\",\"url\":\"$(esc "$1")\"}"; else body='{"action":"new_tab"}'; fi ;;
       list_tabs) body='{"action":"list_tabs"}' ;;
