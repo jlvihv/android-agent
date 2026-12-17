@@ -32,7 +32,11 @@
   import Viewer from "./components/Viewer.svelte";
   import { viewer } from "./lib/viewer.svelte.ts";
   import { models } from "./lib/models.svelte.ts";
-  import { agentHasBrowser, openAgentBrowser } from "./lib/overlay";
+  import {
+    agentHasBrowser,
+    notifyViewingSession,
+    openAgentBrowser,
+  } from "./lib/overlay";
   import { wide } from "./lib/wide.svelte.ts";
   import { dismissable } from "./lib/drag";
 
@@ -136,10 +140,20 @@
     window.__browserAvailable = (on) => {
       browserAvailable = !!on;
     };
+    window.__openSession = (sid) => {
+      if (!sid) return;
+      drawer = false;
+      void switchSession(sid);
+    };
     browserAvailable = agentHasBrowser();
     return () => {
       delete window.__browserAvailable;
+      delete window.__openSession;
     };
+  });
+
+  $effect(() => {
+    notifyViewingSession(sessionId);
   });
 
   /** 输入区实际高度。消息列表的底部留白和底部渐隐都跟着它走。 */

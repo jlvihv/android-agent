@@ -92,6 +92,8 @@ type BackHost = {
   /** 开始 / 停止在局域网里找电脑（电脑上没有壳：核心自己一直在找） */
   startDiscovery?: () => void;
   stopDiscovery?: () => void;
+  /** 告诉壳用户此刻正在看哪个会话（用于决定是否抑制当前会话的完成通知） */
+  setViewingSession?: (sid: string) => void;
 };
 
 const host = (): BackHost | undefined =>
@@ -121,6 +123,11 @@ export function backToLocalShell(): boolean {
   if (!h?.useLocal) return false;
   h.useLocal();
   return true;
+}
+
+/** 告诉壳当前正在看哪个会话（电脑浏览器无壳时为空操作）。 */
+export function notifyViewingSession(sid: string): void {
+  host()?.setViewingSession?.(sid);
 }
 
 /** 让壳换到核心给的那个地址。返回 false = 没有壳，调用方自己 `location.href`。 */
@@ -167,6 +174,8 @@ declare global {
      * 页面加载时自己还会用 `AgentHost.hasBrowser()` 拉一次。
      */
     __browserAvailable?: (on: boolean) => void;
+    /** 点击安卓完成通知后，由壳调用直接切换到目标会话。 */
+    __openSession?: (sid: string) => void;
   }
 }
 

@@ -70,6 +70,10 @@ class MainActivity : Activity() {
         var current: MainActivity? = null
             private set
 
+        /** WebView 里用户当前正在看的会话 ID（空串 = 新对话/草稿）。 */
+        @Volatile
+        var viewingSid: String? = null
+
         /**
          * **活着的** Activity（`onCreate` 起、`onDestroy` 清）。
          *
@@ -172,6 +176,17 @@ class MainActivity : Activity() {
         intent?.getStringExtra("grant")?.let { key ->
             if (debugBuild()) runOnUiThread { PermissionCenter.request(this, key) }
         }
+        intent?.getStringExtra(AgentNotifications.EXTRA_SID)?.takeIf { it.isNotBlank() }?.let {
+            pendingOpenSid = it
+        }
+    }
+
+    /** 冷启动点完成通知进 App 时暂存的目标会话 ID，等 WebView 加载完再跳转。 */
+    private var pendingOpenSid: String? = null
+
+    private fun openSessionInWebView(sid: String) {
+        val quoted = org.json.JSONObject.quote(sid)
+        web?.evaluateJavascript("window.__openSession && window.__openSession($quoted)", null)
     }
 
     override fun onResume() {
@@ -207,6 +222,9 @@ class MainActivity : Activity() {
         // 同 onCreate：`--es grant <key>`（只在 debug 包里认）
         intent?.getStringExtra("grant")?.let { key ->
             if (debugBuild()) runOnUiThread { PermissionCenter.request(this, key) }
+        }
+        intent?.getStringExtra(AgentNotifications.EXTRA_SID)?.takeIf { it.isNotBlank() }?.let { sid ->
+            openSessionInWebView(sid)
         }
     }
 
@@ -428,6 +446,10 @@ class MainActivity : Activity() {
                 // 页面自己挂载时也会问一次，这里防的是「状态刚好在页面加载那
                 // 一下变了」：补推一次，删掉也不会错，只是少一层保险。
                 pushBrowserAvailable()
+                pendingOpenSid?.let { sid ->
+                    pendingOpenSid = null
+                    openSessionInWebView(sid)
+                }
             }
 
             /**
@@ -1008,6 +1030,12 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun useLocal() {
             runOnUiThread { useLocalCore() }
+        }
+
+        /** 前端同步当前正在查看的会话 ID（用于精准判断完成通知是否需要抑制）。 */
+        @JavascriptInterface
+        fun setViewingSession(sid: String) {
+            viewingSid = sid.takeIf { it.isNotBlank() }
         }
     }
 

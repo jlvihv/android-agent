@@ -2012,7 +2012,10 @@ async fn turn_once(
     // Drop 一落，前台服务就停了 —— 两条路谁先谁后都得能收场，见壳里的
     // `LiveTurnStatus`）。出错也要推：不推的话通知栏会停在最后一个工具上，
     // 看起来像还在跑。
-    status.finish(res.is_ok(), turn.abort_requested());
+    match &res {
+        Ok(()) => status.finish(true, turn.abort_requested()),
+        Err(e) => status.finish_error(turn.abort_requested(), &format!("{e:#}")),
+    }
     res
 }
 

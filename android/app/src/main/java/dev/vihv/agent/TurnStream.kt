@@ -2,7 +2,8 @@ package dev.vihv.agent
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.os.SystemClock
+import android.net.ConnectivityManager
+import android.net.Network
 import android.util.Log
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -69,6 +70,20 @@ object TurnStream {
         /** 正连着的那条。退订时直接断开它，读线程才不会卡在 `readLine` 里再处理一帧旧状态 */
         @Volatile
         var conn: HttpURLConnection? = null
+
+        private val wakeLock = Object()
+
+        fun waitRetry(ms: Long) {
+            synchronized(wakeLock) {
+                if (stop) return
+                runCatching { wakeLock.wait(ms) }
+            }
+        }
+
+        fun wake(resetRetry: Boolean = false) {
+            if (resetRetry) retry = RETRY_MS
+            synchronized(wakeLock) { wakeLock.notifyAll() }
+        }
     }
 
     private val subs = ConcurrentHashMap<String, Sub>()
@@ -77,6 +92,9 @@ object TurnStream {
     @Volatile
     private var app: Context? = null
 
+    @Volatile
+    private var networkCallbackRegistered = false
+
     /**
      * 把订阅对齐到「应该订哪些目标」：多退少补，幂等。
      *
@@ -84,11 +102,40 @@ object TurnStream {
      * 「上一次订了什么」那套状态。同一个 base 的 token 变了（重新配对）也会换掉重连。
      */
     fun sync(ctx: Context, targets: Map<String, String>) {
-        app = ctx.applicationContext
+        val appCtx = ctx.applicationContext
+        app = appCtx
+        ensureNetworkCallback(appCtx)
         for (base in subs.keys.toList()) {
             if (base !in targets) stop(base)
         }
         for ((base, token) in targets) start(base, token)
+    }
+
+    private fun ensureNetworkCallback(ctx: Context) {
+        if (networkCallbackRegistered) return
+        synchronized(this) {
+            if (networkCallbackRegistered) return
+            val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return
+            runCatching {
+                cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        onNetworkAvailable()
+                    }
+                })
+                networkCallbackRegistered = true
+            }.onFailure {
+                Log.w(TAG, "注册网络变化监听失败（退回退避重连）: ${it.message}")
+            }
+        }
+    }
+
+    private fun onNetworkAvailable() {
+        for (s in subs.values) {
+            if (!s.stop && s.failed) {
+                Log.i(TAG, "网络恢复，立即重连: ${s.base}")
+                s.wake(resetRetry = true)
+            }
+        }
     }
 
     private fun start(base: String, token: String) {
@@ -111,6 +158,7 @@ object TurnStream {
         val s = subs.remove(base) ?: return
         s.stop = true
         s.active = false
+        s.wake()
         // 断开在另一个线程上：disconnect 可能要碰网络，不能放在调用方（主线程）上
         s.conn?.let { c -> Thread { runCatching { c.disconnect() } }.start() }
         Log.i(TAG, "退订: $base")
@@ -131,8 +179,9 @@ object TurnStream {
                 }
             }
             if (s.stop) break
-            SystemClock.sleep(s.retry)
+            val waitMs = s.retry
             s.retry = (s.retry * 2).coerceAtMost(RETRY_MAX_MS)
+            s.waitRetry(waitMs)
         }
     }
 

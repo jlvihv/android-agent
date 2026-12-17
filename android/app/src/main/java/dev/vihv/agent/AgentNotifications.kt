@@ -51,6 +51,12 @@ object AgentNotifications {
      */
     const val ID_DONE = 1002
 
+    /** 点通知进 App 时要打开的会话 ID。 */
+    const val EXTRA_SID = "open_sid"
+
+    /** 已发过完成通知的 (sid -> finishedAtMs)，防止 SSE 重连补帧重复推送。 */
+    private val doneSent = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     /**
      * Android 16 请求「提升为 Live Update」用的 extras key。
      *
@@ -136,7 +142,7 @@ object AgentNotifications {
             ?: ctx.getString(R.string.notif_turn_title)
         val text = textual(ctx, view)
         val icon = iconFor(s)
-        val open = openIntent(ctx)
+        val open = openIntent(ctx, s?.sid)
         // 完事之后 `when` 该停在结束那一刻，而不是继续往前走
         val whenMs = s?.finishedAtMs ?: s?.startedAtMs ?: System.currentTimeMillis()
 
@@ -270,11 +276,24 @@ object AgentNotifications {
      * 而这条路径在 agent 收尾的地方 —— 不能因为一条通知把收尾带崩。
      */
     fun showDone(ctx: Context, s: TurnStatus) {
+        // 用户主动点停止的回合不再推完成通知
+        if (s.stopped) return
+        val tag = s.sid.ifBlank { "default" }
+        val finishedAt = s.finishedAtMs
+        // 按 (sid, finishedAtMs) 去重：SSE 重连补发上一轮结束快照时不重复响
+        if (finishedAt != null && doneSent[tag] == finishedAt) return
+        // 只有用户正看着「这个会话」时才抑制；在看别的会话或切到后台都正常提醒
+        val watchingThis = MainActivity.current != null &&
+            s.sid.isNotBlank() &&
+            MainActivity.viewingSid == s.sid
+        if (watchingThis) {
+            if (finishedAt != null) doneSent[tag] = finishedAt
+            return
+        }
         // 通道可能还没建：这条通知不依赖前台服务（服务可能压根没起来 —— 比如回合是
         // 脚本起的，Android 12+ 不允许从后台起前台服务），所以自己先把通道备好。
         // 建过就是空操作。
         ensureChannels(ctx)
-        val watched = MainActivity.current != null
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !nm.areNotificationsEnabled()) {
             return
@@ -282,22 +301,22 @@ object AgentNotifications {
         val title = outcome(ctx, s) + " " +
             (s.title.takeIf { it.isNotBlank() } ?: ctx.getString(R.string.notif_turn_title))
         val body = s.detail ?: ctx.getString(R.string.notif_done_text)
-        val n = Notification.Builder(ctx, if (watched) CHANNEL_LIVE else CHANNEL_DONE)
+        val n = Notification.Builder(ctx, CHANNEL_DONE)
             .setSmallIcon(iconFor(s))
             .setContentTitle(title.trim())
             .setContentText(body)
             .setStyle(Notification.BigTextStyle().bigText(body))
-            .setContentIntent(openIntent(ctx))
+            .setContentIntent(openIntent(ctx, s.sid))
             .setAutoCancel(true)
             .setShowWhen(true)
-            .setWhen(s.finishedAtMs ?: System.currentTimeMillis())
+            .setWhen(finishedAt ?: System.currentTimeMillis())
             .setCategory(Notification.CATEGORY_MESSAGE)
             .build()
-        val tag = s.sid.ifBlank { "default" }
         try {
             // 按会话 sid 打 tag：多个会话相继跑完时各自保留一条完成通知，
             // 不会互相覆盖，也不受 setOnlyAlertOnce 静音影响。
             nm.notify(tag, ID_DONE, n)
+            if (finishedAt != null) doneSent[tag] = finishedAt
         } catch (t: Throwable) {
             Log.w(TAG, "完成通知发不出去（${t.javaClass.simpleName}: ${t.message}）")
         }
@@ -374,15 +393,29 @@ object AgentNotifications {
         else -> R.drawable.ic_notif_work
     }
 
-    /** 点一下回到 App（不用 deep link，打开的就是刚才那个会话）。 */
-    private fun openIntent(ctx: Context): PendingIntent = openCached ?: PendingIntent.getActivity(
-        ctx.applicationContext,
-        0,
-        Intent(ctx, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-        // IMMUTABLE：Android 12+ 必须显式指定
-        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-    ).also { openCached = it }
+    /** 点一下回到 App；带 sid 时直达对应会话。 */
+    private fun openIntent(ctx: Context, sid: String? = null): PendingIntent {
+        val target = sid?.takeIf { it.isNotBlank() }
+        if (target == null) {
+            return openCached ?: PendingIntent.getActivity(
+                ctx.applicationContext,
+                0,
+                Intent(ctx, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                // IMMUTABLE：Android 12+ 必须显式指定
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            ).also { openCached = it }
+        }
+        val intent = Intent(ctx, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(EXTRA_SID, target)
+        return PendingIntent.getActivity(
+            ctx.applicationContext,
+            target.hashCode(),
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
 
     /**
      * 芯片那一行的文本：比通知栏窄得多，得先按**显示宽度**截。

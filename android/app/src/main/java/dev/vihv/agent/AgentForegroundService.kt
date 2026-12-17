@@ -8,6 +8,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 
 /**
@@ -47,6 +48,9 @@ class AgentForegroundService : Service() {
     companion object {
         private const val TAG = "AgentFgs"
 
+        /** 进行中通知的最小刷新间隔，合并短时间内的高频状态更新。 */
+        private const val MIN_UPDATE_INTERVAL_MS = 250L
+
         /**
          * 起服务。**已经起了就是空操作** —— [TurnStream] 那边回合起/停时会调，
          * 重复调很正常。
@@ -71,6 +75,10 @@ class AgentForegroundService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val redraw = Runnable { render() }
 
+    /** 上一次实际刷到通知栏的内容指纹，避免完全相同的状态重复走 binder。 */
+    private var lastRenderKey: String? = null
+    private var lastRenderAtMs: Long = 0L
+
     /** 状态订阅的退订函数。跟着服务的生死 —— 不这么绑，换个服务实例就漏一个订阅。 */
     private var unsubscribe: (() -> Unit)? = null
 
@@ -87,7 +95,7 @@ class AgentForegroundService : Service() {
         // 立刻画一遍：`startForegroundService` 之后 5 秒内必须 `startForeground`，
         // 否则系统直接杀进程（`ForegroundServiceDidNotStartInTimeException`）。
         // 所以这里同步做，不排到消息队列上去。
-        render()
+        render(force = true)
         // 进程被杀之后不要重建：回合已经跟着没了，重建一个空服务没意义
         return START_NOT_STICKY
     }
@@ -100,7 +108,17 @@ class AgentForegroundService : Service() {
      */
     private fun scheduleRedraw() {
         main.removeCallbacks(redraw)
-        main.post(redraw)
+        val s = LiveTurnStatus.view()?.status
+        val urgent = lastRenderKey == null || (s != null && !s.active)
+        val elapsed = SystemClock.elapsedRealtime() - lastRenderAtMs
+        val delay = if (urgent || elapsed >= MIN_UPDATE_INTERVAL_MS) 0L else MIN_UPDATE_INTERVAL_MS - elapsed
+        if (delay == 0L) main.post(redraw) else main.postDelayed(redraw, delay)
+    }
+
+    private fun renderKey(view: LiveTurnStatus.View?): String {
+        val s = view?.status ?: return "empty"
+        val whenMs = s.finishedAtMs ?: s.startedAtMs
+        return "${s.sid}|${s.title}|${s.phase}|${s.tool}|${s.detail}|${view.activeCount}|$whenMs|${s.active}|${s.ok}|${s.stopped}"
     }
 
     /**
@@ -114,8 +132,10 @@ class AgentForegroundService : Service() {
      * 更新前台服务通知就是这个用法），服务一死通知就跟着走。代价一样是一次 binder 往返，
      * 那就用对的那个。
      */
-    private fun render() {
+    private fun render(force: Boolean = false) {
         val view = LiveTurnStatus.view()
+        val key = renderKey(view)
+        if (!force && key == lastRenderKey) return
         val notification = try {
             AgentNotifications.ongoing(this, view)
         } catch (t: Throwable) {
@@ -133,6 +153,8 @@ class AgentForegroundService : Service() {
             } else {
                 startForeground(AgentNotifications.ID_LIVE, notification)
             }
+            lastRenderKey = key
+            lastRenderAtMs = SystemClock.elapsedRealtime()
         } catch (t: Throwable) {
             // 挂不上去（Android 12+ 的后台限制等）：服务没用，但**回合本身照跑**，
             // 不能把进程带崩
@@ -144,6 +166,7 @@ class AgentForegroundService : Service() {
     override fun onDestroy() {
         unsubscribe?.invoke()
         unsubscribe = null
+        lastRenderKey = null
         main.removeCallbacks(redraw)
         // 主动摘掉通知，别等系统超时（某些 ROM 上会留一条死通知）。
         //

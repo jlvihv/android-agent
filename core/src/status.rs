@@ -211,10 +211,25 @@ impl Reporter {
     ///
     /// 这一条是**最后一条**：壳收到它就去发「任务完成」那条通知。
     pub fn finish(&self, ok: bool, stopped: bool) {
-        let reply = self.last.lock().ok().and_then(|g| g.reply.clone());
+        self.finish_with_error(ok, stopped, None);
+    }
+
+    /// 回合出错结束，带上简短错误摘要给通知栏显示（避免只看到「出错了 · 点开看结果」）。
+    pub fn finish_error(&self, stopped: bool, err: &str) {
+        self.finish_with_error(false, stopped, Some(err));
+    }
+
+    fn finish_with_error(&self, ok: bool, stopped: bool, err: Option<&str>) {
+        let detail = if !ok && !stopped {
+            err.map(one_line)
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.last.lock().ok().and_then(|g| g.reply.clone()))
+        } else {
+            self.last.lock().ok().and_then(|g| g.reply.clone())
+        };
         self.send(
             Snapshot {
-                detail: reply,
+                detail,
                 active: false,
                 finished_at_ms: Some(crate::agent::now_ms()),
                 ok,
@@ -438,5 +453,28 @@ mod tests {
         // 新的一步（工具跑完 / 下一轮）：允许切回 Thinking
         r.new_step();
         assert_eq!(phases(&mut rx), vec![Phase::Thinking]);
+    }
+
+    #[test]
+    fn finish_error_sets_one_line_error_detail() {
+        let st = AppState::new();
+        let mut rx = st.tx.subscribe();
+        let r = Reporter::new(st, "s2", "标题");
+
+        r.step_text("之前的回复内容");
+        r.finish_error(false, "  upstream 502 bad gateway  \nsecond line ignored");
+
+        let mut done = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let crate::state::Event::Turn { status } = ev {
+                done = Some(status);
+            }
+        }
+        let snap = done.expect("done snapshot");
+        assert_eq!(snap.phase, Phase::Done);
+        assert!(!snap.active);
+        assert!(!snap.ok);
+        assert!(!snap.stopped);
+        assert_eq!(snap.detail.as_deref(), Some("upstream 502 bad gateway"));
     }
 }
