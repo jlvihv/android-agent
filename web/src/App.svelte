@@ -30,6 +30,7 @@
   import ScheduleSheet from "./components/ScheduleSheet.svelte";
   import Settings from "./components/Settings.svelte";
   import Viewer from "./components/Viewer.svelte";
+  import DesktopViewer from "./components/DesktopViewer.svelte";
   import { viewer } from "./lib/viewer.svelte.ts";
   import { models } from "./lib/models.svelte.ts";
   import {
@@ -41,6 +42,7 @@
   import { dismissable } from "./lib/drag";
 
   let input = $state("");
+  let desktopOpen = $state(false);
 
   /**
    * **眼前这条会话的活状态**（消息、窗口、流、用量）在 `lib/chat.svelte.ts` 里。
@@ -703,6 +705,16 @@
              也能自己接着操作（壳里那块是**同一只** WebView）。
              **只在它真开着页面时才出现** —— 没开过页面时点它只会弹一句
              「还没打开过网页」，那就不该显示（也少一个常驻图标）。 -->
+        {#if store.virtualDesktop?.vnc}
+          <button
+            onclick={() => (desktopOpen = true)}
+            aria-label="远程桌面"
+            title="远程桌面 ({store.virtualDesktop.display ?? 'VNC'})"
+            class="tap-y p-1 text-fg"
+          >
+            <Icon name="computer" size={20} />
+          </button>
+        {/if}
         {#if browserAvailable}
           <button
             onclick={openAgentBrowser}
@@ -777,3 +789,5 @@
 {#if settings}<Settings onclose={closeSettings} />{/if}
 
 {#if viewer.url}<Viewer />{/if}
+
+{#if desktopOpen}<DesktopViewer onclose={() => (desktopOpen = false)} />{/if}

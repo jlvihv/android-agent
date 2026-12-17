@@ -268,6 +268,9 @@ pub struct AppState {
     /// 桌面内置 Chrome 扩展 WebSocket 枢纽（`/api/browser/ws`）。
     #[cfg(not(target_os = "android"))]
     pub browser_hub: Arc<crate::pilot::PilotHub>,
+    /// 无头 Linux 上自动拉起的虚拟桌面（X11 + 可选本机 VNC）。
+    #[cfg(not(target_os = "android"))]
+    pub virtual_desktop: RwLock<Option<Arc<crate::vdesktop::VirtualDesktop>>>,
     /// 手机系统能力（闹钟 / 短信 / 日历 / 联系人 / 定位 / 剪贴板…）。
     /// 和上面两个都分开：它不依赖无障碍（`device`），也不依赖 WebView（`browser`），
     /// 但**只有手机上才有**（见 `phone` 模块）。桌面上一直是 `None`。
@@ -423,6 +426,8 @@ impl AppState {
             browser: RwLock::new(None),
             #[cfg(not(target_os = "android"))]
             browser_hub: crate::pilot::PilotHub::new(),
+            #[cfg(not(target_os = "android"))]
+            virtual_desktop: RwLock::new(None),
             phone: RwLock::new(None),
             shizuku: RwLock::new(None),
             turn_status: Mutex::new(HashMap::new()),
@@ -509,6 +514,18 @@ impl AppState {
     pub fn set_browser(&self, b: Arc<dyn BrowserApi>) {
         if let Ok(mut g) = self.browser.write() {
             *g = Some(b);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn virtual_desktop(&self) -> Option<Arc<crate::vdesktop::VirtualDesktop>> {
+        cow_take(&self.virtual_desktop)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn set_virtual_desktop(&self, vd: Arc<crate::vdesktop::VirtualDesktop>) {
+        if let Ok(mut g) = self.virtual_desktop.write() {
+            *g = Some(vd);
         }
     }
 

@@ -63,6 +63,16 @@ export class AgentStore {
     /** 思考强度（`minimal`/`low`/`medium`/`high`）；null = 默认档（不发这个参数） */
     reasoningEffort?: string | null;
   } | null>(null);
+  /** 无头 Linux 自动拉起的虚拟桌面状态（有 VNC 时顶栏会出现远程桌面按钮）。*/
+  virtualDesktop = $state<{
+    active: boolean;
+    display: string | null;
+    vnc: boolean;
+    geometry: string | null;
+    backend: string | null;
+    wm: string | null;
+    hint: string | null;
+  } | null>(null);
   /**
    * 当前模型能吃什么输入。决定输入卡片里显示哪些附件入口：
    * `pdf` 为 false 时不显示「文件」（发了也必然 400）。
@@ -183,6 +193,15 @@ export class AgentStore {
           workspace?: string | null;
           home?: string | null;
         } | null;
+        virtualDesktop?: {
+          active: boolean;
+          display: string | null;
+          vnc: boolean;
+          geometry: string | null;
+          backend: string | null;
+          wm: string | null;
+          hint: string | null;
+        } | null;
       };
       this.llm = h.llm ?? null;
       if (h.sandboxKey) this.sandboxKey = h.sandboxKey;
@@ -193,6 +212,7 @@ export class AgentStore {
       this.workdirConfigurable = Boolean(h.linux?.host);
       this.workdir = h.linux?.workspace ?? null;
       this.workdirHome = h.linux?.home ?? null;
+      this.virtualDesktop = h.virtualDesktop ?? null;
     } catch {
       // health 失败不影响主流程
     }

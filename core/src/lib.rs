@@ -69,6 +69,8 @@ pub(crate) mod text;
 pub(crate) mod trim;
 pub mod tunnel;
 pub(crate) mod turn_stream;
+#[cfg(not(target_os = "android"))]
+pub mod vdesktop;
 pub(crate) mod weather;
 pub(crate) mod workspace;
 
@@ -324,6 +326,19 @@ impl Core {
         // `/api/chat` 直接回「还没有配置 LLM」。
 
         let sb = linux::LinuxSandbox::desktop();
+        #[cfg(not(target_os = "android"))]
+        if let Some(vd) = vdesktop::VirtualDesktop::auto_start() {
+            if let Some(disp) = vd.display() {
+                sb.set_display(Some(disp.to_string()));
+                tracing::info!(
+                    "虚拟桌面已启动: DISPLAY={disp} (vnc={})",
+                    vd.vnc_port().is_some()
+                );
+            } else if let Some(hint) = vd.status().hint {
+                tracing::warn!("{hint}");
+            }
+            core.state.set_virtual_desktop(Arc::new(vd));
+        }
         core.state.set_linux(Arc::new(sb));
 
         // 桌面：浏览器 = 内置 WebSocket Bridge（`/api/browser/ws`）+ 本机 Chrome 扩展（0 CDP）。

@@ -50,6 +50,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/browser/help", get(browser_help))
         .route("/api/browser/ws", get(browser_ws_upgrade))
         .route("/api/browser/status", get(browser_status))
+        .route("/api/desktop/status", get(desktop_status))
+        .route("/api/desktop/ws", get(desktop_ws_upgrade))
         .route("/api/weather", post(weather_run))
         // HTML → 正文（`agent readable`）。请求体就是 HTML 本身，不包 JSON
         .route("/api/readable", post(readable_run))
@@ -404,6 +406,8 @@ async fn health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         })),
         // 浏览器后端是谁（手机上=壳里的 WebView，桌面上=本机 Chrome / ai-browser-pilot）
         "browser": st.browser().map(|b| b.describe()),
+        // 无头 Linux 自动拉起的虚拟桌面（有 VNC 时前端顶栏会出现远程桌面按钮）
+        "virtualDesktop": virtual_desktop_json(&st),
         // 设备命令后端（只有手机上才是 Some —— 见 `phone` 模块）
         "phone": st.phone().map(|p| p.describe()),
         // 只报“配没配”，不泄 key
@@ -4142,6 +4146,123 @@ async fn browser_status(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
     }))
 }
 
+#[cfg(not(target_os = "android"))]
+fn virtual_desktop_json(st: &AppState) -> Value {
+    st.virtual_desktop()
+        .and_then(|vd| serde_json::to_value(vd.status()).ok())
+        .unwrap_or(Value::Null)
+}
+
+#[cfg(target_os = "android")]
+fn virtual_desktop_json(_st: &AppState) -> Value {
+    Value::Null
+}
+
+/// 虚拟桌面状态（`/api/desktop/status`）。
+async fn desktop_status(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let v = virtual_desktop_json(&st);
+    if v.is_null() {
+        Json(json!({
+            "active": false,
+            "display": Value::Null,
+            "vnc": false,
+            "geometry": Value::Null,
+            "backend": Value::Null,
+            "wm": Value::Null,
+            "hint": Value::Null,
+        }))
+    } else {
+        Json(v)
+    }
+}
+
+/// 虚拟桌面 VNC 的 WebSocket 桥接入口（`/api/desktop/ws`）。
+///
+/// 走与 `/api/ws` 相同的同源 / 本机 Origin 校验，并且受外层 `require_auth` 保护；
+/// 本机 VNC 端口只监听 127.0.0.1，不直接暴露到网卡。
+#[cfg(not(target_os = "android"))]
+async fn desktop_ws_upgrade(
+    ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
+    State(st): State<Arc<AppState>>,
+) -> Response {
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
+        let origin = origin.to_str().unwrap_or("");
+        let host = headers
+            .get(axum::http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("");
+        if !is_loopback_origin(origin) && !is_same_origin(origin, host) {
+            return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+        }
+    }
+    let Some(port) = st.virtual_desktop().and_then(|vd| vd.vnc_port()) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "virtual desktop VNC is not available",
+        )
+            .into_response();
+    };
+    ws.on_upgrade(move |socket| desktop_ws_bridge(socket, port))
+}
+
+#[cfg(target_os = "android")]
+async fn desktop_ws_upgrade(
+    _ws: WebSocketUpgrade,
+    _headers: axum::http::HeaderMap,
+    State(_st): State<Arc<AppState>>,
+) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "virtual desktop is not supported on android",
+    )
+        .into_response()
+}
+
+#[cfg(not(target_os = "android"))]
+async fn desktop_ws_bridge(mut socket: WebSocket, port: u16) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok(mut tcp) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    let _ = tcp.set_nodelay(true);
+    let mut buf = vec![0u8; 64 * 1024];
+
+    loop {
+        tokio::select! {
+            ws_msg = socket.recv() => {
+                match ws_msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        if tcp.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if socket.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                }
+            }
+            n = tcp.read(&mut buf) => {
+                match n {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if socket.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = socket.send(Message::Close(None)).await;
+}
+
 /// `Origin`（`http://host:port`）和请求的 `Host` 头是不是同一个地址。
 fn is_same_origin(origin: &str, host: &str) -> bool {
     let Some(rest) = origin
@@ -5726,5 +5847,127 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 400);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn desktop_ws_bridges_binary_frames_to_local_vnc() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tower::ServiceExt;
+
+        // 1. 模拟本机 VNC server：接受连接后发送 RFB 握手，再原样回显客户端发的 12 字节
+        let vnc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vnc_port = vnc_listener.local_addr().unwrap().port();
+        let vnc_task = tokio::spawn(async move {
+            let (mut s, _) = vnc_listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut req = [0u8; 12];
+            s.read_exact(&mut req).await.unwrap();
+            s.write_all(&req).await.unwrap();
+        });
+
+        let st = crate::state::AppState::new();
+        // 未配置虚拟桌面时，/api/desktop/status 返回 active=false，/api/desktop/ws 返回 503
+        let r_empty = super::router(st.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/desktop/status")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_empty.status().as_u16(), 200);
+        let body = axum::body::to_bytes(r_empty.into_body(), 4096).await.unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j["active"], false);
+        assert_eq!(j["vnc"], false);
+
+        // 注入测试用虚拟桌面
+        st.set_virtual_desktop(std::sync::Arc::new(
+            crate::vdesktop::VirtualDesktop::for_test(":99", Some(vnc_port)),
+        ));
+
+        let r_status = super::router(st.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/desktop/status")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(r_status.into_body(), 4096).await.unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j["active"], true);
+        assert_eq!(j["vnc"], true);
+        assert_eq!(j["display"], ":99");
+
+        // 2. 起一个真实 HTTP 监听，走 WebSocket 升级验证双向二进制透传
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let app = super::router(st.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(http_listener, app).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        let upgrade = format!(
+            "GET /api/desktop/ws HTTP/1.1\r\n\
+             Host: {http_addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        client.write_all(upgrade.as_bytes()).await.unwrap();
+
+        // 读完 HTTP 101 响应头（以及可能粘包在后面的首个 WS 帧）
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 256];
+        let hdr_end = loop {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            raw.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let hdr = std::str::from_utf8(&raw[..hdr_end]).unwrap();
+        assert!(hdr.starts_with("HTTP/1.1 101"), "unexpected: {hdr}");
+
+        // 解析服务器发来的第 1 个未掩码二进制帧：b"RFB 003.008\n"
+        let mut ws_buf = raw[hdr_end..].to_vec();
+        while ws_buf.len() < 2 + 12 {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            ws_buf.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(ws_buf[0], 0x82); // FIN + Binary
+        assert_eq!(ws_buf[1], 12);
+        assert_eq!(&ws_buf[2..14], b"RFB 003.008\n");
+
+        // 发送一个掩码二进制帧（b"RFB 003.008\n"）到服务端，应收到回显
+        let payload = b"RFB 003.008\n";
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = vec![0x82u8, 0x80 | (payload.len() as u8)];
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        client.write_all(&frame).await.unwrap();
+
+        ws_buf.drain(..14);
+        while ws_buf.len() < 2 + 12 {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            ws_buf.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(ws_buf[0], 0x82);
+        assert_eq!(ws_buf[1], 12);
+        assert_eq!(&ws_buf[2..14], b"RFB 003.008\n");
+
+        vnc_task.await.unwrap();
+        srv.abort();
     }
 }

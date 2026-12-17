@@ -105,6 +105,19 @@ async fn run() -> anyhow::Result<()> {
         "  → 浏览器扩展目录：{}（首次在 Chrome 加载一次，后续自动热更新）",
         ext_dir.display()
     );
+    if let Some(vd) = core.state.virtual_desktop() {
+        let st = vd.status();
+        if let Some(disp) = st.display.as_deref().filter(|_| st.active) {
+            let mode = if st.vnc {
+                "Web 远程桌面已就绪"
+            } else {
+                "仅 X11，无 VNC"
+            };
+            println!("  → 虚拟桌面：DISPLAY={disp}（{mode}）");
+        } else if let Some(hint) = st.hint {
+            println!("  ⚠️  {hint}");
+        }
+    }
     // 局域网：广播自己 + 配对码（手机 App 的「选择机器」自动发现、第一次连时输码）。
     // `_advert` 活到 main 结束：Drop 就停广播
     let mut _advert = None;

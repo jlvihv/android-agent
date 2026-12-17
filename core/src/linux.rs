@@ -1110,6 +1110,8 @@ pub struct LinuxSandbox {
     agent_port: AtomicU16,
     /// 核心接口的凭据（`AGENT_TOKEN`）。见 `state::Auth`。
     agent_token: std::sync::RwLock<Option<String>>,
+    /// 自动拉起的虚拟桌面 DISPLAY（如 `:99`），供无头 Linux 下的 GUI 程序继承。
+    display: std::sync::RwLock<Option<String>>,
     /// 起过的命令（`agent ps` 用，见 `RunRegistry`）。
     runs: Mutex<RunRegistry>,
     /// 维护中（Alpine 升级，见 `alpine`）：别的命令一律拒，只有升级自己的
@@ -1361,6 +1363,7 @@ impl LinuxSandbox {
             mode,
             agent_port: AtomicU16::new(0),
             agent_token: std::sync::RwLock::new(None),
+            display: std::sync::RwLock::new(None),
             runs: Mutex::new(RunRegistry::default()),
             maintenance: std::sync::atomic::AtomicBool::new(false),
             resident: Mutex::new(None),
@@ -1579,6 +1582,17 @@ impl LinuxSandbox {
     /// 指字段、`self.agent_token()` 指方法），但读的人会愣一下。
     fn agent_token_value(&self) -> Option<String> {
         self.agent_token.read().ok().and_then(|g| g.clone())
+    }
+
+    /// 设置自动拉起的虚拟桌面 `DISPLAY`（如 `:99`），写入 `host_env()`。
+    pub fn set_display(&self, display: Option<String>) {
+        if let Ok(mut g) = self.display.write() {
+            *g = display;
+        }
+    }
+
+    fn display_value(&self) -> Option<String> {
+        self.display.read().ok().and_then(|g| g.clone())
     }
 
     /// rootfs 齐了吗（安卓上解压是后台做的，之前只是个空壳）。
@@ -1917,6 +1931,9 @@ impl LinuxSandbox {
         }
         if let Some(t) = self.agent_token_value() {
             env.insert("AGENT_TOKEN".into(), t);
+        }
+        if let Some(d) = self.display_value() {
+            env.insert("DISPLAY".into(), d);
         }
 
         env.into_iter().collect()
