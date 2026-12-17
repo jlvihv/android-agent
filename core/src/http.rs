@@ -46,7 +46,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/pairing", get(pairing_info))
         .route("/api/alpine", get(alpine_status))
         .route("/api/alpine/upgrade", post(alpine_upgrade))
-        .route("/api/browser", post(browser_action))
+        .route("/api/browser", get(browser_help).post(browser_action))
+        .route("/api/browser/help", get(browser_help))
         .route("/api/browser/ws", get(browser_ws_upgrade))
         .route("/api/browser/status", get(browser_status))
         .route("/api/weather", post(weather_run))
@@ -1358,6 +1359,140 @@ async fn browser_action(
         Err(e) => format!("错误：{e:#}"),
     };
     plain(text)
+}
+
+/// `GET /api/browser` / `GET /api/browser/help` → 自描述帮助文档。
+///
+/// 让外部 Agent 或开发者访问一次即可知道如何调用 `POST /api/browser`，无需单独维护 Skill。
+/// 默认返回适合模型直接阅读的 `text/plain`；传 `?format=json` 或 `Accept: application/json` 返回结构化 JSON。
+async fn browser_help(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let want_json = q
+        .get("format")
+        .is_some_and(|v| v.eq_ignore_ascii_case("json"))
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("application/json") && !v.contains("text/plain"));
+
+    #[cfg(not(target_os = "android"))]
+    let (status, ext_dir) = (
+        st.browser_hub.status(),
+        crate::desktop::browser_extension_dir()
+            .display()
+            .to_string(),
+    );
+    #[cfg(target_os = "android")]
+    let (status, ext_dir) = (
+        json!({ "connected": st.browser().is_some(), "backend": "webview" }),
+        String::new(),
+    );
+
+    let actions = browser_actions_schema();
+    if want_json {
+        return Json(json!({
+            "endpoint": "POST /api/browser",
+            "status_endpoint": "GET /api/browser/status",
+            "help_endpoint": "GET /api/browser",
+            "response_format": "text/plain (errors start with '错误：')",
+            "auth": "loopback (127.0.0.1) exempt by default; pass header 'x-agent-token' if AGENT_TOKEN is set",
+            "session": {
+                "body_field": "session",
+                "header": "X-Browser-Session",
+                "description": "Each session owns an isolated background tab so multiple Agents can run concurrently without overwriting each other or the user's active tab."
+            },
+            "human_pacing": {
+                "enabled_by_default": true,
+                "opt_out_field": "fast",
+                "auto_exempt": ["localhost", "127.0.0.1", "file://"]
+            },
+            "extension_dir": ext_dir,
+            "status": status,
+            "actions": actions,
+        }))
+        .into_response();
+    }
+
+    plain(render_browser_help_text(&status, &ext_dir, &actions))
+}
+
+fn browser_actions_schema() -> Vec<Value> {
+    vec![
+        json!({ "action": "navigate", "params": { "url": "string (required)" }, "desc": "在当前 session 专属后台标签打开网页（不覆盖用户正在看的页面）" }),
+        json!({ "action": "get_backbone", "params": {}, "desc": "扫描页面可交互元素并返回 @e1/@e2 引用（支持 Shadow DOM 与同源 iframe）" }),
+        json!({ "action": "click", "params": { "selector": "@eN | CSS (or x, y)" }, "desc": "点击元素或坐标" }),
+        json!({ "action": "hover", "params": { "selector": "@eN | CSS" }, "desc": "悬停元素（展开下拉菜单/提示）" }),
+        json!({ "action": "type", "params": { "selector": "@eN | CSS", "text": "string", "submit": "bool?" }, "desc": "向输入框输入文本（短文本自动逐字拟人输入）" }),
+        json!({ "action": "select", "params": { "selector": "@eN | CSS", "value": "string" }, "desc": "选择 <select> 下拉项（匹配 value 或可见文本）" }),
+        json!({ "action": "press", "params": { "key": "Enter|Tab|Escape|...", "selector": "@eN | CSS?" }, "desc": "按下键盘按键" }),
+        json!({ "action": "get_text", "params": { "selector": "CSS?" }, "desc": "读取整页或指定元素的纯文本" }),
+        json!({ "action": "get_readable", "params": {}, "desc": "提取文章/文档页的主体正文（去导航和广告噪声）" }),
+        json!({ "action": "scroll", "params": { "direction": "down|up|top|bottom", "amount": "px?", "selector": "CSS?" }, "desc": "滚动页面或指定容器" }),
+        json!({ "action": "screenshot", "params": {}, "desc": "截取当前视口并返回本地图片路径" }),
+        json!({ "action": "wait_text", "params": { "text": "string", "timeout": "1..30s?" }, "desc": "等待页面出现指定文本" }),
+        json!({ "action": "wait_selector", "params": { "selector": "CSS", "state": "visible|hidden?", "timeout": "1..30s?" }, "desc": "等待选择器可见或消失" }),
+        json!({ "action": "wait_for_dom_stable", "params": { "timeout": "1..30s?" }, "desc": "等待动态页面 DOM 稳定" }),
+        json!({ "action": "find_elements", "params": { "selector": "CSS" }, "desc": "列出匹配元素的数量、可见性与中心坐标" }),
+        json!({ "action": "back", "params": {}, "desc": "后退一页" }),
+        json!({ "action": "forward", "params": {}, "desc": "前进一页" }),
+        json!({ "action": "reload", "params": {}, "desc": "刷新当前页" }),
+        json!({ "action": "js", "params": { "script": "string" }, "desc": "在页面主世界执行 JS（支持 await）并返回结果" }),
+        json!({ "action": "new_tab", "params": { "url": "string?" }, "desc": "为当前 session 新开一只后台标签" }),
+        json!({ "action": "list_tabs", "params": {}, "desc": "列出所有标签页与真实 tabId（标注当前 session 所属标签）" }),
+        json!({ "action": "switch_tab", "params": { "tab": "tabId" }, "desc": "将当前 session 绑定到指定 tabId" }),
+        json!({ "action": "close_tab", "params": { "tab": "tabId?" }, "desc": "关闭指定标签或当前 session 的专属标签（任务结束后建议调用）" }),
+    ]
+}
+
+fn render_browser_help_text(status: &Value, ext_dir: &str, actions: &[Value]) -> String {
+    let connected = status.get("connected").and_then(Value::as_bool).unwrap_or(false);
+    let ver = status.get("version").and_then(Value::as_str).unwrap_or("");
+    let mut out = String::new();
+    let _ = writeln!(out, "# Android Agent Browser API");
+    let _ = writeln!(out);
+    if connected {
+        let _ = writeln!(out, "状态：已连接（内置 Chrome 扩展 v{ver}，复用本机已登录浏览器，0 CDP）");
+    } else if !ext_dir.is_empty() {
+        let _ = writeln!(out, "状态：未连接 —— 请在 Chrome 扩展页加载已解压目录：{ext_dir}");
+    } else {
+        let _ = writeln!(out, "状态：未连接");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## 调用方式");
+    let _ = writeln!(out, "- 执行动作：POST /api/browser（Content-Type: application/json）");
+    let _ = writeln!(out, "- 返回格式：text/plain（失败时以 `错误：` 开头）");
+    let _ = writeln!(out, "- 查询状态：GET /api/browser/status（JSON）");
+    let _ = writeln!(out, "- 结构化帮助：GET /api/browser?format=json");
+    let _ = writeln!(out, "- 鉴权：本机 127.0.0.1 默认免鉴权；若服务端设置了 AGENT_TOKEN，请带请求头 `x-agent-token`");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## 通用可选参数（所有动作均支持）");
+    let _ = writeln!(out, "- `session`（字符串，推荐）：多 Agent 并发隔离标识，也可通过请求头 `X-Browser-Session` 传递；每个 session 独占一只后台标签，互不干扰。省略时归入 default。");
+    let _ = writeln!(out, "- `tab`（整数）：显式指定操作 list_tabs 返回的某个真实 tabId。");
+    let _ = writeln!(out, "- `fast`（布尔，默认 false）：关闭内置拟人延迟（鼠标轨迹/逐字输入/平滑滚动/同标签节流）；localhost 与 127.0.0.1 默认自动豁免。");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## 推荐操作流");
+    let _ = writeln!(out, "1. 打开网页：{}", r#"{"action":"navigate","session":"my-agent","url":"<url>"}"#);
+    let _ = writeln!(out, "2. 扫描元素：{}", r#"{"action":"get_backbone","session":"my-agent"}"#);
+    let _ = writeln!(out, "3. 交互操作：{}", r#"{"action":"click","session":"my-agent","selector":"@e1"}"#);
+    let _ = writeln!(out, "4. 提取正文：{}", r#"{"action":"get_readable","session":"my-agent"}"#);
+    let _ = writeln!(out, "5. 结束清理：{}", r#"{"action":"close_tab","session":"my-agent"}"#);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## 支持的动作（{} 个）", actions.len());
+    for a in actions {
+        let name = a.get("action").and_then(Value::as_str).unwrap_or("");
+        let desc = a.get("desc").and_then(Value::as_str).unwrap_or("");
+        let params = a.get("params").cloned().unwrap_or(Value::Null);
+        let p_str = if params.as_object().is_some_and(|m| m.is_empty()) {
+            String::new()
+        } else {
+            format!(" {}", params)
+        };
+        let _ = writeln!(out, "- `{name}`{p_str} — {desc}");
+    }
+    out
 }
 
 /// 浏览器回包 → 纯文本。
