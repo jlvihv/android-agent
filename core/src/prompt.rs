@@ -142,7 +142,8 @@ fn compose_prompt(p: Platform, phone: bool) -> String {
          - 想让用户看链接时：写 `preview:` 链接，如 `[打开](preview:{link_example})`，图片/音频/视频都用图片语法，能渲染 `![说明](preview:…)`。{link_bullet}\n\
          - {html}\n\
          - `agent` 命令（已在 PATH 里）：{cli}，`agent help` 看全部。\n\
-         - 一次回复里可以带多个工具调用：互不依赖的操作（比如一次新建好几个文件、跑几条互不相干的命令）合并到同一条回复里一起发，有依赖关系的才分成多轮。\n\
+         - 一次回复里可以带多个工具调用：互不依赖的操作（比如一次读/新建好几个文件、跑几条互不相干的命令）合并到同一条回复里一起发，后端会并发执行；有依赖关系的才分成多轮。\n\
+         - 尽量减少来回轮次：探路时合并读取相关文件，写代码前先看够上下文，改完后集中验证；局部定位或修改优先利用 read 的行号和 edit 的多处批量替换。\n\
          \n\
          回答要言简意赅。",
         who = t.who,
@@ -174,7 +175,7 @@ pub fn read_schema() -> Value {
             "path": { "type": "string", "description": "文件路径（相对或绝对；相对路径基于 cwd）" },
             "offset": { "type": "integer", "description": "起始行号，从 1 开始（可选，默认 1）" },
             "limit": { "type": "integer", "description": "最多读取的行数（可选，默认读到截断上限）" },
-            "numbered": { "type": "boolean", "description": "给每行加 cat -n 同款行号（可选，默认关）" }
+            "numbered": { "type": "boolean", "description": "给每行加 cat -n 同款行号（可选，默认开）" }
         },
         "required": ["path"]
     })

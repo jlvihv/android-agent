@@ -1931,6 +1931,33 @@ async fn turn_once(
         send(&turn.stream, sse::finish()).await;
         return Err(e);
     }
+    // 新会话首轮冻结注入一次环境上下文（当前目录、日期、项目 AGENTS.md/CLAUDE.md）：
+    // 磁盘扫描在写锁外做，避免阻塞其他会话；一旦写入历史就冻结，不影响后续轮次的缓存前缀。
+    let initial_context = {
+        let need_ctx = {
+            let store = core.state.chat.read().await;
+            store.get(sid).and_then(|s| {
+                let has_user = s
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, ChatMessage::User { .. }));
+                (!has_user).then(|| s.workdir.clone())
+            })
+        };
+        if let Some(workdir) = need_ctx {
+            let sb = core.state.linux();
+            let sid_owned = sid.to_string();
+            tokio::task::spawn_blocking(move || {
+                build_session_context(sb.as_deref(), &sid_owned, workdir.as_deref())
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        }
+    };
+
     let (title, base_view_index) = {
         let mut store = core.state.chat.write().await;
         let Some(sess) = store.get_mut(sid) else {
@@ -1947,9 +1974,18 @@ async fn turn_once(
         }
         // 上一回合被打断（进程被杀）留下的半截工具调用，先补上结果
         close_dangling_tail(sess);
-        // 历史里只追加两类东西：待补的系统提示词（见 `ensure_system_prompt`）
-        // 和这条用户消息。不插任何“每轮重发”的上下文块。
+        // 历史里只追加：待补的系统提示词（见 `ensure_system_prompt`）、首轮冻结的
+        // 会话上下文（如有），以及这条用户消息。不插任何“每轮重发”的上下文块。
         ensure_system_prompt(sess, &system_prompt);
+        if let Some(ctx) = initial_context {
+            let has_user = sess
+                .messages
+                .iter()
+                .any(|m| matches!(m, ChatMessage::User { .. }));
+            if !has_user {
+                sess.messages.push(ChatMessage::System(ctx));
+            }
+        }
         // 标题用这一批的第一条（这个会话的第一条用户消息才真正生效）
         if let Some((text, _)) = msgs.first() {
             sess.maybe_title(text);
@@ -2179,45 +2215,127 @@ async fn drive(
             return Ok(());
         }
 
-        for (n, call) in calls.iter().enumerate() {
-            // 用户按了停止：这一批剩下的工具不再执行
+        if can_run_parallel(&calls) {
             if turn.abort_requested() {
-                return stop_with_pending(core, sid, tx, &calls[n..]).await;
+                return stop_with_pending(core, sid, tx, &calls).await;
             }
-            // 工具一律直接执行，没有审批环节。不存在的工具由 execute_tool
-            // 返回错误，模型看到「未知工具 X」自己会改。
-            //
-            // 跑着的时候按停止要立刻生效：丢掉这个 future，bash 的子进程随之
-            // 被杀（`kill_on_drop`）。不这样的话，一条 `timeout: 3600` 的命令
-            // 按了停止也要等它自己跑完。
-            //
-            // 通知栏：轮到哪个工具了。放在这儿（参数已经完整）而不是只靠
-            // `stream_one` 里名字刚出现的那一下 —— 那一下只能看到半截参数。
-            status.tool(&call.name, &call.arguments);
-            let outcome = tokio::select! {
-                o = execute_tool(core, &call.name, &call.arguments, Some((tx, &call.id)), sid) => o,
-                _ = turn.aborted() => {
+            status.tool(&calls[0].name, &calls[0].arguments);
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, call) in calls.iter().cloned().enumerate() {
+                let core_c = core.clone();
+                let tx_c = tx.clone();
+                let sid_c = sid.to_string();
+                set.spawn(async move {
+                    let outcome = execute_tool(
+                        &core_c,
+                        &call.name,
+                        &call.arguments,
+                        Some((&tx_c, &call.id)),
+                        &sid_c,
+                    )
+                    .await;
+                    (idx, outcome)
+                });
+            }
+
+            let mut outcomes: Vec<Option<ToolOutcome>> = (0..calls.len()).map(|_| None).collect();
+            let mut aborted_mid = false;
+            while !set.is_empty() {
+                tokio::select! {
+                    joined = set.join_next() => {
+                        if let Some(Ok((idx, outcome))) = joined {
+                            send(
+                                tx,
+                                tool_output_event(&calls[idx].id, &outcome.text, &outcome.images),
+                            )
+                            .await;
+                            outcomes[idx] = Some(outcome);
+                        }
+                    }
+                    _ = turn.aborted() => {
+                        aborted_mid = true;
+                        set.abort_all();
+                        break;
+                    }
+                }
+            }
+
+            // 按原始 calls 顺序写回历史，保证与 assistant.tool_calls 严格对齐。
+            let stopped = ToolOutcome::error("用户已停止，这个工具没有执行完");
+            let stopped_text: std::sync::Arc<str> = stopped.text.as_str().into();
+            for (idx, call) in calls.iter().enumerate() {
+                if let Some(outcome) = outcomes[idx].take() {
+                    append(
+                        core,
+                        sid,
+                        ChatMessage::Tool {
+                            tool_call_id: call.id.clone(),
+                            content: outcome.text.into(),
+                            images: outcome.images,
+                        },
+                    )
+                    .await;
+                } else {
+                    send(tx, tool_output_event(&call.id, &stopped.text, &[])).await;
+                    append(
+                        core,
+                        sid,
+                        ChatMessage::Tool {
+                            tool_call_id: call.id.clone(),
+                            content: stopped_text.clone(),
+                            images: Vec::new(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            if aborted_mid {
+                send(tx, sse::abort("已停止")).await;
+                send(tx, sse::finish()).await;
+                return Ok(());
+            }
+            status.tool_done();
+        } else {
+            for (n, call) in calls.iter().enumerate() {
+                // 用户按了停止：这一批剩下的工具不再执行
+                if turn.abort_requested() {
                     return stop_with_pending(core, sid, tx, &calls[n..]).await;
                 }
-            };
-            send(
-                tx,
-                tool_output_event(&call.id, &outcome.text, &outcome.images),
-            )
-            .await;
-            append(
-                core,
-                sid,
-                ChatMessage::Tool {
-                    tool_call_id: call.id.clone(),
-                    content: outcome.text.into(),
-                    images: outcome.images,
-                },
-            )
-            .await;
-            // 这个工具完事了，但回合还没完（下一轮请求在预填充）。通知栏不能
-            // 继续显示「正在跑 apk add」—— 改成「在想」。
-            status.tool_done();
+                // 工具一律直接执行，没有审批环节。不存在的工具由 execute_tool
+                // 返回错误，模型看到「未知工具 X」自己会改。
+                //
+                // 跑着的时候按停止要立刻生效：丢掉这个 future，bash 的子进程随之
+                // 被杀（`kill_on_drop`）。不这样的话，一条 `timeout: 3600` 的命令
+                // 按了停止也要等它自己跑完。
+                //
+                // 通知栏：轮到哪个工具了。放在这儿（参数已经完整）而不是只靠
+                // `stream_one` 里名字刚出现的那一下 —— 那一下只能看到半截参数。
+                status.tool(&call.name, &call.arguments);
+                let outcome = tokio::select! {
+                    o = execute_tool(core, &call.name, &call.arguments, Some((tx, &call.id)), sid) => o,
+                    _ = turn.aborted() => {
+                        return stop_with_pending(core, sid, tx, &calls[n..]).await;
+                    }
+                };
+                send(
+                    tx,
+                    tool_output_event(&call.id, &outcome.text, &outcome.images),
+                )
+                .await;
+                append(
+                    core,
+                    sid,
+                    ChatMessage::Tool {
+                        tool_call_id: call.id.clone(),
+                        content: outcome.text.into(),
+                        images: outcome.images,
+                    },
+                )
+                .await;
+                // 这个工具完事了，但回合还没完（下一轮请求在预填充）。通知栏不能
+                // 继续显示「正在跑 apk add」—— 改成「在想」。
+                status.tool_done();
+            }
         }
         // 工具结果回灌，继续下一轮
     }
@@ -2384,6 +2502,8 @@ pub fn build_responses_request(
         reasoning: effort.map(|e| Reasoning {
             effort: e.to_string(),
         }),
+        prompt_cache_key: (!sess.provider_session.is_empty())
+            .then(|| sess.provider_session.clone()),
     })
 }
 
@@ -3291,12 +3411,133 @@ fn parse_limit(args: &Value) -> anyhow::Result<Option<usize>> {
     }
 }
 
-/// `read` 的 numbered：可选布尔开关，默认关。不是布尔（模型给了字符串之类）
-/// 就当没给 —— 一个可选开关写错不该让整次 read 失败。
+/// `read` 的 numbered：可选布尔开关，默认开（带行号便于模型直接定位与 edit）。
+/// 不是布尔（模型给了字符串之类）就回退默认值。
 fn parse_numbered(args: &Value) -> bool {
     args.get("numbered")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(true)
+}
+
+/// 同一步的多个工具调用能否并发执行：
+/// - 单个调用直接走串行分支；
+/// - 多个调用若存在对同一文件路径的重复 `write`/`edit`，退回串行避免写竞争；
+/// - 其余情况（多个 `read`、不同文件的 `write`/`edit`、互不依赖的 `bash`）并发执行。
+fn can_run_parallel(calls: &[RecordedToolCall]) -> bool {
+    if calls.len() <= 1 {
+        return false;
+    }
+    let mut touched = std::collections::HashSet::new();
+    for call in calls {
+        if matches!(call.name.as_str(), "write" | "edit") {
+            let path = serde_json::from_str::<Value>(&call.arguments)
+                .ok()
+                .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            if !path.is_empty() && !touched.insert(path) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 新会话首轮冻结注入的环境快照：当前目录、本地日期、以及项目说明文件（AGENTS.md / CLAUDE.md）。
+fn build_session_context(
+    sb: Option<&linux::LinuxSandbox>,
+    sid: &str,
+    workdir: Option<&str>,
+) -> Option<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if let Some(date) = local_date_line() {
+        let _ = writeln!(out, "当前日期：{date}");
+    }
+    let host_dir = if let Some(sb) = sb {
+        let wd = workdir.map(std::path::Path::new);
+        let (cwd, host) = sb.effective_cwd(Some(sid), wd);
+        let _ = writeln!(out, "当前工作目录：{cwd}");
+        host
+    } else {
+        None
+    };
+    if let Some(dir) = host_dir {
+        if let Some((path, body)) = discover_project_instructions(&dir) {
+            let _ = write!(out, "\n项目说明（{}）：\n{body}", path.display());
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// 当前本地日期（`YYYY-MM-DD（周X）`），零外部依赖。
+fn local_date_line() -> Option<String> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `secs` and `tm` are valid aligned pointers for the duration of the call.
+    let ptr = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if ptr.is_null() {
+        return None;
+    }
+    let wday = match tm.tm_wday {
+        0 => "周日",
+        1 => "周一",
+        2 => "周二",
+        3 => "周三",
+        4 => "周四",
+        5 => "周五",
+        6 => "周六",
+        _ => "",
+    };
+    Some(format!(
+        "{:04}-{:02}-{:02}（{wday}）",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday
+    ))
+}
+
+/// 从当前目录向上查找 `AGENTS.md` 或 `CLAUDE.md`（最多 4 层，遇到 `.git` 停止），
+/// 最多读取 8KB 防止超大文档撑爆首轮上下文。
+fn discover_project_instructions(start: &std::path::Path) -> Option<(std::path::PathBuf, String)> {
+    const MAX_BYTES: usize = 8 * 1024;
+    let mut cur = start.to_path_buf();
+    for _ in 0..4 {
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            let cand = cur.join(name);
+            if cand.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&cand) {
+                    let text = raw.trim();
+                    if !text.is_empty() {
+                        let body = if text.len() > MAX_BYTES {
+                            let mut end = MAX_BYTES;
+                            while !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            format!(
+                                "{}\n…（已截断，完整内容请用 read 查看 {}）",
+                                &text[..end],
+                                cand.display()
+                            )
+                        } else {
+                            text.to_string()
+                        };
+                        return Some((cand, body));
+                    }
+                }
+            }
+        }
+        if cur.join(".git").exists() {
+            break;
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -4487,5 +4728,73 @@ mod bench_search {
         // 界面视图跳过 System 消息，只露出那条 User
         let view = session_view_range_clipped(&sess, 0, sess.messages.len(), PART_PREVIEW_CHARS);
         assert_eq!(view.len(), 1);
+    }
+
+    #[test]
+    fn read_numbered_defaults_to_true() {
+        assert!(parse_numbered(&json!({})));
+        assert!(parse_numbered(&json!({"numbered": true})));
+        assert!(!parse_numbered(&json!({"numbered": false})));
+        assert!(parse_numbered(&json!({"numbered": "invalid"})));
+    }
+
+    #[test]
+    fn parallel_execution_allows_independent_calls_and_serializes_same_path_writes() {
+        let mk = |id: &str, name: &str, args: &str| RecordedToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.into(),
+        };
+
+        // 单个调用不走并发分支
+        assert!(!can_run_parallel(&[mk("1", "read", r#"{"path":"a.rs"}"#)]));
+
+        // 多个 read 并发
+        assert!(can_run_parallel(&[
+            mk("1", "read", r#"{"path":"a.rs"}"#),
+            mk("2", "read", r#"{"path":"b.rs"}"#),
+        ]));
+
+        // 不同文件的 write/edit 并发
+        assert!(can_run_parallel(&[
+            mk("1", "write", r#"{"path":"a.rs","content":"x"}"#),
+            mk("2", "edit", r#"{"path":"b.rs","edits":[]}"#),
+        ]));
+
+        // 同一文件的重复 write/edit 退回串行
+        assert!(!can_run_parallel(&[
+            mk("1", "edit", r#"{"path":"a.rs","edits":[]}"#),
+            mk("2", "edit", r#"{"path":"a.rs","edits":[]}"#),
+        ]));
+    }
+
+    #[test]
+    fn discover_project_instructions_walks_up_to_git_root() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-ctx-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let sub = root.join("src/nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# Project Rules\nUse cargo test.\n").unwrap();
+
+        let (found_path, body) = discover_project_instructions(&sub).expect("应向上找到 AGENTS.md");
+        assert_eq!(found_path, root.join("AGENTS.md"));
+        assert!(body.contains("Use cargo test."));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn responses_request_sets_prompt_cache_key_from_provider_session() {
+        let sess = ChatSession::new();
+        let req = build_responses_request(&sess, Platform::Macos, "gpt-5", true, true, None)
+            .unwrap();
+        assert_eq!(
+            req.prompt_cache_key.as_deref(),
+            Some(sess.provider_session.as_str())
+        );
     }
 }

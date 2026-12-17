@@ -2806,6 +2806,26 @@ impl LinuxSandbox {
         }
     }
 
+    /// 模型视角下的当前工作目录 + 用于扫描项目说明文件（`AGENTS.md`/`CLAUDE.md`）的宿主目录。
+    pub fn effective_cwd(
+        &self,
+        session: Option<&str>,
+        workdir: Option<&Path>,
+    ) -> (String, Option<PathBuf>) {
+        match &self.mode {
+            Mode::Native { workspace } => {
+                let dir = workdir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| native_workspace(workspace));
+                (dir.display().to_string(), Some(dir))
+            }
+            Mode::Proot(_) => (
+                self.session_cwd(session),
+                session.and_then(|sid| self.session_host_dir(sid)),
+            ),
+        }
+    }
+
     /// 是否挂了手机存储
     pub fn has_shared_storage(&self) -> bool {
         matches!(&self.mode, Mode::Proot(cfg) if cfg.shared.is_some())

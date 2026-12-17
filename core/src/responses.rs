@@ -54,6 +54,9 @@ pub struct ResponsesRequest {
     /// 思考强度。Responses 里它是嵌套对象（Chat Completions 是顶层字符串）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Reasoning>,
+    /// Prompt Cache 路由键（按会话稳定，提高 OpenAI Responses 及兼容网关的前缀缓存命中率）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
 }
 
 /// `reasoning: { effort: "…" }`。目前只用 `effort`；`summary` 之类等真需要再说。
