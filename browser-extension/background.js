@@ -467,8 +467,59 @@ async function listChildFrames(tabId) {
     });
     return (res || [])
       .filter((r) => r && r.frameId && r.frameId !== 0 && typeof r.result === "string" && /^https?:\/\//i.test(r.result))
-      .slice(0, 6)
+      .slice(0, 12)
       .map((r) => ({ frameId: r.frameId, url: r.result }));
+  } catch {
+    return [];
+  }
+}
+
+function normUrlNoHash(u) {
+  try {
+    const p = new URL(u);
+    p.hash = "";
+    return p.toString().replace(/\/+$/, "");
+  } catch {
+    return String(u || "").replace(/#.*$/, "").replace(/\/+$/, "");
+  }
+}
+
+function urlOrigin(u) {
+  try {
+    return new URL(u).origin;
+  } catch {
+    return "";
+  }
+}
+
+async function matchChildFrame(tabId, src, excludeFrameId = -1) {
+  const children = (await listChildFrames(tabId)).filter((f) => f.frameId !== excludeFrameId);
+  if (children.length === 0) return null;
+  if (src) {
+    const exact = children.find((f) => f.url === src);
+    if (exact) return exact;
+    const norm = normUrlNoHash(src);
+    const byNorm = children.find((f) => normUrlNoHash(f.url) === norm);
+    if (byNorm) return byNorm;
+    const orig = urlOrigin(src);
+    if (orig) {
+      const byOrig = children.find((f) => urlOrigin(f.url) === orig);
+      if (byOrig) return byOrig;
+    }
+  }
+  return children.length === 1 ? children[0] : null;
+}
+
+async function listTopIframeOffsets(tabId) {
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      func: () => Array.from(document.querySelectorAll("iframe, frame")).map((el) => {
+        const r = el.getBoundingClientRect();
+        return { src: el.src || el.getAttribute("src") || "", left: r.left, top: r.top };
+      }),
+    });
+    return Array.isArray(res?.[0]?.result) ? res[0].result : [];
   } catch {
     return [];
   }
@@ -886,12 +937,47 @@ async function dispatchAction(action, params) {
               if (Array.isArray(res.data.elements)) {
                 res.data.elements.push(...rewritten);
               }
-              if (typeof sub.data.text === "string" && sub.data.text.trim()) {
-                const subText = sub.data.text.replace(/@e(\d+)/gi, `${prefix}e$1`);
-                res.data.text = `${res.data.text || ""}\n\n[iframe #${f.frameId} ${f.url}]\n${subText}`;
+              res.data.count = (Number(res.data.count) || 0) + rewritten.length;
+              // content.js 返回的是 formatted 字段（pilot.rs 读的也是 formatted）
+              const rawFmt = typeof sub.data.formatted === "string" ? sub.data.formatted.trim() : "";
+              if (rawFmt) {
+                const subFmt = rawFmt.replace(/@e(\d+)/gi, `${prefix}e$1`);
+                res.data.formatted = `${res.data.formatted || ""}\n\n[iframe #${f.frameId} ${f.url}]\n${subFmt}`;
               }
             }
           }
+        }
+        if (res?.ok) addLog("info", action, `${stag}[${tab.id}] OK`);
+        return res || { ok: false, error: `页面未响应动作：${action}` };
+      }
+
+      if (action === "find_elements") {
+        const res = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, 0);
+        if (res?.ok && res.data) {
+          const limit = Math.max(1, Math.min(50, Number(params.limit) || 20));
+          const items = Array.isArray(res.data.items) ? [...res.data.items] : [];
+          let total = Number(res.data.count) || items.length;
+          const children = await listChildFrames(tab.id);
+          const offsets = children.length > 0 ? await listTopIframeOffsets(tab.id) : [];
+          for (const f of children) {
+            const sub = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, f.frameId).catch(() => null);
+            if (sub?.ok && sub.data && Array.isArray(sub.data.items) && sub.data.items.length > 0) {
+              total += Number(sub.data.count) || sub.data.items.length;
+              const off = offsets.find((o) => o.src === f.url || (o.src && normUrlNoHash(o.src) === normUrlNoHash(f.url))) || { left: 0, top: 0 };
+              for (const it of sub.data.items) {
+                if (items.length >= limit) break;
+                items.push({
+                  ...it,
+                  i: items.length,
+                  x: Math.round((Number(it.x) || 0) + (Number(off.left) || 0)),
+                  y: Math.round((Number(it.y) || 0) + (Number(off.top) || 0)),
+                  frameId: f.frameId,
+                });
+              }
+            }
+          }
+          res.data.count = total;
+          res.data.items = items;
         }
         if (res?.ok) addLog("info", action, `${stag}[${tab.id}] OK`);
         return res || { ok: false, error: `页面未响应动作：${action}` };
@@ -907,6 +993,35 @@ async function dispatchAction(action, params) {
             if (subTxt) {
               res.data.text = `${res.data.text || ""}\n\n[iframe #${f.frameId}]\n${subTxt}`;
             }
+          }
+        }
+        if (res?.ok) addLog("info", action, `${stag}[${tab.id}] OK`);
+        return res || { ok: false, error: `页面未响应动作：${action}` };
+      }
+
+      // 坐标 click / drag 命中跨域 iframe 时，沿嵌套层级逐层转发到对应子 frame（最多 3 层）
+      if (action === "click" || action === "drag") {
+        const { frameId: initialFrame, innerTarget } = parseFrameTarget(params.target);
+        let curFrame = initialFrame;
+        let curParams = initialFrame !== 0 ? { ...params, target: innerTarget } : { ...params };
+        let res = null;
+        for (let depth = 0; depth < 3; depth++) {
+          res = await sendToContentScript(tab.id, {
+            type: "AAB_DOM_COMMAND",
+            action,
+            params: curParams,
+          }, curFrame);
+          if (!res?.crossOriginIframe) break;
+          const info = res.crossOriginIframe;
+          const child = await matchChildFrame(tab.id, info.src, curFrame);
+          if (!child) {
+            return { ok: false, error: `坐标命中跨域 iframe（${info.src || "未知地址"}），未能匹配到对应子页面` };
+          }
+          curFrame = child.frameId;
+          if (action === "click") {
+            curParams = { ...curParams, target: undefined, x: info.innerX, y: info.innerY };
+          } else {
+            curParams = { ...curParams, x1: info.innerX1, y1: info.innerY1, x2: info.innerX2, y2: info.innerY2 };
           }
         }
         if (res?.ok) addLog("info", action, `${stag}[${tab.id}] OK`);

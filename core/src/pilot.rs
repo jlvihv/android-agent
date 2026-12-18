@@ -41,6 +41,7 @@ pub const ACTIONS: &[&str] = &[
     "navigate",
     "get_backbone",
     "click",
+    "drag",
     "hover",
     "type",
     "select",
@@ -573,6 +574,7 @@ impl PilotBrowser {
             "navigate" => self.act_navigate(a, target),
             "get_backbone" => self.act_backbone(target),
             "click" => self.act_click(a, target),
+            "drag" => self.act_drag(a, target),
             "hover" => self.act_hover(a, target),
             "type" => self.act_type(a, target),
             "select" => self.act_select(a, target),
@@ -1104,34 +1106,56 @@ impl PilotBrowser {
         Ok(out)
     }
 
+    fn act_drag(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
+        let from_coords = match (
+            a.get("x1").and_then(Value::as_f64),
+            a.get("y1").and_then(Value::as_f64),
+        ) {
+            (Some(x1), Some(y1)) => Some((x1, y1)),
+            _ => a.get("from").and_then(Value::as_str).and_then(parse_coords),
+        };
+        let to_coords = match (
+            a.get("x2").and_then(Value::as_f64),
+            a.get("y2").and_then(Value::as_f64),
+        ) {
+            (Some(x2), Some(y2)) => Some((x2, y2)),
+            _ => a.get("to").and_then(Value::as_str).and_then(parse_coords),
+        };
+        let Some((x1, y1)) = from_coords else {
+            return Err("drag 缺少有效起点坐标（如 drag 100,200 320,200 或 x1/y1）".into());
+        };
+        let Some((x2, y2)) = to_coords else {
+            return Err("drag 缺少有效终点坐标（如 drag 100,200 320,200 或 x2/y2）".into());
+        };
+        let mut params = json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2 });
+        if let Some(steps) = a.get("steps").and_then(Value::as_u64) {
+            params["steps"] = json!(steps.clamp(4, 40));
+        }
+        let data = self.call("drag", with_target(params, target), DEFAULT_TIMEOUT_MS)?;
+        let tag = str_field(&data, "tag");
+        let label = crate::text::cap(&str_field(&data, "label"), 60);
+        let text = if tag.is_empty() {
+            format!("已拖拽 ({x1}, {y1}) -> ({x2}, {y2})")
+        } else {
+            format!("已拖拽 ({x1}, {y1}) -> ({x2}, {y2}) <{tag}> {label}")
+        };
+        let mut out = json!({ "ok": true, "text": text });
+        attach_page_meta(&mut out, &data, target.tab);
+        Ok(out)
+    }
+
     fn act_find_elements(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
         if sel.is_empty() {
             return Err("缺少参数 selector".into());
         }
-        let sel_json = serde_json::to_string(sel).map_err(|e| format!("selector 编码失败: {e}"))?;
-        let code = format!(
-            "(() => {{ \
-                const all = Array.from(document.querySelectorAll({sel_json})); \
-                const items = all.slice(0, 20).map((el, i) => {{ \
-                    const r = el.getBoundingClientRect(); \
-                    const st = getComputedStyle(el); \
-                    const visible = st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0; \
-                    return {{ \
-                        i, \
-                        tag: el.tagName.toLowerCase(), \
-                        text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().replace(/\\s+/g, ' ').slice(0, 60), \
-                        x: Math.round(r.left + r.width / 2), \
-                        y: Math.round(r.top + r.height / 2), \
-                        w: Math.round(r.width), \
-                        h: Math.round(r.height), \
-                        visible \
-                    }}; \
-                }}); \
-                return {{ count: all.length, items }}; \
-            }})()"
-        );
-        let res = self.eval_main(&code, target, DEFAULT_TIMEOUT_MS)?;
+        // 走 content.js 原生 querySelectorAll（不走 eval / new Function，彻底绕开 CSP unsafe-eval），
+        // 并由 background.js 自动汇总跨域 iframe 内的匹配元素与顶层视口坐标。
+        let res = self.call(
+            "find_elements",
+            with_target(json!({ "selector": sel, "limit": 20 }), target),
+            DEFAULT_TIMEOUT_MS,
+        )?;
         let count = res.get("count").and_then(Value::as_i64).unwrap_or(0);
         let items = res
             .get("items")
@@ -1140,9 +1164,14 @@ impl PilotBrowser {
             .unwrap_or_default();
         let mut text = format!("匹配到 {count} 个（列前 {} 个）：", items.len());
         for it in &items {
+            let frame_tag = it
+                .get("frameId")
+                .and_then(Value::as_i64)
+                .map(|fid| format!(" [iframe #{fid}]")) 
+                .unwrap_or_default();
             let _ = write!(
                 text,
-                "\n  [{}] <{}> {}  {}x{} @ {},{} {}",
+                "\n  [{}] <{}> {}  {}x{} @ {},{} {}{}",
                 it.get("i").and_then(Value::as_i64).unwrap_or(0),
                 str_field(it, "tag"),
                 crate::text::cap(&str_field(it, "text"), 60),
@@ -1155,6 +1184,7 @@ impl PilotBrowser {
                 } else {
                     "不可见"
                 },
+                frame_tag,
             );
         }
         let mut out = json!({ "ok": true, "text": text });

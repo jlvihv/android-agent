@@ -430,7 +430,8 @@ act() { say "$(post '/api/command?format=text' "{\"cmd\":$1}")"; }
 const BROWSER_ACTIONS: &[&str] = &[
     "navigate <url>",
     "get_backbone",
-    "click <@eN|选择器>",
+    "click <@eN|选择器|x,y>",
+    "drag <x1,y1> <x2,y2>",
     "hover <@eN|选择器>",
     "type <@eN|选择器> <文本>",
     "select <@eN|选择器> <值>",
@@ -489,8 +490,9 @@ const BROWSER_BODY: &str = r#"    shift || true
       cat >&2 <<'EOT'
 用法：agent browser [--tab <tabId>] <动作> [参数…]
   navigate <url>                   在专属工作标签打开网页（不覆盖用户当前页）
-  get_backbone [深度]              扫描可交互元素并返回 @e1/@e2 引用（含 Shadow DOM / 同源 iframe）
-  click <@eN|选择器>               点击（也可以用 JSON 给 x/y）
+  get_backbone [深度]              扫描可交互元素并返回 @e1/@e2（跨域 iframe 为 @f<id>e<N>）
+  click <@eN|选择器|x,y>           点击（坐标与 @f<id>e<N> 均可穿透跨域 iframe）
+  drag <x1,y1> <x2,y2>             按住拖拽（可穿透跨域 iframe；反爬滑块仍建议人工）
   hover <@eN|选择器>               悬停展开菜单
   type <@eN|选择器> <文本>         往输入框里填
   select <@eN|选择器> <值>         下拉框选择（匹配 value 或文本）
@@ -527,7 +529,7 @@ EOT
     max=1
     case "$act_" in
       get_readable|back|forward|reload|list_tabs) max=0 ;;
-      type|select|scroll|wait_text|wait_selector) max=2 ;;
+      drag|type|select|scroll|wait_text|wait_selector) max=2 ;;
     esac
     [ $# -le "$max" ] || { echo "agent browser ${act_}：最多 $max 个参数，给了 $# 个" >&2; usage; exit 2; }
 
@@ -540,6 +542,9 @@ EOT
       click)
         [ -n "${1:-}" ] || { usage; exit 2; }
         body="{\"action\":\"click\",\"selector\":\"$(esc "$1")\"}" ;;
+      drag)
+        [ -n "${1:-}" ] && [ -n "${2:-}" ] || { usage; exit 2; }
+        body="{\"action\":\"drag\",\"from\":\"$(esc "$1")\",\"to\":\"$(esc "$2")\"}" ;;
       hover)
         [ -n "${1:-}" ] || { usage; exit 2; }
         body="{\"action\":\"hover\",\"selector\":\"$(esc "$1")\"}" ;;

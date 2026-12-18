@@ -509,6 +509,19 @@
       if (!hit.el) {
         throw new Error(`坐标 (${params.x}, ${params.y}) 处没有元素`);
       }
+      // 命中跨域 iframe：交还给 background.js 换算子坐标后转发到子 frame 点击
+      if (hit.el.tagName === "IFRAME" || hit.el.tagName === "FRAME") {
+        const rect = hit.el.getBoundingClientRect();
+        return {
+          ok: false,
+          crossOriginIframe: {
+            src: hit.el.src || hit.el.getAttribute("src") || "",
+            innerX: hit.x - rect.left,
+            innerY: hit.y - rect.top,
+            rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+          },
+        };
+      }
       el = hit.el;
       x = hit.x;
       y = hit.y;
@@ -563,6 +576,154 @@
       data.checked = Boolean(checkTarget.checked);
     }
     return { ok: true, data };
+  }
+
+  async function cmdDrag(params = {}) {
+    const fast = isFastMode(params);
+    const x1 = Number(params.x1);
+    const y1 = Number(params.y1);
+    const x2 = Number(params.x2);
+    const y2 = Number(params.y2);
+    if (![x1, y1, x2, y2].every(Number.isFinite)) {
+      throw new Error("drag 需要有效坐标 x1, y1, x2, y2");
+    }
+    const hit = resolveElementAtPoint(x1, y1);
+    if (!hit.el) {
+      throw new Error(`起点坐标 (${x1}, ${y1}) 处没有元素`);
+    }
+    if (hit.el.tagName === "IFRAME" || hit.el.tagName === "FRAME") {
+      const rect = hit.el.getBoundingClientRect();
+      return {
+        ok: false,
+        crossOriginIframe: {
+          src: hit.el.src || hit.el.getAttribute("src") || "",
+          innerX1: hit.x - rect.left,
+          innerY1: hit.y - rect.top,
+          innerX2: x2 - rect.left,
+          innerY2: y2 - rect.top,
+          rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+        },
+      };
+    }
+    const el = hit.el;
+    const sx = hit.x;
+    const sy = hit.y;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const ex = sx + dx;
+    const ey = sy + dy;
+    const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const baseInit = {
+      bubbles: true,
+      cancelable: true,
+      view: win,
+      pointerType: "mouse",
+      isPrimary: true,
+    };
+
+    const startInit = await movePointerHuman(el, win, sx, sy, fast);
+    el.dispatchEvent(new PointerEvent("pointerdown", { ...startInit, button: 0, buttons: 1 }));
+    el.dispatchEvent(new MouseEvent("mousedown", { ...startInit, button: 0, buttons: 1 }));
+    if (!fast) await sleep(randInt(35, 75));
+
+    const steps = Math.max(4, Math.min(40, Number(params.steps) || (fast ? 8 : 16)));
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      // ease-out 缓动轨迹，更接近真实拖动
+      const ease = 1 - Math.pow(1 - t, 2.2);
+      const jitterY = !fast && i < steps ? randBetween(-1.5, 1.5) : 0;
+      const cx = sx + (ex - sx) * ease;
+      const cy = sy + (ey - sy) * ease + jitterY;
+      const moveInit = { ...baseInit, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+      const over = doc.elementFromPoint(cx, cy) || el;
+      el.dispatchEvent(new PointerEvent("pointermove", moveInit));
+      win.dispatchEvent(new PointerEvent("pointermove", moveInit));
+      over.dispatchEvent(new MouseEvent("mousemove", moveInit));
+      win.dispatchEvent(new MouseEvent("mousemove", moveInit));
+      lastPointer.x = cx;
+      lastPointer.y = cy;
+      await sleep(fast ? 6 : randInt(12, 24));
+    }
+
+    const endInit = { ...baseInit, clientX: ex, clientY: ey, button: 0, buttons: 0 };
+    const endTarget = doc.elementFromPoint(ex, ey) || el;
+    el.dispatchEvent(new PointerEvent("pointerup", endInit));
+    win.dispatchEvent(new PointerEvent("pointerup", endInit));
+    endTarget.dispatchEvent(new MouseEvent("mouseup", endInit));
+    win.dispatchEvent(new MouseEvent("mouseup", endInit));
+
+    return {
+      ok: true,
+      data: {
+        x1: Math.round(x1),
+        y1: Math.round(y1),
+        x2: Math.round(x2),
+        y2: Math.round(y2),
+        tag: el.tagName.toLowerCase(),
+        label: getLabel(el),
+        url: location.href,
+        title: document.title || "",
+      },
+    };
+  }
+
+  function cmdFindElements(params = {}) {
+    const selector = String(params.selector || "").trim();
+    if (!selector) throw new Error("缺少 selector 参数");
+    const limit = Math.max(1, Math.min(50, Number(params.limit) || 20));
+    const matched = [];
+    const seen = new Set();
+    const visitRoot = (root, ox, oy) => {
+      let list = [];
+      try {
+        list = Array.from(root.querySelectorAll(selector));
+      } catch (err) {
+        throw new Error(`无效 CSS 选择器「${selector}」：${err?.message || err}`);
+      }
+      for (const el of list) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        matched.push({ el, ox, oy });
+      }
+      const allNodes = root.querySelectorAll("*");
+      for (const node of allNodes) {
+        if (node.shadowRoot) visitRoot(node.shadowRoot, ox, oy);
+        if (node.tagName === "IFRAME" || node.tagName === "FRAME") {
+          try {
+            const subDoc = node.contentDocument;
+            if (subDoc) {
+              const r = node.getBoundingClientRect();
+              visitRoot(subDoc, ox + r.left, oy + r.top);
+            }
+          } catch {
+            // 跨域 iframe 由 background.js 分发到子 frame 收集
+          }
+        }
+      }
+    };
+    visitRoot(document, 0, 0);
+
+    const items = matched.slice(0, limit).map(({ el, ox, oy }, i) => {
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      const visible = st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0;
+      const text = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "")
+        .trim()
+        .replace(/\s+/g, " ")
+        .slice(0, 60);
+      return {
+        i,
+        tag: el.tagName.toLowerCase(),
+        text,
+        x: Math.round(ox + r.left + r.width / 2),
+        y: Math.round(oy + r.top + r.height / 2),
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+        visible,
+      };
+    });
+    return { ok: true, data: { count: matched.length, items } };
   }
 
   async function cmdHover(params = {}) {
@@ -995,6 +1156,10 @@
           return cmdSnapshot(msg.params);
         case "click":
           return await cmdClick(msg.params);
+        case "drag":
+          return await cmdDrag(msg.params);
+        case "find_elements":
+          return cmdFindElements(msg.params);
         case "hover":
           return await cmdHover(msg.params);
         case "fill":
