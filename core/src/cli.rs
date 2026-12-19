@@ -502,21 +502,22 @@ const BROWSER_BODY: &str = r#"    shift || true
   screenshot                       截取当前页面并返回图片文件路径
   press <键名>                     按键：Enter（会提交表单）/Tab/Escape/方向键…
   find_elements <选择器>           列出匹配到的元素（个数 + 坐标，坐标可直接给 click）
-  new_tab [url]                    在后台开一只专属新标签（不给 url 就是空白页）
-  list_tabs                        列出标签及真实 tabId
-  switch_tab <tabId>               将工作标签切到指定 tabId（从 list_tabs 获取）
-  close_tab [tabId]                关掉指定或当前工作标签
+  new_tab [url]                    在后台开一只本会话专属新标签（不给 url 就是空白页）
+  list_tabs                        仅列出当前会话自己的标签页及 tabId
+  switch_tab <tabId>               在本会话自己的标签页之间切换（tabId 来自 list_tabs）
+  close_tab [tabId]                关掉本会话的指定或当前工作标签
   back                             后退
   forward                          前进
   reload                           刷新
   wait_text <文本> [秒]            等待页面出现指定文本（默认 10 秒）
   wait_selector <选择器> [秒]      等待元素可见（默认 10 秒）
   wait_for_dom_stable [秒]         等动态内容安定（默认 10）
-  js '<代码>'                      在页面里跑一段 JS（可以 await）
+  js '<代码>' [秒]                 在页面里跑一段 JS（可以 await，默认 25 秒，最大 60 秒）
+  upload [<@eN|选择器>] <文件…>    上传一个或多个文件到指定控件（按顺序）
 
 一条命令里可以连做多步（省轮次）：
   agent browser navigate <url> && agent browser get_backbone && agent browser click @e1
---tab <tabId> 放在动作前：在 list_tabs 返回的真实 tabId 上操作（默认操作 Agent 专属工作标签）。
+--tab <tabId> 放在动作前：在本会话指定标签上操作（框架已按会话严格隔离，多 Agent 并发互不干扰）。
 参数给不全 / 给多了都会报错，不会静默忽略。
 EOT
     }
@@ -615,6 +616,12 @@ EOT
           echo "agent browser：--tab 只用在页面上的动作前（${act_} 自己就管标签）" >&2; exit 2 ;;
       esac
       body="{\"tab\":${tab_},${body#\{}"
+    fi
+    if [ -n "${AGENT_SESSION_ID:-}" ]; then
+      case "$body" in
+        '{}'|*'"session"'*) ;;
+        *) body="{\"session\":\"$(esc "$AGENT_SESSION_ID")\",${body#\{}" ;;
+      esac
     fi
     say "$(post /api/browser "$body")""#;
 
@@ -914,10 +921,14 @@ mod tests {
             std::env::var("PATH").unwrap_or_default()
         );
 
-        let cases: [(&[&str], serde_json::Value); 3] = [
+        let cases: [(&[&str], serde_json::Value); 4] = [
             (
                 &["schedule", "list"],
                 serde_json::json!({"argv": ["list"], "session": "sess-1"}),
+            ),
+            (
+                &["browser", "list_tabs"],
+                serde_json::json!({"session": "sess-1", "action": "list_tabs"}),
             ),
             (
                 &["mcp", "list"],

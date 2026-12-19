@@ -1493,9 +1493,9 @@ fn browser_actions_schema() -> Vec<Value> {
         json!({ "action": "reload", "params": {}, "desc": "刷新当前页" }),
         json!({ "action": "js", "params": { "script": "string" }, "desc": "在页面主世界执行 JS（支持 await）并返回结果" }),
         json!({ "action": "new_tab", "params": { "url": "string?" }, "desc": "为当前 session 新开一只后台标签" }),
-        json!({ "action": "list_tabs", "params": {}, "desc": "列出所有标签页与真实 tabId（标注当前 session 所属标签）" }),
-        json!({ "action": "switch_tab", "params": { "tab": "tabId" }, "desc": "将当前 session 绑定到指定 tabId" }),
-        json!({ "action": "close_tab", "params": { "tab": "tabId?" }, "desc": "关闭指定标签或当前 session 的专属标签（任务结束后建议调用）" }),
+        json!({ "action": "list_tabs", "params": {}, "desc": "仅列出当前 session 自己创建的标签页与 tabId（不暴露用户或其他 Agent 的标签）" }),
+        json!({ "action": "switch_tab", "params": { "tab": "tabId" }, "desc": "在当前 session 自己的标签页之间切换工作标签" }),
+        json!({ "action": "close_tab", "params": { "tab": "tabId?" }, "desc": "关闭当前 session 的指定或当前工作标签（任务结束后建议调用）" }),
     ]
 }
 
@@ -1525,8 +1525,8 @@ fn render_browser_help_text(status: &Value, ext_dir: &str, actions: &[Value]) ->
     let _ = writeln!(out, "- 鉴权：本机 127.0.0.1 默认免鉴权；若服务端设置了 AGENT_TOKEN，请带请求头 `x-agent-token`");
     let _ = writeln!(out);
     let _ = writeln!(out, "## 通用可选参数（所有动作均支持）");
-    let _ = writeln!(out, "- `session`（字符串，推荐）：多 Agent 并发隔离标识，也可通过请求头 `X-Browser-Session` 传递；每个 session 独占一只后台标签，互不干扰。省略时归入 default。");
-    let _ = writeln!(out, "- `tab`（整数）：显式指定操作 list_tabs 返回的某个真实 tabId。");
+    let _ = writeln!(out, "- `session`（字符串，推荐）：多 Agent 并发严格隔离标识，也可通过请求头 `X-Browser-Session` 传递；每个 session 仅可见且仅可操作自己创建的标签页，互不干扰、绝不碰用户或其他 Agent 的标签。");
+    let _ = writeln!(out, "- `tab`（整数）：显式指定操作本 session 在 list_tabs 中返回的某个 tabId。");
     let _ = writeln!(out, "- `fast`（布尔，默认 false）：关闭内置拟人延迟（鼠标轨迹/逐字输入/平滑滚动/同标签节流）；localhost 与 127.0.0.1 默认自动豁免。");
     let _ = writeln!(out);
     let _ = writeln!(out, "## 推荐操作流");

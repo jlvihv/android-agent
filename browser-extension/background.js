@@ -9,7 +9,7 @@
  * 也避免多个外部 Agent 并发操作时互相抢标签。
  */
 
-const EXT_VERSION = "1.4.0";
+const EXT_VERSION = chrome.runtime.getManifest?.()?.version || "1.8.0";
 const DEFAULT_WS_URL = "ws" + "://127.0.0.1:8787/api/browser/ws";
 const DEFAULT_SESSION = "default";
 const KEEPALIVE_ALARM = "aab_keepalive";
@@ -58,6 +58,7 @@ async function loadConfig() {
   } catch {
     // 直接加载源码目录时可能没有 build_info.json，忽略即可
   }
+  await restoreTabRegistry();
 }
 
 async function handleAutoReload(expectedHash) {
@@ -254,21 +255,125 @@ function sessionTag(session) {
   return session === DEFAULT_SESSION ? "" : `[s:${session}] `;
 }
 
+const TAB_REGISTRY_KEY = "aab_tab_registry";
+const windowCaptureLocks = new Map();
+
+function tabStorageArea() {
+  return chrome.storage?.session || chrome.storage?.local;
+}
+
+function persistTabRegistry() {
+  const area = tabStorageArea();
+  if (!area) return;
+  const payload = {
+    sessionTabs: Object.fromEntries(sessionTabs),
+    ownedTabs: Object.fromEntries(ownedTabs),
+  };
+  area.set({ [TAB_REGISTRY_KEY]: payload }).catch(() => {});
+}
+
+async function restoreTabRegistry() {
+  const area = tabStorageArea();
+  if (!area) return;
+  try {
+    const saved = await area.get([TAB_REGISTRY_KEY]);
+    const reg = saved?.[TAB_REGISTRY_KEY];
+    if (!reg || typeof reg !== "object") return;
+    const allTabs = await chrome.tabs.query({});
+    const alive = new Set(allTabs.map((t) => t.id));
+    if (reg.ownedTabs && typeof reg.ownedTabs === "object") {
+      for (const [rawId, rec] of Object.entries(reg.ownedTabs)) {
+        const tid = Number(rawId);
+        if (Number.isFinite(tid) && alive.has(tid) && rec && typeof rec.session === "string") {
+          ownedTabs.set(tid, {
+            session: normalizeSession(rec.session),
+            lastUsedAt: Number(rec.lastUsedAt) || Date.now(),
+          });
+        }
+      }
+    }
+    if (reg.sessionTabs && typeof reg.sessionTabs === "object") {
+      for (const [sid, rawId] of Object.entries(reg.sessionTabs)) {
+        const tid = Number(rawId);
+        const normSid = normalizeSession(sid);
+        if (Number.isFinite(tid) && alive.has(tid) && ownedTabs.get(tid)?.session === normSid) {
+          sessionTabs.set(normSid, tid);
+        }
+      }
+    }
+    persistTabRegistry();
+  } catch {
+    // ignore restore errors
+  }
+}
+
+async function withWindowCaptureLock(windowId, fn) {
+  const key = Number.isFinite(windowId) ? windowId : -1;
+  const prev = windowCaptureLocks.get(key) || Promise.resolve();
+  let release;
+  const next = new Promise((r) => { release = r; });
+  const chained = prev.then(() => next);
+  windowCaptureLocks.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (windowCaptureLocks.get(key) === chained) {
+      windowCaptureLocks.delete(key);
+    }
+  }
+}
+
 function forgetTab(tabId) {
-  ownedTabs.delete(tabId);
-  let changed = false;
+  const hadOwned = ownedTabs.delete(tabId);
+  let changed = hadOwned;
   for (const [sid, tid] of sessionTabs.entries()) {
     if (tid === tabId) {
       sessionTabs.delete(sid);
       changed = true;
     }
   }
+  if (changed) persistTabRegistry();
   return changed;
 }
 
 function touchOwnedTab(tabId) {
   const rec = ownedTabs.get(tabId);
   if (rec) rec.lastUsedAt = Date.now();
+}
+
+function assertTabOwnedBySession(tabId, session) {
+  const rec = ownedTabs.get(tabId);
+  if (!rec) {
+    throw new Error(`标签 [${tabId}] 不属于当前会话（不可操作用户或其他未登记的标签页，请先用 navigate 或 new_tab 打开自己的标签）`);
+  }
+  if (rec.session !== session) {
+    throw new Error(`标签 [${tabId}] 属于其他会话，当前会话无权操作（请用 list_tabs 查看本会话自己的标签页）`);
+  }
+}
+
+async function promoteNextSessionTab(session) {
+  const candidates = [];
+  for (const [tid, rec] of ownedTabs.entries()) {
+    if (rec.session === session) {
+      candidates.push({ tid, lastUsedAt: rec.lastUsedAt });
+    }
+  }
+  candidates.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  for (const item of candidates) {
+    try {
+      const tab = await chrome.tabs.get(item.tid);
+      if (tab) {
+        sessionTabs.set(session, tab.id);
+        persistTabRegistry();
+        return tab;
+      }
+    } catch {
+      forgetTab(item.tid);
+    }
+  }
+  return null;
 }
 
 async function enforceSessionTabLimit(session, keepTabId) {
@@ -291,11 +396,13 @@ async function enforceSessionTabLimit(session, keepTabId) {
     addLog("info", "tab_gc", `${sessionTag(session)}超出单会话上限(${MAX_TABS_PER_SESSION})，自动关闭最旧标签 [${item.tid}]`);
     excess--;
   }
+  persistTabRegistry();
   broadcastUiState();
 }
 
 async function claimTab(tabId, session) {
   ownedTabs.set(tabId, { session, lastUsedAt: Date.now() });
+  persistTabRegistry();
   await enforceSessionTabLimit(session, tabId);
 }
 
@@ -314,7 +421,10 @@ async function reapIdleTabs() {
     await chrome.tabs.remove(item.tid).catch(() => {});
     addLog("info", "tab_gc", `${sessionTag(item.session)}空闲超 30 分钟，自动关闭标签 [${item.tid}]`);
   }
-  if (stale.length > 0) broadcastUiState();
+  if (stale.length > 0) {
+    persistTabRegistry();
+    broadcastUiState();
+  }
 }
 
 chrome.tabs.onCreated.addListener((tab) => {
@@ -376,24 +486,34 @@ async function applyHumanPacing(tab, action, params) {
 async function getSessionTabIfAlive(session) {
   const tid = sessionTabs.get(session);
   if (tid === undefined) return null;
+  if (ownedTabs.get(tid)?.session !== session) {
+    sessionTabs.delete(session);
+    persistTabRegistry();
+    return null;
+  }
   try {
     return await chrome.tabs.get(tid);
   } catch {
-    sessionTabs.delete(session);
+    forgetTab(tid);
     return null;
   }
 }
 
 async function resolveTargetTab(tabId, session, { createIfMissing = false, url = "about:blank" } = {}) {
-  // 1. 显式指定了 tabId
+  // 1. 显式指定了 tabId：严格校验归属当前 session，禁止跨会话或碰用户标签
   if (tabId !== undefined && tabId !== null) {
     const id = Number(tabId);
-    if (Number.isFinite(id)) {
+    if (!Number.isFinite(id)) throw new Error("无效的 tabId");
+    assertTabOwnedBySession(id, session);
+    try {
       return await chrome.tabs.get(id);
+    } catch {
+      forgetTab(id);
+      throw new Error(`标签 [${id}] 已关闭`);
     }
   }
-  // 2. 优先复用该 session 专属工作标签
-  const existing = await getSessionTabIfAlive(session);
+  // 2. 优先复用该 session 当前工作标签，若已关闭则自动切到该 session 的下一个存活标签
+  const existing = (await getSessionTabIfAlive(session)) || (await promoteNextSessionTab(session));
   if (existing) return existing;
 
   // 3. navigate 等需要新开页面的动作：后台创建该 session 专属标签，不覆盖用户正在看的网页
@@ -405,12 +525,8 @@ async function resolveTargetTab(tabId, session, { createIfMissing = false, url =
     return created;
   }
 
-  // 4. 其它读取类动作在还没有专属标签时，回退到当前活动标签
-  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (active) return active;
-  const [anyActive] = await chrome.tabs.query({ active: true });
-  if (anyActive) return anyActive;
-  throw new Error("当前没有可用的浏览器标签页");
+  // 4. 严格隔离：本会话还没有专属标签时，绝不回退到用户或其他 Agent 的活动标签
+  throw new Error("当前会话还没有打开任何标签页，请先用 navigate <url> 或 new_tab 打开页面");
 }
 
 function waitForTabComplete(tabId, timeoutMs = 15000) {
@@ -605,31 +721,36 @@ async function dispatchAction(action, params) {
         chrome.windows.getAll({ populate: false }),
       ]);
       const focusedMap = new Map(allWins.map((w) => [w.id, Boolean(w.focused)]));
-      const myTab = await getSessionTabIfAlive(session);
+      const myTab = (await getSessionTabIfAlive(session)) || (await promoteNextSessionTab(session));
       const myTabId = myTab ? myTab.id : null;
+      const includeAll = params.all === true;
+      const visibleTabs = includeAll
+        ? allTabs
+        : allTabs.filter((t) => ownedTabs.get(t.id)?.session === session);
       const tabSessions = new Map();
       for (const [sid, tid] of sessionTabs.entries()) {
         const list = tabSessions.get(tid) || [];
         list.push(sid);
         tabSessions.set(tid, list);
       }
-      const data = allTabs.map((t) => {
+      const data = visibleTabs.map((t) => {
         const windowFocused = Boolean(focusedMap.get(t.windowId));
-        const sessions = tabSessions.get(t.id) || [];
+        const owner = ownedTabs.get(t.id);
+        const sessions = tabSessions.get(t.id) || (owner ? [owner.session] : []);
         return {
           id: t.id,
           windowId: t.windowId,
           windowFocused,
           active: Boolean(t.active),
-          isAgent: sessions.length > 0,
+          isAgent: Boolean(owner) || sessions.length > 0,
           sessions,
-          isCurrent: myTabId !== null ? t.id === myTabId : Boolean(t.active && windowFocused),
+          isCurrent: myTabId !== null && t.id === myTabId,
           title: t.title || "",
           url: t.url || "",
           status: t.status || "",
         };
       });
-      addLog("info", "tabs", `${stag}列出 ${data.length} 个标签页`);
+      addLog("info", "tabs", `${stag}列出 ${data.length} 个${includeAll ? "全部" : "本会话"}标签页`);
       return { ok: true, data };
     }
 
@@ -639,7 +760,7 @@ async function dispatchAction(action, params) {
         if (rec.session === session) toClose.add(tid);
       }
       const cur = sessionTabs.get(session);
-      if (cur !== undefined && ownedTabs.has(cur)) toClose.add(cur);
+      if (cur !== undefined && ownedTabs.get(cur)?.session === session) toClose.add(cur);
       let closed = 0;
       for (const tid of toClose) {
         ownedTabs.delete(tid);
@@ -648,8 +769,11 @@ async function dispatchAction(action, params) {
         await chrome.tabs.remove(tid).catch(() => {});
         closed++;
       }
-      if (closed > 0) {
+      if (sessionTabs.delete(session) || closed > 0) {
+        persistTabRegistry();
         broadcastUiState();
+      }
+      if (closed > 0) {
         addLog("info", "session_cleanup", `${stag}清理 ${closed} 个标签页`);
       }
       return { ok: true, data: { closed, session } };
@@ -676,9 +800,11 @@ async function dispatchAction(action, params) {
     case "tab_switch": {
       const tabId = Number(params.tabId);
       if (!Number.isFinite(tabId)) throw new Error("缺少有效的 tabId");
+      assertTabOwnedBySession(tabId, session);
       const tab = await chrome.tabs.get(tabId);
       sessionTabs.set(session, tab.id);
       touchOwnedTab(tab.id);
+      persistTabRegistry();
       broadcastUiState();
       addLog("success", "tab_switch", `${stag}工作标签切到 [${tab.id}]`);
       return { ok: true, data: { id: tab.id, title: tab.title || "", url: tab.url || "", session } };
@@ -688,9 +814,9 @@ async function dispatchAction(action, params) {
       const tab = await resolveTargetTab(params.tabId, session);
       await chrome.tabs.remove(tab.id);
       tabPacing.delete(tab.id);
-      if (forgetTab(tab.id)) {
-        broadcastUiState();
-      }
+      forgetTab(tab.id);
+      await promoteNextSessionTab(session);
+      broadcastUiState();
       addLog("success", "tab_close", `${stag}关闭 [${tab.id}]`);
       return { ok: true, data: { closedTabId: tab.id, session } };
     }
@@ -703,7 +829,7 @@ async function dispatchAction(action, params) {
         await chrome.tabs.update(tab.id, { url: params.url });
         touchOwnedTab(tab.id);
       } else {
-        const existing = await getSessionTabIfAlive(session);
+        const existing = (await getSessionTabIfAlive(session)) || (await promoteNextSessionTab(session));
         if (existing) {
           tab = existing;
           await chrome.tabs.update(tab.id, { url: params.url });
@@ -770,40 +896,41 @@ async function dispatchAction(action, params) {
         if (String(e?.message || "").includes("最小化")) throw e;
       }
 
-      let prevActiveId = null;
-      if (!tab.active) {
-        try {
-          const [cur] = await chrome.tabs.query({ windowId: tab.windowId, active: true });
-          if (cur && cur.id && cur.id !== tab.id) prevActiveId = cur.id;
-        } catch {
-          // ignore
-        }
-        await chrome.tabs.update(tab.id, { active: true });
-        // 等 GPU 合成器完成后台标签的首帧绘制，避免立刻 readback 失败
-        await new Promise((r) => setTimeout(r, 250));
-      }
-
-      let rawUrl;
-      const retryDelays = [250, 500];
-      try {
-        for (let attempt = 0; ; attempt++) {
+      const rawUrl = await withWindowCaptureLock(tab.windowId, async () => {
+        const freshTab = await chrome.tabs.get(tab.id).catch(() => tab);
+        let prevActiveId = null;
+        if (!freshTab.active) {
           try {
-            rawUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-            break;
-          } catch (err) {
-            const msg = err?.message || String(err);
-            const transient = /image readback failed|MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|cannot be edited right now/i.test(msg);
-            if (!transient || attempt >= retryDelays.length) {
-              throw err;
+            const [cur] = await chrome.tabs.query({ windowId: freshTab.windowId, active: true });
+            if (cur && cur.id && cur.id !== freshTab.id) prevActiveId = cur.id;
+          } catch {
+            // ignore
+          }
+          await chrome.tabs.update(freshTab.id, { active: true });
+          // 等 GPU 合成器完成后台标签的首帧绘制，避免立刻 readback 失败
+          await new Promise((r) => setTimeout(r, 250));
+        }
+
+        const retryDelays = [250, 500];
+        try {
+          for (let attempt = 0; ; attempt++) {
+            try {
+              return await chrome.tabs.captureVisibleTab(freshTab.windowId, { format: "png" });
+            } catch (err) {
+              const msg = err?.message || String(err);
+              const transient = /image readback failed|MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|cannot be edited right now/i.test(msg);
+              if (!transient || attempt >= retryDelays.length) {
+                throw err;
+              }
+              await new Promise((r) => setTimeout(r, retryDelays[attempt]));
             }
-            await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+          }
+        } finally {
+          if (prevActiveId !== null) {
+            await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
           }
         }
-      } finally {
-        if (prevActiveId !== null) {
-          await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
-        }
-      }
+      });
 
       let vp = { width: 0, height: 0, dpr: 1 };
       try {
@@ -1035,7 +1162,7 @@ async function dispatchAction(action, params) {
       if (action === "click" || action === "drag") {
         let openedTab = null;
         const onCreated = (t) => {
-          if (t && t.id !== tab.id && (t.openerTabId === tab.id || !openedTab)) {
+          if (t && t.id !== tab.id && t.openerTabId === tab.id) {
             openedTab = { id: t.id, url: t.pendingUrl || t.url || "" };
           }
         };
