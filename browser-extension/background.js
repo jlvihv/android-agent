@@ -9,7 +9,7 @@
  * 也避免多个外部 Agent 并发操作时互相抢标签。
  */
 
-const EXT_VERSION = chrome.runtime.getManifest?.()?.version || "1.9.0";
+const EXT_VERSION = chrome.runtime.getManifest?.()?.version || "1.10.0";
 const BAKED_BUILD_HASH = "__AAB_BUILD_HASH__";
 const DEFAULT_WS_URL = "ws" + "://127.0.0.1:8787/api/browser/ws";
 const DEFAULT_SESSION = "default";
@@ -700,6 +700,41 @@ async function compressDataUrl(dataUrl, quality, targetW = 0, targetH = 0) {
   }
 }
 
+const recentPopupOpens = new Map();
+
+async function openBlockedPopupTab(sourceTabId, rawUrl) {
+  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!/^https?:\/\//i.test(url)) return null;
+  const owner = ownedTabs.get(sourceTabId);
+  if (!owner) return null;
+  const now = Date.now();
+  for (const [k, rec] of recentPopupOpens.entries()) {
+    if (now - rec.at > 4000) recentPopupOpens.delete(k);
+  }
+  const dedupKey = `${sourceTabId}:${url}`;
+  const existing = recentPopupOpens.get(dedupKey);
+  if (existing) return existing.tab;
+  // 占位防并发重复创建（polling 与 postMessage 可能几乎同时触发）
+  const pending = { id: 0, url, via: "window.open" };
+  recentPopupOpens.set(dedupKey, { at: now, tab: pending });
+  try {
+    const created = await chrome.tabs.create({
+      url,
+      active: false,
+      openerTabId: sourceTabId,
+    });
+    await claimTab(created.id, owner.session);
+    broadcastUiState();
+    const opened = { id: created.id, url, via: "window.open" };
+    recentPopupOpens.set(dedupKey, { at: Date.now(), tab: opened });
+    addLog("info", "popup", `${sessionTag(owner.session)}接管被拦 window.open → 新标签 [${created.id}] ${url}`);
+    return opened;
+  } catch {
+    recentPopupOpens.delete(dedupKey);
+    return null;
+  }
+}
+
 async function armMainWorldWindowOpenHook(tabId, frameId = 0) {
   try {
     await chrome.scripting.executeScript({
@@ -708,18 +743,23 @@ async function armMainWorldWindowOpenHook(tabId, frameId = 0) {
       func: () => {
         window.__AAB_CLICK_AT__ = Date.now();
         window.__AAB_BLOCKED_OPENS__ = [];
-        if (window.__AAB_WIN_OPEN_HOOKED__) return;
-        window.__AAB_WIN_OPEN_HOOKED__ = true;
-        const origOpen = window.open;
+        if (window.__AAB_WIN_OPEN_HOOKED__ === 2) return;
+        window.__AAB_WIN_OPEN_HOOKED__ = 2;
+        const origOpen = window.__AAB_ORIG_OPEN__ || window.open;
+        window.__AAB_ORIG_OPEN__ = origOpen;
         window.open = function (...args) {
           const ret = origOpen.apply(this, args);
-          if (!ret && Date.now() - (window.__AAB_CLICK_AT__ || 0) < 3000) {
+          if (!ret && Date.now() - (window.__AAB_CLICK_AT__ || 0) < 10000) {
             const raw = args[0] !== undefined && args[0] !== null ? String(args[0]).trim() : "";
             if (raw && raw !== "about:blank") {
               let resolved = raw;
               try { resolved = new URL(raw, location.href).href; } catch {}
+              const item = { url: resolved, target: String(args[1] || ""), at: Date.now() };
               window.__AAB_BLOCKED_OPENS__ = window.__AAB_BLOCKED_OPENS__ || [];
-              window.__AAB_BLOCKED_OPENS__.push({ url: resolved, target: String(args[1] || "") });
+              window.__AAB_BLOCKED_OPENS__.push(item);
+              try {
+                window.postMessage({ __aabBlockedOpen: true, url: resolved, target: item.target }, "*");
+              } catch {}
             }
           }
           return ret;
@@ -753,7 +793,38 @@ async function execMainWorldDrag(tabId, frameId, params) {
     target: { tabId, frameIds: [frameId] },
     world: "MAIN",
     func: async (p) => {
-      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      // 后台标签页里 Chrome 会把 setTimeout 限流到 >=1000ms，改用 MessageChannel 派发无节流宏任务
+      const yieldTick = (ms) => {
+        if (!document.hidden && ms > 0) return new Promise((r) => setTimeout(r, ms));
+        return new Promise((r) => {
+          const ch = new MessageChannel();
+          ch.port1.onmessage = () => r();
+          ch.port2.postMessage(0);
+        });
+      };
+      const deepElementFromPoint = (rootDoc, x, y) => {
+        let doc = rootDoc;
+        let cx = x;
+        let cy = y;
+        let el = doc.elementFromPoint(cx, cy);
+        for (let d = 0; d < 3 && el && (el.tagName === "IFRAME" || el.tagName === "FRAME"); d++) {
+          try {
+            const innerDoc = el.contentDocument;
+            if (!innerDoc) break;
+            const r = el.getBoundingClientRect();
+            cx -= r.left;
+            cy -= r.top;
+            const inner = innerDoc.elementFromPoint(cx, cy);
+            if (!inner) break;
+            doc = innerDoc;
+            el = inner;
+          } catch {
+            break;
+          }
+        }
+        return { el, doc, win: doc.defaultView || window, x: cx, y: cy };
+      };
+
       const x1 = Number(p.x1);
       const y1 = Number(p.y1);
       const x2 = Number(p.x2);
@@ -761,25 +832,8 @@ async function execMainWorldDrag(tabId, frameId, params) {
       if (![x1, y1, x2, y2].every(Number.isFinite)) {
         return { ok: false, error: "drag 需要有效坐标 x1, y1, x2, y2" };
       }
-      let doc = document;
-      let sx = x1;
-      let sy = y1;
-      let el = doc.elementFromPoint(sx, sy);
-      for (let d = 0; d < 3 && el && (el.tagName === "IFRAME" || el.tagName === "FRAME"); d++) {
-        try {
-          const innerDoc = el.contentDocument;
-          if (!innerDoc) break;
-          const r = el.getBoundingClientRect();
-          sx -= r.left;
-          sy -= r.top;
-          const inner = innerDoc.elementFromPoint(sx, sy);
-          if (!inner) break;
-          doc = innerDoc;
-          el = inner;
-        } catch {
-          break;
-        }
-      }
+      const startHit = deepElementFromPoint(document, x1, y1);
+      const el = startHit.el;
       if (!el) return { ok: false, error: `起点坐标 (${x1}, ${y1}) 处没有元素` };
       if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
         const rect = el.getBoundingClientRect();
@@ -787,79 +841,132 @@ async function execMainWorldDrag(tabId, frameId, params) {
           ok: false,
           crossOriginIframe: {
             src: el.src || el.getAttribute("src") || "",
-            innerX1: sx - rect.left,
-            innerY1: sy - rect.top,
+            innerX1: startHit.x - rect.left,
+            innerY1: startHit.y - rect.top,
             innerX2: x2 - rect.left,
             innerY2: y2 - rect.top,
             rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
           },
         };
       }
-      const ex = sx + (x2 - x1);
-      const ey = sy + (y2 - y1);
-      const win = doc.defaultView || window;
-      const baseInit = { bubbles: true, cancelable: true, composed: true, view: win, pointerType: "mouse", isPrimary: true };
-      const mkMouse = (type, x, y, btn, btns) =>
-        new MouseEvent(type, { bubbles: true, cancelable: true, composed: true, view: win, clientX: x, clientY: y, button: btn, buttons: btns });
-      const mkPtr = (type, x, y, btn, btns) =>
-        new PointerEvent(type, { ...baseInit, clientX: x, clientY: y, button: btn, buttons: btns });
-      const mkDrag = (type, x, y, dt) =>
-        new DragEvent(type, { bubbles: true, cancelable: true, composed: true, view: win, clientX: x, clientY: y, dataTransfer: dt });
 
-      el.dispatchEvent(mkPtr("pointerover", sx, sy, 0, 0));
-      el.dispatchEvent(mkMouse("mouseover", sx, sy, 0, 0));
-      el.dispatchEvent(mkPtr("pointerdown", sx, sy, 0, 1));
-      el.dispatchEvent(mkMouse("mousedown", sx, sy, 0, 1));
-      await sleep(30);
+      const sx = startHit.x;
+      const sy = startHit.y;
+      const startWin = startHit.win;
+      const mkMouse = (win, type, x, y, btn, btns) =>
+        new MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: win,
+          clientX: x,
+          clientY: y,
+          screenX: x,
+          screenY: y,
+          button: btn,
+          buttons: btns,
+        });
+      const mkPtr = (win, type, x, y, btn, btns) =>
+        new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: win,
+          pointerType: "mouse",
+          isPrimary: true,
+          clientX: x,
+          clientY: y,
+          screenX: x,
+          screenY: y,
+          button: btn,
+          buttons: btns,
+        });
+      const mkDrag = (win, type, x, y, dt) =>
+        new DragEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: win,
+          clientX: x,
+          clientY: y,
+          screenX: x,
+          screenY: y,
+          dataTransfer: dt,
+        });
 
       const dragSrc =
         el.closest?.('[draggable="true"], [data-rbd-draggable-id], [data-draggable]') ||
-        (el.draggable ? el : el);
-      const dt = typeof DataTransfer === "function" ? new DataTransfer() : null;
-      if (dt) {
-        dragSrc.dispatchEvent(mkDrag("dragstart", sx, sy, dt));
-      }
-      await sleep(40);
+        (el.draggable ? el : null);
+      const isHtml5 = Boolean(dragSrc && typeof DataTransfer === "function");
 
-      const steps = Math.max(6, Math.min(40, Number(p.steps) || 14));
-      let lastOver = null;
-      for (let i = 1; i <= steps; i++) {
-        const t = i / steps;
-        const ease = 1 - Math.pow(1 - t, 2.2);
-        const cx = sx + (ex - sx) * ease;
-        const cy = sy + (ey - sy) * ease;
-        const over = doc.elementFromPoint(cx, cy) || el;
-        el.dispatchEvent(mkPtr("pointermove", cx, cy, 0, 1));
-        win.dispatchEvent(mkPtr("pointermove", cx, cy, 0, 1));
-        over.dispatchEvent(mkMouse("mousemove", cx, cy, 0, 1));
-        win.dispatchEvent(mkMouse("mousemove", cx, cy, 0, 1));
-        if (dt) {
+      el.dispatchEvent(mkPtr(startWin, "pointerover", sx, sy, 0, 0));
+      el.dispatchEvent(mkMouse(startWin, "mouseover", sx, sy, 0, 0));
+      el.dispatchEvent(mkPtr(startWin, "pointerdown", sx, sy, 0, 1));
+      el.dispatchEvent(mkMouse(startWin, "mousedown", sx, sy, 0, 1));
+      await yieldTick(20);
+
+      const steps = Math.max(6, Math.min(40, Number(p.steps) || 12));
+      let endHit = startHit;
+
+      if (isHtml5) {
+        const dt = new DataTransfer();
+        try { dt.effectAllowed = "all"; } catch {}
+        dragSrc.dispatchEvent(mkDrag(startWin, "dragstart", sx, sy, dt));
+        await yieldTick(25);
+
+        let lastOver = null;
+        for (let i = 1; i <= steps; i++) {
+          const t = i / steps;
+          const ease = 1 - Math.pow(1 - t, 2.2);
+          const gx = x1 + (x2 - x1) * ease;
+          const gy = y1 + (y2 - y1) * ease;
+          const hit = deepElementFromPoint(document, gx, gy);
+          const over = hit.el || el;
+          dragSrc.dispatchEvent(mkDrag(startWin, "drag", hit.x, hit.y, dt));
           if (over !== lastOver) {
-            if (lastOver) lastOver.dispatchEvent(mkDrag("dragleave", cx, cy, dt));
-            over.dispatchEvent(mkDrag("dragenter", cx, cy, dt));
+            if (lastOver) lastOver.dispatchEvent(mkDrag(hit.win, "dragleave", hit.x, hit.y, dt));
+            over.dispatchEvent(mkDrag(hit.win, "dragenter", hit.x, hit.y, dt));
             lastOver = over;
           }
-          over.dispatchEvent(mkDrag("dragover", cx, cy, dt));
+          over.dispatchEvent(mkDrag(hit.win, "dragover", hit.x, hit.y, dt));
+          await yieldTick(14);
         }
-        await sleep(16);
-      }
 
-      const endTarget = doc.elementFromPoint(ex, ey) || el;
-      if (dt) {
+        endHit = deepElementFromPoint(document, x2, y2);
+        const endTarget = endHit.el || el;
         if (endTarget !== lastOver) {
-          if (lastOver) lastOver.dispatchEvent(mkDrag("dragleave", ex, ey, dt));
-          endTarget.dispatchEvent(mkDrag("dragenter", ex, ey, dt));
+          if (lastOver) lastOver.dispatchEvent(mkDrag(endHit.win, "dragleave", endHit.x, endHit.y, dt));
+          endTarget.dispatchEvent(mkDrag(endHit.win, "dragenter", endHit.x, endHit.y, dt));
         }
-        endTarget.dispatchEvent(mkDrag("dragover", ex, ey, dt));
-        endTarget.dispatchEvent(mkDrag("drop", ex, ey, dt));
-        dragSrc.dispatchEvent(mkDrag("dragend", ex, ey, dt));
+        endTarget.dispatchEvent(mkDrag(endHit.win, "dragover", endHit.x, endHit.y, dt));
+        endTarget.dispatchEvent(mkDrag(endHit.win, "drop", endHit.x, endHit.y, dt));
+        dragSrc.dispatchEvent(mkDrag(startWin, "dragend", endHit.x, endHit.y, dt));
+      } else {
+        for (let i = 1; i <= steps; i++) {
+          const t = i / steps;
+          const ease = 1 - Math.pow(1 - t, 2.2);
+          const gx = x1 + (x2 - x1) * ease;
+          const gy = y1 + (y2 - y1) * ease;
+          const hit = deepElementFromPoint(document, gx, gy);
+          const over = hit.el || el;
+          el.dispatchEvent(mkPtr(startWin, "pointermove", hit.x, hit.y, 0, 1));
+          startWin.dispatchEvent(mkPtr(startWin, "pointermove", hit.x, hit.y, 0, 1));
+          over.dispatchEvent(mkMouse(hit.win, "mousemove", hit.x, hit.y, 0, 1));
+          hit.win.dispatchEvent(mkMouse(hit.win, "mousemove", hit.x, hit.y, 0, 1));
+          await yieldTick(14);
+        }
+        endHit = deepElementFromPoint(document, x2, y2);
+        const endTarget = endHit.el || el;
+        el.dispatchEvent(mkPtr(startWin, "pointerup", endHit.x, endHit.y, 0, 0));
+        startWin.dispatchEvent(mkPtr(startWin, "pointerup", endHit.x, endHit.y, 0, 0));
+        endTarget.dispatchEvent(mkMouse(endHit.win, "mouseup", endHit.x, endHit.y, 0, 0));
+        endHit.win.dispatchEvent(mkMouse(endHit.win, "mouseup", endHit.x, endHit.y, 0, 0));
       }
-      el.dispatchEvent(mkPtr("pointerup", ex, ey, 0, 0));
-      win.dispatchEvent(mkPtr("pointerup", ex, ey, 0, 0));
-      endTarget.dispatchEvent(mkMouse("mouseup", ex, ey, 0, 0));
-      win.dispatchEvent(mkMouse("mouseup", ex, ey, 0, 0));
 
-      const label = (dragSrc.innerText || dragSrc.getAttribute?.("aria-label") || dragSrc.getAttribute?.("title") || "").replace(/\s+/g, " ").trim().slice(0, 60);
+      const srcNode = dragSrc || el;
+      const dropNode = endHit.el || el;
+      const label = (srcNode.innerText || srcNode.getAttribute?.("aria-label") || srcNode.getAttribute?.("title") || "").replace(/\s+/g, " ").trim().slice(0, 60);
+      const dropLabel = (dropNode.innerText || dropNode.getAttribute?.("aria-label") || dropNode.getAttribute?.("title") || dropNode.className || "").toString().replace(/\s+/g, " ").trim().slice(0, 40);
       return {
         ok: true,
         data: {
@@ -867,8 +974,10 @@ async function execMainWorldDrag(tabId, frameId, params) {
           y1: Math.round(y1),
           x2: Math.round(x2),
           y2: Math.round(y2),
-          tag: dragSrc.tagName.toLowerCase(),
+          tag: srcNode.tagName.toLowerCase(),
           label,
+          dropTag: dropNode.tagName.toLowerCase(),
+          dropLabel,
           url: location.href,
           title: document.title || "",
         },
@@ -1391,23 +1500,20 @@ async function dispatchAction(action, params) {
             }
           }
           if (action === "click" && res?.ok && res.data) {
-            if (!openedTab) await new Promise((r) => setTimeout(r, 220));
-            if (!openedTab) {
+            // 轮询等待异步 Promise（如先查权限接口再 window.open）触发的新标签或被拦弹窗，最多 800ms
+            for (let attempt = 0; !openedTab && attempt < 8; attempt++) {
+              await new Promise((r) => setTimeout(r, 100));
+              if (openedTab) break;
               const blocked = await drainMainWorldBlockedOpens(tab.id, curFrame);
               const httpPopup = blocked.find((b) => /^https?:\/\//i.test(String(b?.url || "")));
               if (httpPopup) {
-                try {
-                  const created = await chrome.tabs.create({
-                    url: httpPopup.url,
-                    active: false,
-                    openerTabId: tab.id,
-                  });
-                  await claimTab(created.id, session);
-                  broadcastUiState();
-                  openedTab = { id: created.id, url: httpPopup.url, via: "window.open" };
-                } catch {
+                const opened = await openBlockedPopupTab(tab.id, httpPopup.url);
+                if (opened && opened.id) {
+                  openedTab = opened;
+                } else {
                   res.data.blockedPopupUrl = httpPopup.url;
                 }
+                break;
               }
             }
             if (openedTab) {
@@ -1457,8 +1563,15 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
+  if (msg.type === "AAB_BLOCKED_OPEN") {
+    const srcTabId = sender?.tab?.id;
+    if (typeof srcTabId === "number" && typeof msg.url === "string") {
+      void openBlockedPopupTab(srcTabId, msg.url);
+    }
+    return false;
+  }
   if (msg.type === "AAB_GET_STATE") {
     sendResponse(getUiState());
     return false;

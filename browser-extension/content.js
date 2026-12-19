@@ -7,7 +7,7 @@
  */
 
 (() => {
-  const CONTENT_VERSION = "1.9.0";
+  const CONTENT_VERSION = "1.10.0";
   if (window.__AAB_CONTENT_VERSION__ === CONTENT_VERSION) return;
   if (typeof window.__AAB_CONTENT_CLEANUP__ === "function") {
     try { window.__AAB_CONTENT_CLEANUP__(); } catch {}
@@ -424,6 +424,8 @@
 
   function isFastMode(params = {}) {
     if (params && params.fast === true) return true;
+    // 后台标签页里 Chrome 会把每次 setTimeout 限流到 >=1000ms，跳过拟人分段 sleep 避免 click/type 动辄卡 7~12 秒
+    if (document.hidden) return true;
     try {
       if (location.protocol === "file:") return true;
       const h = location.hostname || "";
@@ -819,7 +821,10 @@
       throw new Error(`目标元素 <${el.tagName.toLowerCase()}> 不支持输入`);
     }
 
-    if (!fast) {
+    const chars = Array.from(text);
+    const useHumanType = !fast && chars.length > 0 && chars.length <= HUMAN_TYPE_MAX_CHARS;
+
+    if (!fast && useHumanType) {
       const rect = el.getBoundingClientRect();
       const { x, y } = pickHumanPoint(rect, false);
       const init = await movePointerHuman(el, win, x, y, false);
@@ -834,9 +839,6 @@
     } else if (typeof el.focus === "function") {
       el.focus();
     }
-
-    const chars = Array.from(text);
-    const useHumanType = !fast && chars.length > 0 && chars.length <= HUMAN_TYPE_MAX_CHARS;
 
     if (isInput) {
       if (useHumanType) {
@@ -1253,8 +1255,16 @@
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   };
+  const onBlockedOpenMsg = (ev) => {
+    if (ev.source !== window || !ev.data || ev.data.__aabBlockedOpen !== true) return;
+    const url = typeof ev.data.url === "string" ? ev.data.url.trim() : "";
+    if (!/^https?:\/\//i.test(url)) return;
+    chrome.runtime.sendMessage({ type: "AAB_BLOCKED_OPEN", url }).catch(() => {});
+  };
+  window.addEventListener("message", onBlockedOpenMsg);
   chrome.runtime.onMessage.addListener(onDomCommand);
   window.__AAB_CONTENT_CLEANUP__ = () => {
+    window.removeEventListener("message", onBlockedOpenMsg);
     chrome.runtime.onMessage.removeListener(onDomCommand);
   };
 })();

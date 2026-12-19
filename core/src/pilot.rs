@@ -1215,11 +1215,16 @@ impl PilotBrowser {
         let data = self.call("drag", with_target(params, target), DEFAULT_TIMEOUT_MS)?;
         let tag = str_field(&data, "tag");
         let label = crate::text::cap(&str_field(&data, "label"), 60);
-        let text = if tag.is_empty() {
+        let drop_tag = str_field(&data, "dropTag");
+        let drop_label = crate::text::cap(&str_field(&data, "dropLabel"), 40);
+        let mut text = if tag.is_empty() {
             format!("已拖拽 ({x1}, {y1}) -> ({x2}, {y2})")
         } else {
             format!("已拖拽 ({x1}, {y1}) -> ({x2}, {y2}) <{tag}> {label}")
         };
+        if !drop_tag.is_empty() {
+            let _ = write!(text, " → 落点 <{drop_tag}> {drop_label}");
+        }
         let mut out = json!({ "ok": true, "text": text });
         attach_page_meta(&mut out, &data, target.tab);
         Ok(out)
