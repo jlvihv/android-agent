@@ -91,6 +91,14 @@ pub fn bundled_extension_hash() -> String {
     format!("{h:016x}")
 }
 
+/// 读取内嵌 `manifest.json` 里的版本号（例如 `"1.9.0"`）。
+pub fn bundled_extension_version() -> String {
+    serde_json::from_str::<Value>(BUNDLED_EXT_FILES[0].1)
+        .ok()
+        .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default()
+}
+
 /// 将内嵌的 Chrome 扩展同步到固定目录（例如 `~/.local/share/android-agent/browser-extension`）。
 /// 若目录里的 `build_info.json` 哈希已一致且文件齐全则跳过写入；返回当前资产哈希。
 pub fn sync_extension_dir(dir: &std::path::Path) -> std::io::Result<String> {
@@ -114,10 +122,7 @@ pub fn sync_extension_dir(dir: &std::path::Path) -> std::io::Result<String> {
             std::fs::write(dir.join(name), body)?;
         }
     }
-    let version = serde_json::from_str::<Value>(BUNDLED_EXT_FILES[0].1)
-        .ok()
-        .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_default();
+    let version = bundled_extension_version();
     let info = json!({ "version": version, "hash": hash });
     std::fs::write(&info_path, serde_json::to_string_pretty(&info).unwrap_or_default())?;
     Ok(hash)
@@ -141,6 +146,7 @@ struct HubInner {
     staged_files: HashMap<String, StagedFile>,
     version: String,
     ext_hash: String,
+    expected_version: String,
     expected_hash: String,
     reload_sent_for: Option<(String, std::time::Instant)>,
 }
@@ -165,6 +171,7 @@ impl PilotHub {
                 staged_files: HashMap::new(),
                 version: String::new(),
                 ext_hash: String::new(),
+                expected_version: String::new(),
                 expected_hash: String::new(),
                 reload_sent_for: None,
             }),
@@ -241,10 +248,13 @@ impl PilotHub {
         }
     }
 
-    /// 设置期望的扩展资产哈希：扩展握手时若上报的哈希不一致，自动下发一次 `reload` 让扩展静默热更新。
+    /// 设置期望的扩展资产哈希（同时记录内嵌 manifest 版本号）：
+    /// 扩展握手时只要版本或哈希任一落后，自动下发一次 `reload` 让扩展静默热更新。
     pub fn set_expected_hash(&self, hash: String) {
+        let ver = bundled_extension_version();
         if let Ok(mut g) = self.inner.lock() {
             g.expected_hash = hash;
+            g.expected_version = ver;
             g.reload_sent_for = None;
         }
     }
@@ -260,10 +270,13 @@ impl PilotHub {
         let Ok(g) = self.inner.lock() else {
             return json!({ "connected": false, "version": "" });
         };
-        let up_to_date = g.expected_hash.is_empty() || g.ext_hash == g.expected_hash;
+        let hash_ok = g.expected_hash.is_empty() || g.ext_hash == g.expected_hash;
+        let ver_ok = g.expected_version.is_empty() || g.version == g.expected_version;
+        let up_to_date = hash_ok && ver_ok;
         json!({
             "connected": g.tx.is_some(),
             "version": g.version,
+            "expected_version": g.expected_version,
             "hash": g.ext_hash,
             "expected_hash": g.expected_hash,
             "up_to_date": up_to_date,
@@ -322,30 +335,40 @@ impl PilotHub {
             "hello" => {
                 let ver = str_field(&msg, "version");
                 let ext_hash = str_field(&msg, "hash");
-                let mut should_reload: Option<String> = None;
+                let mut should_reload: Option<(String, String)> = None;
                 if let Ok(mut g) = self.inner.lock() {
                     if g.conn_id == conn_id {
                         g.version = ver.clone();
                         g.ext_hash = ext_hash.clone();
-                        if !g.expected_hash.is_empty() && ext_hash != g.expected_hash {
-                            let recently_sent = g.reload_sent_for.as_ref().is_some_and(
-                                |(h, at)| h == &g.expected_hash && at.elapsed() < Duration::from_secs(30),
-                            );
+                        let hash_stale = !g.expected_hash.is_empty() && ext_hash != g.expected_hash;
+                        let ver_stale =
+                            !g.expected_version.is_empty() && ver != g.expected_version;
+                        if hash_stale || ver_stale {
+                            let reload_key = format!("{}:{}", g.expected_version, g.expected_hash);
+                            let recently_sent = g.reload_sent_for.as_ref().is_some_and(|(k, at)| {
+                                k == &reload_key && at.elapsed() < Duration::from_secs(30)
+                            });
                             if !recently_sent {
                                 g.reload_sent_for =
-                                    Some((g.expected_hash.clone(), std::time::Instant::now()));
-                                should_reload = Some(g.expected_hash.clone());
+                                    Some((reload_key, std::time::Instant::now()));
+                                should_reload =
+                                    Some((g.expected_version.clone(), g.expected_hash.clone()));
                             }
                         }
                     }
                 }
-                if let Some(expected) = should_reload {
+                if let Some((expected_ver, expected_hash)) = should_reload {
                     tracing::info!(
-                        "检测到 Chrome 扩展版本落后（当前={}，期望={}），已通知自动热重载",
+                        "检测到 Chrome 扩展版本落后（当前=v{}/{}，期望=v{}/{}），已通知自动热重载",
+                        if ver.is_empty() { "?" } else { &ver },
                         if ext_hash.is_empty() { "none" } else { &ext_hash },
-                        expected,
+                        if expected_ver.is_empty() { "?" } else { &expected_ver },
+                        expected_hash,
                     );
-                    return Some(json!({ "type": "reload", "hash": expected }).to_string());
+                    return Some(
+                        json!({ "type": "reload", "hash": expected_hash, "version": expected_ver })
+                            .to_string(),
+                    );
                 }
                 tracing::info!(
                     "内置 Chrome 扩展已连接（version={}）",
@@ -1975,6 +1998,7 @@ mod tests {
     fn hub_triggers_reload_once_on_hash_mismatch() {
         let hub = PilotHub::new();
         hub.set_expected_hash("newhash000000001".to_string());
+        let expected_ver = bundled_extension_version();
 
         let (conn1, _rx1) = hub.attach();
         let reply1 = hub
@@ -1992,17 +2016,33 @@ mod tests {
         let v2: Value = serde_json::from_str(&reply2).unwrap();
         assert_eq!(v2["type"], "hello_ack");
 
-        // 新哈希连上后直接通过且 status 标记 up_to_date = true
+        // 新哈希 + 新版本连上后直接通过且 status 标记 up_to_date = true
         let (conn3, _rx3) = hub.attach();
-        let reply3 = hub
-            .handle_incoming(
-                conn3,
-                r#"{"type":"hello","version":"1.2.0","hash":"newhash000000001"}"#,
-            )
-            .unwrap();
+        let hello3 = json!({
+            "type": "hello",
+            "version": expected_ver,
+            "hash": "newhash000000001",
+        })
+        .to_string();
+        let reply3 = hub.handle_incoming(conn3, &hello3).unwrap();
         let v3: Value = serde_json::from_str(&reply3).unwrap();
         assert_eq!(v3["type"], "hello_ack");
         assert_eq!(hub.status()["up_to_date"], true);
+
+        // 旧版扩展（如 v1.4.0）即使读了新磁盘上的 build_info.json 上报了相同 hash，
+        // 只要 version 落后，依然会触发 reload 且 up_to_date = false
+        let hub2 = PilotHub::new();
+        hub2.set_expected_hash("newhash000000001".to_string());
+        let (c_old, _rx_old) = hub2.attach();
+        let reply_old = hub2
+            .handle_incoming(
+                c_old,
+                r#"{"type":"hello","version":"1.4.0","hash":"newhash000000001"}"#,
+            )
+            .unwrap();
+        let v_old: Value = serde_json::from_str(&reply_old).unwrap();
+        assert_eq!(v_old["type"], "reload");
+        assert_eq!(hub2.status()["up_to_date"], false);
     }
 
     #[test]
