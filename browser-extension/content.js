@@ -7,8 +7,13 @@
  */
 
 (() => {
-  if (window.__AAB_CONTENT_LOADED__) return;
+  const CONTENT_VERSION = "1.9.0";
+  if (window.__AAB_CONTENT_VERSION__ === CONTENT_VERSION) return;
+  if (typeof window.__AAB_CONTENT_CLEANUP__ === "function") {
+    try { window.__AAB_CONTENT_CLEANUP__(); } catch {}
+  }
   window.__AAB_CONTENT_LOADED__ = true;
+  window.__AAB_CONTENT_VERSION__ = CONTENT_VERSION;
 
   const refMap = new Map();
 
@@ -402,8 +407,8 @@
   // -------------------------------------------------------------------------
 
   const lastPointer = { x: null, y: null };
-  // 超过 24 字（尤其长中文富文本/React 受控表单）直接走极速原生赋值，避免逐字触发重渲染导致 30s 超时
-  const HUMAN_TYPE_MAX_CHARS = 24;
+  // 超过 12 字（尤其长中文富文本/React 受控表单）直接走极速原生赋值，避免逐字触发重渲染导致慢或超时
+  const HUMAN_TYPE_MAX_CHARS = 12;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -845,7 +850,7 @@
           el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: ch }));
           el.dispatchEvent(new KeyboardEvent("keyup", keyInit));
           const isPauseChar = ch === " " || /[.,，。!?！？\n]/.test(ch);
-          const delay = isPauseChar || Math.random() < 0.08 ? randInt(130, 230) : randInt(35, 105);
+          const delay = isPauseChar ? randInt(55, 100) : randInt(18, 50);
           await sleep(delay);
         }
         el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -870,7 +875,7 @@
           }
           el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: ch }));
           el.dispatchEvent(new KeyboardEvent("keyup", keyInit));
-          const delay = ch === " " || Math.random() < 0.08 ? randInt(130, 230) : randInt(35, 105);
+          const delay = ch === " " ? randInt(55, 100) : randInt(18, 50);
           await sleep(delay);
         }
         el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1208,7 +1213,7 @@
     };
   }
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const onDomCommand = (msg, _sender, sendResponse) => {
     if (!msg || msg.type !== "AAB_DOM_COMMAND") return false;
     (async () => {
       switch (msg.action) {
@@ -1247,5 +1252,9 @@
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
-  });
+  };
+  chrome.runtime.onMessage.addListener(onDomCommand);
+  window.__AAB_CONTENT_CLEANUP__ = () => {
+    chrome.runtime.onMessage.removeListener(onDomCommand);
+  };
 })();

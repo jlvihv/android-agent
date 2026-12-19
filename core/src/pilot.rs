@@ -107,7 +107,12 @@ pub fn sync_extension_dir(dir: &std::path::Path) -> std::io::Result<String> {
     }
     std::fs::create_dir_all(dir)?;
     for (name, body) in BUNDLED_EXT_FILES {
-        std::fs::write(dir.join(name), body)?;
+        if *name == "background.js" {
+            let stamped = body.replace("__AAB_BUILD_HASH__", &hash);
+            std::fs::write(dir.join(name), stamped)?;
+        } else {
+            std::fs::write(dir.join(name), body)?;
+        }
     }
     let version = serde_json::from_str::<Value>(BUNDLED_EXT_FILES[0].1)
         .ok()
@@ -975,6 +980,8 @@ impl PilotBrowser {
         };
         let vw = data.get("viewportWidth").and_then(Value::as_i64).unwrap_or(0);
         let vh = data.get("viewportHeight").and_then(Value::as_i64).unwrap_or(0);
+        let iw = data.get("imageWidth").and_then(Value::as_i64).unwrap_or(0);
+        let ih = data.get("imageHeight").and_then(Value::as_i64).unwrap_or(0);
         let scaled = data
             .get("scaledToViewport")
             .and_then(Value::as_bool)
@@ -982,8 +989,11 @@ impl PilotBrowser {
         let mut text = format!("已截图（{note}，{} KB", bytes.len() / 1024);
         if vw > 0 && vh > 0 {
             let _ = write!(text, "，视口 {vw}x{vh}");
-            if scaled {
+            if scaled || (iw > 0 && (iw - vw).abs() <= 2) {
                 text.push_str("，1:1 像素可直接用于 click/drag");
+            } else if iw > 0 && ih > 0 {
+                let ratio = iw as f64 / vw as f64;
+                let _ = write!(text, "，图 {iw}x{ih}，坐标需除以 {ratio:.2}");
             }
         }
         text.push('）');
@@ -995,6 +1005,10 @@ impl PilotBrowser {
         if vw > 0 && vh > 0 {
             out["viewport_width"] = json!(vw);
             out["viewport_height"] = json!(vh);
+        }
+        if iw > 0 && ih > 0 {
+            out["image_width"] = json!(iw);
+            out["image_height"] = json!(ih);
         }
         attach_page_meta(
             &mut out,
@@ -1340,15 +1354,18 @@ impl PilotBrowser {
                 "mimeType": mime_type,
             }));
         }
+        let mut upload_params = json!({
+            "target": sel,
+            "files": staged,
+        });
+        if let Some(first) = staged.first() {
+            upload_params["stageId"] = first["stageId"].clone();
+            upload_params["filename"] = first["filename"].clone();
+            upload_params["mimeType"] = first["mimeType"].clone();
+        }
         let data = self.call(
             "upload",
-            with_target(
-                json!({
-                    "target": sel,
-                    "files": staged,
-                }),
-                target,
-            ),
+            with_target(upload_params, target),
             120_000,
         )?;
         let kb = (total_size + 1023) / 1024;
@@ -1944,6 +1961,9 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("build_info.json")).unwrap())
                 .unwrap();
         assert_eq!(info["hash"], hash);
+        let bg = std::fs::read_to_string(dir.join("background.js")).unwrap();
+        assert!(bg.contains(&hash), "background.js should have baked build hash");
+        assert!(!bg.contains("__AAB_BUILD_HASH__"));
 
         // 第二次同步是幂等快路径
         let hash2 = sync_extension_dir(&dir).unwrap();
