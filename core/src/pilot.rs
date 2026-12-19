@@ -684,7 +684,20 @@ impl PilotBrowser {
             if let Some(checked) = data.get("checked") {
                 let _ = write!(text, " [checked={checked}]");
             }
+            if let Some(opened) = data.get("openedTab") {
+                if let Some(tid) = opened.get("id").and_then(Value::as_i64) {
+                    let turl = str_field(opened, "url");
+                    let _ = write!(text, "（已打开新标签 [{tid}] {turl}）");
+                }
+            }
             let mut out = json!({ "ok": true, "text": text });
+            if let Some(opened) = data.get("openedTab") {
+                out["opened_tab"] = opened.clone();
+            }
+            let href = str_field(&data, "href");
+            if !href.is_empty() {
+                out["href"] = json!(href);
+            }
             attach_page_meta(&mut out, &data, target.tab);
             return Ok(out);
         }
@@ -705,7 +718,20 @@ impl PilotBrowser {
             if let Some(checked) = data.get("checked") {
                 let _ = write!(text, " [checked={checked}]");
             }
+            if let Some(opened) = data.get("openedTab") {
+                if let Some(tid) = opened.get("id").and_then(Value::as_i64) {
+                    let turl = str_field(opened, "url");
+                    let _ = write!(text, "（已打开新标签 [{tid}] {turl}）");
+                }
+            }
             let mut out = json!({ "ok": true, "text": text });
+            if let Some(opened) = data.get("openedTab") {
+                out["opened_tab"] = opened.clone();
+            }
+            let href = str_field(&data, "href");
+            if !href.is_empty() {
+                out["href"] = json!(href);
+            }
             attach_page_meta(&mut out, &data, target.tab);
             return Ok(out);
         }
@@ -947,11 +973,29 @@ impl PilotBrowser {
         } else {
             "当前视口"
         };
+        let vw = data.get("viewportWidth").and_then(Value::as_i64).unwrap_or(0);
+        let vh = data.get("viewportHeight").and_then(Value::as_i64).unwrap_or(0);
+        let scaled = data
+            .get("scaledToViewport")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut text = format!("已截图（{note}，{} KB", bytes.len() / 1024);
+        if vw > 0 && vh > 0 {
+            let _ = write!(text, "，视口 {vw}x{vh}");
+            if scaled {
+                text.push_str("，1:1 像素可直接用于 click/drag");
+            }
+        }
+        text.push('）');
         let mut out = json!({
             "ok": true,
             "image": guest,
-            "text": format!("已截图（{note}，{} KB）", bytes.len() / 1024),
+            "text": text,
         });
+        if vw > 0 && vh > 0 {
+            out["viewport_width"] = json!(vw);
+            out["viewport_height"] = json!(vh);
+        }
         attach_page_meta(
             &mut out,
             &data,
@@ -1199,11 +1243,30 @@ impl PilotBrowser {
         if script.trim().is_empty() {
             return Err("缺少参数 script".into());
         }
-        let data = self.call(
+        let secs = a
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .unwrap_or(25)
+            .clamp(1, 60);
+        let inner_ms = secs * 1000;
+        let data = match self.call(
             "eval",
-            with_target(json!({ "code": script, "world": "main" }), target),
-            DEFAULT_TIMEOUT_MS,
-        )?;
+            with_target(
+                json!({ "code": script, "world": "main", "timeoutMs": inner_ms }),
+                target,
+            ),
+            inner_ms + 5_000,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                if e.contains("超时") || e.contains("timeout") || e.contains("EVAL_TIMEOUT") {
+                    return Err(format!(
+                        "{e}\n恢复建议：如该标签页脚本卡死，可先 reload；仍无响应则 close_tab 后用 new_tab 重新打开，或调大超时秒数（agent browser js '<代码>' <1..60>）。"
+                    ));
+                }
+                return Err(e);
+            }
+        };
         let is_undef = data
             .get("undefined")
             .and_then(Value::as_bool)
@@ -1232,14 +1295,30 @@ impl PilotBrowser {
     }
 
     fn act_upload(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
-        let raw_path = a
-            .get("path")
-            .or_else(|| a.get("file"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if raw_path.is_empty() {
-            return Err("缺少文件路径参数 path（用法：agent browser upload [<@eN|选择器>] <文件路径>）".into());
+        let mut raw_paths: Vec<String> = a
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if raw_paths.is_empty() {
+            let single = a
+                .get("path")
+                .or_else(|| a.get("file"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !single.is_empty() {
+                raw_paths.push(single.to_string());
+            }
+        }
+        if raw_paths.is_empty() {
+            return Err("缺少文件路径参数 path（用法：agent browser upload [<@eN|选择器>] <文件1> [文件2…]）".into());
         }
         let sel = a
             .get("selector")
@@ -1247,26 +1326,53 @@ impl PilotBrowser {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        let (stage_id, filename, mime_type, size) = self.hub.stage_file(std::path::Path::new(raw_path))?;
+        let mut staged = Vec::with_capacity(raw_paths.len());
+        let mut names = Vec::with_capacity(raw_paths.len());
+        let mut total_size: u64 = 0;
+        for p in &raw_paths {
+            let (stage_id, filename, mime_type, size) =
+                self.hub.stage_file(std::path::Path::new(p))?;
+            total_size = total_size.saturating_add(size);
+            names.push(filename.clone());
+            staged.push(json!({
+                "stageId": stage_id,
+                "filename": filename,
+                "mimeType": mime_type,
+            }));
+        }
         let data = self.call(
             "upload",
             with_target(
                 json!({
                     "target": sel,
-                    "stageId": stage_id,
-                    "filename": filename,
-                    "mimeType": mime_type,
+                    "files": staged,
                 }),
                 target,
             ),
             120_000,
         )?;
-        let kb = (size + 1023) / 1024;
+        let kb = (total_size + 1023) / 1024;
+        let target_note = if sel.is_empty() {
+            String::new()
+        } else {
+            format!("（目标 {sel}）")
+        };
+        let text = if names.len() == 1 {
+            format!("已上传文件「{}」（{kb} KB）到上传控件{target_note}", names[0])
+        } else {
+            format!(
+                "已按顺序上传 {} 个文件（{}，共 {kb} KB）到上传控件{target_note}",
+                names.len(),
+                names.join("、")
+            )
+        };
         let mut out = json!({
             "ok": true,
-            "filename": filename,
-            "size": size,
-            "text": format!("已上传文件「{filename}」（{kb} KB）到上传控件"),
+            "filename": names[0],
+            "filenames": names,
+            "count": names.len(),
+            "size": total_size,
+            "text": text,
         });
         attach_page_meta(&mut out, &data, target.tab);
         Ok(out)

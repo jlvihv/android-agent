@@ -46,6 +46,7 @@
     "[tabindex]:not([tabindex='-1'])",
     "[contenteditable='true']",
     "[contenteditable='']",
+    "[draggable='true']",
   ].join(", ");
 
   const MODAL_SELECTOR = [
@@ -237,8 +238,12 @@
   }
 
   function isMeaningfulInteractive(el, inModal) {
-    if (!isVisible(el)) return false;
     const tag = el.tagName;
+    // 隐藏的 <input type="file"> 在现代前端上传组件里极常见，保留进 backbone 便于 upload 精确指定
+    if (tag === "INPUT" && String(el.type || "").toLowerCase() === "file") {
+      return !el.disabled;
+    }
+    if (!isVisible(el)) return false;
     if (tag === "LABEL") {
       // 仅保留关联表单控件或可点击的 label（如 AntD/TDesign 自定义 radio/checkbox 外壳）
       if (el.getAttribute("for") || el.querySelector("input, select, textarea")) return true;
@@ -278,10 +283,19 @@
   function formatInteractiveLine(el, ref, inModal) {
     const tag = el.tagName.toLowerCase();
     let role = el.getAttribute("role") || (tag === "input" ? `input:${el.type || "text"}` : tag);
-    const label = getLabel(el);
+    let label = getLabel(el);
     const extras = [];
     if (inModal) extras.push("[modal]");
-    if (tag === "input" || tag === "textarea" || tag === "select") {
+    if (tag === "input" && String(el.type || "").toLowerCase() === "file") {
+      extras.push("[file-input]");
+      if (el.multiple) extras.push("[multiple]");
+      if (el.accept) extras.push(`accept="${cleanText(el.accept, 30)}"`);
+      if (!label) {
+        const p = el.parentElement;
+        const hint = cleanText(p?.innerText || p?.parentElement?.innerText || "", 40);
+        if (hint) label = hint;
+      }
+    } else if (tag === "input" || tag === "textarea" || tag === "select") {
       const val = cleanText(el.value || "", 40);
       if (val) extras.push(`value="${val}"`);
       if (el.type === "checkbox" || el.type === "radio") {
@@ -293,6 +307,9 @@
         role = innerInput.type;
         extras.push(innerInput.checked ? "[checked]" : "[unchecked]");
       }
+    }
+    if (el.getAttribute("draggable") === "true") {
+      extras.push("[draggable]");
     }
     const ariaChecked = el.getAttribute("aria-checked");
     if (ariaChecked === "true" && !extras.includes("[checked]")) extras.push("[checked]");
@@ -385,7 +402,8 @@
   // -------------------------------------------------------------------------
 
   const lastPointer = { x: null, y: null };
-  const HUMAN_TYPE_MAX_CHARS = 80;
+  // 超过 24 字（尤其长中文富文本/React 受控表单）直接走极速原生赋值，避免逐字触发重渲染导致 30s 超时
+  const HUMAN_TYPE_MAX_CHARS = 24;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -551,13 +569,19 @@
 
     el.dispatchEvent(new PointerEvent("pointerup", { ...init, button: 0, buttons: 0 }));
     el.dispatchEvent(new MouseEvent("mouseup", { ...init, button: 0, buttons: 0 }));
-    el.click();
+    // SVG/path/use 等非 HTMLElement 没有 .click()；改派发可冒泡 MouseEvent("click")，避免报 el.click is not a function
+    if (typeof el.click === "function") {
+      el.click();
+    } else {
+      el.dispatchEvent(new MouseEvent("click", { ...init, button: 0, buttons: 0, detail: 1 }));
+    }
 
     const waitMs = Math.min(5000, Math.max(0, Number(params.waitMs) || 0));
     if (waitMs > 0) {
       await sleep(waitMs);
     }
 
+    const linkEl = el.closest?.("a[href]");
     const data = {
       clicked: params.target || `${params.x},${params.y}`,
       tag: el.tagName.toLowerCase(),
@@ -565,6 +589,9 @@
       url: location.href,
       title: document.title || "",
     };
+    if (linkEl && linkEl.href) {
+      data.href = linkEl.href;
+    }
     const checkTarget =
       el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")
         ? el
@@ -622,12 +649,22 @@
       isPrimary: true,
     };
 
+    const dragSrc = el.closest?.('[draggable="true"]') || (el.draggable ? el : null);
+    const useHtml5 = Boolean(dragSrc || params.html5);
+    const dt = useHtml5 && typeof DataTransfer === "function" ? new DataTransfer() : null;
+
     const startInit = await movePointerHuman(el, win, sx, sy, fast);
     el.dispatchEvent(new PointerEvent("pointerdown", { ...startInit, button: 0, buttons: 1 }));
     el.dispatchEvent(new MouseEvent("mousedown", { ...startInit, button: 0, buttons: 1 }));
+    if (useHtml5 && dt) {
+      (dragSrc || el).dispatchEvent(
+        new DragEvent("dragstart", { bubbles: true, cancelable: true, clientX: sx, clientY: sy, dataTransfer: dt }),
+      );
+    }
     if (!fast) await sleep(randInt(35, 75));
 
     const steps = Math.max(4, Math.min(40, Number(params.steps) || (fast ? 8 : 16)));
+    let lastOver = null;
     for (let i = 1; i <= steps; i++) {
       const t = i / steps;
       // ease-out 缓动轨迹，更接近真实拖动
@@ -641,6 +678,16 @@
       win.dispatchEvent(new PointerEvent("pointermove", moveInit));
       over.dispatchEvent(new MouseEvent("mousemove", moveInit));
       win.dispatchEvent(new MouseEvent("mousemove", moveInit));
+      if (useHtml5 && dt) {
+        if (over !== lastOver) {
+          if (lastOver) {
+            lastOver.dispatchEvent(new DragEvent("dragleave", { bubbles: true, cancelable: true, clientX: cx, clientY: cy, dataTransfer: dt }));
+          }
+          over.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, clientX: cx, clientY: cy, dataTransfer: dt }));
+          lastOver = over;
+        }
+        over.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, clientX: cx, clientY: cy, dataTransfer: dt }));
+      }
       lastPointer.x = cx;
       lastPointer.y = cy;
       await sleep(fast ? 6 : randInt(12, 24));
@@ -648,6 +695,11 @@
 
     const endInit = { ...baseInit, clientX: ex, clientY: ey, button: 0, buttons: 0 };
     const endTarget = doc.elementFromPoint(ex, ey) || el;
+    if (useHtml5 && dt) {
+      endTarget.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, clientX: ex, clientY: ey, dataTransfer: dt }));
+      endTarget.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: ex, clientY: ey, dataTransfer: dt }));
+      (dragSrc || el).dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true, clientX: ex, clientY: ey, dataTransfer: dt }));
+    }
     el.dispatchEvent(new PointerEvent("pointerup", endInit));
     win.dispatchEvent(new PointerEvent("pointerup", endInit));
     endTarget.dispatchEvent(new MouseEvent("mouseup", endInit));
@@ -1110,29 +1162,37 @@
     }
     const inside = el.querySelector?.('input[type="file"]');
     if (inside) return inside;
-    const parentFile = el.parentElement?.querySelector?.('input[type="file"]');
-    if (parentFile) return parentFile;
-    throw new Error(`目标元素「${raw}」不是文件上传控件，内部也未找到 input[type="file"]`);
+    let cur = el.parentElement;
+    for (let depth = 0; depth < 3 && cur; depth++) {
+      const found = cur.querySelector?.('input[type="file"]');
+      if (found) return found;
+      cur = cur.parentElement;
+    }
+    throw new Error(`目标元素「${raw}」不是文件上传控件，周围也未找到 input[type="file"]`);
   }
 
   function cmdUpload(params = {}) {
-    const filename = String(params.filename || "file").trim() || "file";
-    const mimeType = String(params.mimeType || "application/octet-stream");
-    const b64 = String(params.base64 || "");
-    if (!b64) throw new Error("缺少文件内容");
-
+    const rawList = Array.isArray(params.files) && params.files.length > 0
+      ? params.files
+      : [{ filename: params.filename, mimeType: params.mimeType, base64: params.base64 }];
     const input = findFileInput(params.target);
-    const binStr = atob(b64);
-    const bytes = new Uint8Array(binStr.length);
-    for (let i = 0; i < binStr.length; i++) {
-      bytes[i] = binStr.charCodeAt(i);
-    }
-    const file = new File([bytes], filename, {
-      type: mimeType,
-      lastModified: Date.now(),
-    });
     const dt = new DataTransfer();
-    dt.items.add(file);
+    let totalSize = 0;
+    const names = [];
+    for (const item of rawList) {
+      const filename = String(item?.filename || "file").trim() || "file";
+      const mimeType = String(item?.mimeType || "application/octet-stream");
+      const b64 = String(item?.base64 || "");
+      if (!b64) throw new Error(`文件「${filename}」缺少内容`);
+      const binStr = atob(b64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) {
+        bytes[i] = binStr.charCodeAt(i);
+      }
+      totalSize += bytes.length;
+      names.push(filename);
+      dt.items.add(new File([bytes], filename, { type: mimeType, lastModified: Date.now() }));
+    }
     input.files = dt.files;
     input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
@@ -1140,9 +1200,9 @@
       ok: true,
       data: {
         target: params.target || 'input[type="file"]',
-        filename,
-        size: bytes.length,
-        mimeType,
+        filename: names[0] || "file",
+        filenames: names,
+        size: totalSize,
         filesCount: input.files?.length || 0,
       },
     };

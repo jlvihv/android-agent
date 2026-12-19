@@ -525,11 +525,12 @@ EOT
       "")             usage; exit 2 ;;
     esac
 
-    # 每个动作最多收几个参数，多给就报错。
+    # 每个动作最多收几个参数，多给就报错（upload 支持指定目标 + 多个文件）。
     max=1
     case "$act_" in
       get_readable|back|forward|reload|list_tabs) max=0 ;;
-      drag|type|select|scroll|wait_text|wait_selector) max=2 ;;
+      drag|type|select|scroll|wait_text|wait_selector|js) max=2 ;;
+      upload) max=99 ;;
     esac
     [ $# -le "$max" ] || { echo "agent browser ${act_}：最多 $max 个参数，给了 $# 个" >&2; usage; exit 2; }
 
@@ -587,14 +588,14 @@ EOT
         if [ -n "${1:-}" ]; then int_arg "$1" "browser wait_for_dom_stable"; body="{\"action\":\"wait_for_dom_stable\",\"timeout\":$1}"; else body='{"action":"wait_for_dom_stable"}'; fi ;;
       js)
         [ -n "${1:-}" ] || { usage; exit 2; }
-        body="{\"action\":\"js\",\"script\":\"$(esc "$1")\"}" ;;
+        if [ -n "${2:-}" ]; then int_arg "$2" "browser js"; body="{\"action\":\"js\",\"script\":\"$(esc "$1")\",\"timeout\":$2}"; else body="{\"action\":\"js\",\"script\":\"$(esc "$1")\"}"; fi ;;
       upload)
-        if [ -n "${2:-}" ]; then
-          body="{\"action\":\"upload\",\"selector\":\"$(esc "$1")\",\"path\":\"$(esc "$2")\"}"
-        elif [ -n "${1:-}" ]; then
-          body="{\"action\":\"upload\",\"path\":\"$(esc "$1")\"}"
+        [ $# -ge 1 ] || { echo "用法：agent browser upload [<@eN|选择器>] <文件1> [文件2…]" >&2; exit 2; }
+        if [ $# -ge 2 ] && [ ! -f "$1" ]; then
+          _sel="$1"; shift
+          body="{\"action\":\"upload\",\"selector\":\"$(esc "$_sel")\",\"paths\":$(json_args "$@")}"
         else
-          echo "用法：agent browser upload [<@eN|选择器>] <文件路径>" >&2; exit 2
+          body="{\"action\":\"upload\",\"paths\":$(json_args "$@")}"
         fi ;;
       new_tab)
         if [ -n "${1:-}" ]; then body="{\"action\":\"new_tab\",\"url\":\"$(esc "$1")\"}"; else body='{"action":"new_tab"}'; fi ;;

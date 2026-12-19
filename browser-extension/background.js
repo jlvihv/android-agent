@@ -541,19 +541,24 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-async function compressDataUrl(dataUrl, quality) {
-  if (!quality) return { mimeType: "image/png", dataUrl };
+async function compressDataUrl(dataUrl, quality, targetW = 0, targetH = 0) {
+  if (!quality && !(targetW > 0 && targetH > 0)) {
+    return { mimeType: "image/png", dataUrl, width: 0, height: 0, scaled: false };
+  }
   try {
     const resp = await fetch(dataUrl);
     const blob = await resp.blob();
     const bitmap = await createImageBitmap(blob);
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const shouldScale = targetW > 0 && targetH > 0 && (Math.abs(bitmap.width - targetW) > 2 || Math.abs(bitmap.height - targetH) > 2);
+    const outW = shouldScale ? Math.round(targetW) : bitmap.width;
+    const outH = shouldScale ? Math.round(targetH) : bitmap.height;
+    const canvas = new OffscreenCanvas(outW, outH);
     const ctx = canvas.getContext("2d");
-    ctx.drawImage(bitmap, 0, 0);
+    ctx.drawImage(bitmap, 0, 0, outW, outH);
     bitmap.close();
     const outBlob = await canvas.convertToBlob({
       type: "image/jpeg",
-      quality: Math.max(0.1, Math.min(1, Number(quality) / 100)),
+      quality: Math.max(0.1, Math.min(1, Number(quality || 85) / 100)),
     });
     const buf = await outBlob.arrayBuffer();
     const bytes = new Uint8Array(buf);
@@ -565,9 +570,12 @@ async function compressDataUrl(dataUrl, quality) {
     return {
       mimeType: "image/jpeg",
       dataUrl: `data:image/jpeg;base64,${btoa(binary)}`,
+      width: outW,
+      height: outH,
+      scaled: shouldScale,
     };
   } catch {
-    return { mimeType: "image/png", dataUrl };
+    return { mimeType: "image/png", dataUrl, width: 0, height: 0, scaled: false };
   }
 }
 
@@ -797,7 +805,18 @@ async function dispatchAction(action, params) {
         }
       }
 
-      const processed = await compressDataUrl(rawUrl, params.quality);
+      let vp = { width: 0, height: 0, dpr: 1 };
+      try {
+        const vpRes = await chrome.scripting.executeScript({
+          target: { tabId: tab.id, frameIds: [0] },
+          func: () => ({ width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1 }),
+        });
+        if (vpRes?.[0]?.result) vp = vpRes[0].result;
+      } catch {
+        // ignore
+      }
+
+      const processed = await compressDataUrl(rawUrl, params.quality, vp.width, vp.height);
       addLog("success", "screenshot", `${stag}截取标签 [${tab.id}]`);
       return {
         ok: true,
@@ -805,6 +824,10 @@ async function dispatchAction(action, params) {
           tabId: tab.id,
           title: tab.title || "",
           url: tab.url || "",
+          viewportWidth: vp.width || processed.width || 0,
+          viewportHeight: vp.height || processed.height || 0,
+          dpr: vp.dpr || 1,
+          scaledToViewport: Boolean(processed.scaled || (vp.width > 0 && vp.dpr === 1)),
           mimeType: processed.mimeType,
           dataUrl: processed.dataUrl,
         },
@@ -818,10 +841,11 @@ async function dispatchAction(action, params) {
         throw new Error("当前页面不支持执行脚本（可能是 chrome:// 或空白页）");
       }
       const world = String(params.world || "main").toLowerCase() === "isolated" ? "ISOLATED" : "MAIN";
+      const innerTimeoutMs = Math.max(1000, Math.min(60000, Number(params.timeoutMs) || 25000));
       const results = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
         world,
-        func: async (codeStr) => {
+        func: async (codeStr, limitMs) => {
           try {
             let fn;
             try {
@@ -833,7 +857,12 @@ async function dispatchAction(action, params) {
                 throw syntaxErr;
               }
             }
-            const value = await fn();
+            const value = await Promise.race([
+              fn(),
+              new Promise((_, reject) =>
+                setTimeout(() => reject(new Error(`脚本执行超过 ${Math.round(limitMs / 1000)} 秒未返回`)), limitMs),
+              ),
+            ]);
             return {
               ok: true,
               isUndefined: value === undefined,
@@ -843,7 +872,7 @@ async function dispatchAction(action, params) {
             return { ok: false, error: err?.message || String(err) };
           }
         },
-        args: [params.code],
+        args: [params.code, innerTimeoutMs],
       });
       const evalOut = results?.[0]?.result;
       if (!evalOut) {
@@ -874,25 +903,35 @@ async function dispatchAction(action, params) {
         throw new Error(`当前页面（${tab.url || "空白页"}）不支持文件上传`);
       }
       touchOwnedTab(tab.id);
-      const stageId = String(params.stageId || "").trim();
-      if (!stageId) throw new Error("缺少 stageId");
-      const fileUrl = `${httpBaseFromWsUrl(wsUrl)}/api/browser/upload-file/${encodeURIComponent(stageId)}`;
+      const rawSpecs = Array.isArray(params.files) && params.files.length > 0
+        ? params.files
+        : [{ stageId: params.stageId, filename: params.filename, mimeType: params.mimeType }];
       const headers = authToken ? { Authorization: `Bearer ${authToken}` } : {};
-      const resp = await fetch(fileUrl, { headers });
-      if (!resp.ok) {
-        throw new Error(`读取待上传文件失败（HTTP ${resp.status}）`);
+      const fetched = [];
+      let totalBytes = 0;
+      for (const spec of rawSpecs) {
+        const stageId = String(spec?.stageId || "").trim();
+        if (!stageId) throw new Error("缺少 stageId");
+        const fileUrl = `${httpBaseFromWsUrl(wsUrl)}/api/browser/upload-file/${encodeURIComponent(stageId)}`;
+        const resp = await fetch(fileUrl, { headers });
+        if (!resp.ok) {
+          throw new Error(`读取待上传文件失败（HTTP ${resp.status}）`);
+        }
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        totalBytes += bytes.length;
+        fetched.push({
+          filename: spec?.filename || "file",
+          mimeType: spec?.mimeType || "application/octet-stream",
+          base64: bytesToBase64(bytes),
+        });
       }
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      const base64 = bytesToBase64(bytes);
       const { frameId, innerTarget } = parseFrameTarget(params.target);
       const payload = {
         type: "AAB_DOM_COMMAND",
         action: "upload",
         params: {
           target: innerTarget || "",
-          filename: params.filename || "file",
-          mimeType: params.mimeType || "application/octet-stream",
-          base64,
+          files: fetched,
         },
       };
       let res = await sendToContentScript(tab.id, payload, frameId);
@@ -908,7 +947,7 @@ async function dispatchAction(action, params) {
         }
       }
       if (res?.ok) {
-        addLog("success", "upload", `${stag}[${tab.id}] ${params.filename} (${bytes.length}B)`);
+        addLog("success", "upload", `${stag}[${tab.id}] ${fetched.length}个文件 (${totalBytes}B)`);
       }
       return res || { ok: false, error: "文件上传失败" };
     }
@@ -928,18 +967,11 @@ async function dispatchAction(action, params) {
           const children = await listChildFrames(tab.id);
           for (const f of children) {
             const sub = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, f.frameId).catch(() => null);
-            if (sub?.ok && sub.data && Array.isArray(sub.data.elements) && sub.data.elements.length > 0) {
+            const rawFmt = sub?.ok && typeof sub.data?.formatted === "string" ? sub.data.formatted.trim() : "";
+            const subCount = Number(sub?.data?.count) || 0;
+            if (sub?.ok && (subCount > 0 || rawFmt.includes("@e"))) {
               const prefix = `@f${f.frameId}`;
-              const rewritten = sub.data.elements.map((el) => ({
-                ...el,
-                ref: typeof el.ref === "string" ? el.ref.replace(/^@e/i, `${prefix}e`) : el.ref,
-              }));
-              if (Array.isArray(res.data.elements)) {
-                res.data.elements.push(...rewritten);
-              }
-              res.data.count = (Number(res.data.count) || 0) + rewritten.length;
-              // content.js 返回的是 formatted 字段（pilot.rs 读的也是 formatted）
-              const rawFmt = typeof sub.data.formatted === "string" ? sub.data.formatted.trim() : "";
+              res.data.count = (Number(res.data.count) || 0) + subCount;
               if (rawFmt) {
                 const subFmt = rawFmt.replace(/@e(\d+)/gi, `${prefix}e$1`);
                 res.data.formatted = `${res.data.formatted || ""}\n\n[iframe #${f.frameId} ${f.url}]\n${subFmt}`;
@@ -1001,31 +1033,52 @@ async function dispatchAction(action, params) {
 
       // 坐标 click / drag 命中跨域 iframe 时，沿嵌套层级逐层转发到对应子 frame（最多 3 层）
       if (action === "click" || action === "drag") {
-        const { frameId: initialFrame, innerTarget } = parseFrameTarget(params.target);
-        let curFrame = initialFrame;
-        let curParams = initialFrame !== 0 ? { ...params, target: innerTarget } : { ...params };
-        let res = null;
-        for (let depth = 0; depth < 3; depth++) {
-          res = await sendToContentScript(tab.id, {
-            type: "AAB_DOM_COMMAND",
-            action,
-            params: curParams,
-          }, curFrame);
-          if (!res?.crossOriginIframe) break;
-          const info = res.crossOriginIframe;
-          const child = await matchChildFrame(tab.id, info.src, curFrame);
-          if (!child) {
-            return { ok: false, error: `坐标命中跨域 iframe（${info.src || "未知地址"}），未能匹配到对应子页面` };
+        let openedTab = null;
+        const onCreated = (t) => {
+          if (t && t.id !== tab.id && (t.openerTabId === tab.id || !openedTab)) {
+            openedTab = { id: t.id, url: t.pendingUrl || t.url || "" };
           }
-          curFrame = child.frameId;
-          if (action === "click") {
-            curParams = { ...curParams, target: undefined, x: info.innerX, y: info.innerY };
-          } else {
-            curParams = { ...curParams, x1: info.innerX1, y1: info.innerY1, x2: info.innerX2, y2: info.innerY2 };
+        };
+        if (action === "click") chrome.tabs.onCreated.addListener(onCreated);
+        try {
+          const { frameId: initialFrame, innerTarget } = parseFrameTarget(params.target);
+          let curFrame = initialFrame;
+          let curParams = initialFrame !== 0 ? { ...params, target: innerTarget } : { ...params };
+          let res = null;
+          for (let depth = 0; depth < 3; depth++) {
+            res = await sendToContentScript(tab.id, {
+              type: "AAB_DOM_COMMAND",
+              action,
+              params: curParams,
+            }, curFrame);
+            if (!res?.crossOriginIframe) break;
+            const info = res.crossOriginIframe;
+            const child = await matchChildFrame(tab.id, info.src, curFrame);
+            if (!child) {
+              return { ok: false, error: `坐标命中跨域 iframe（${info.src || "未知地址"}），未能匹配到对应子页面` };
+            }
+            curFrame = child.frameId;
+            if (action === "click") {
+              curParams = { ...curParams, target: undefined, x: info.innerX, y: info.innerY };
+            } else {
+              curParams = { ...curParams, x1: info.innerX1, y1: info.innerY1, x2: info.innerX2, y2: info.innerY2 };
+            }
           }
+          if (action === "click" && res?.ok && res.data) {
+            if (!openedTab) await new Promise((r) => setTimeout(r, 180));
+            if (openedTab) {
+              const latest = await chrome.tabs.get(openedTab.id).catch(() => null);
+              res.data.openedTab = {
+                id: openedTab.id,
+                url: latest?.url || latest?.pendingUrl || openedTab.url || "",
+              };
+            }
+          }
+          if (res?.ok) addLog("info", action, `${stag}[${tab.id}] OK`);
+          return res || { ok: false, error: `页面未响应动作：${action}` };
+        } finally {
+          if (action === "click") chrome.tabs.onCreated.removeListener(onCreated);
         }
-        if (res?.ok) addLog("info", action, `${stag}[${tab.id}] OK`);
-        return res || { ok: false, error: `页面未响应动作：${action}` };
       }
 
       const { frameId, innerTarget } = parseFrameTarget(params.target);
