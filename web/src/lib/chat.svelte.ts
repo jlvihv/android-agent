@@ -155,6 +155,8 @@ export class Live {
 
   /** 本地正连着的那条流（身份，**不在 `$state` 里**，见 `Run` 的注释） */
   #run: Run | null = null;
+  /** 正在等待 `POST /api/chat` 首帧的发送数（阻止 WS `turn` 抢跑 `load()` 导致用户消息双写） */
+  #delivering = 0;
   /** 正在尝试附着 `/api/session/stream` 的请求（用于取消或防重入） */
   #attaching: AbortController | null = null;
   /** 附着失败后的退避截止时间（毫秒时间戳） */
@@ -232,11 +234,11 @@ export class Live {
    * 和**回包里跟流有关的那几件**。
    */
   async load(): Promise<void> {
-    // 本地正连着流（本地才是最新的）/ 还没建会话（服务端那边没有）
-    if (this.busy || this.fresh) return;
+    // 本地正连着流 / 正在等 /api/chat 首帧 / 还没建会话（服务端那边没有）
+    if (this.busy || this.#delivering > 0 || this.fresh) return;
     // 第二个参数是「回包落地时再问一次」：这条请求可能是在发消息**之前**出去的，
-    // 回来时本地已经在收流了 —— 那份回包会把正在写 delta 的气泡换掉（见
-    // `Pager#load` 的 `blocked`）。
+    // 回来时本地已经在等首帧或收流了 —— 那份回包会把服务端刚落库的用户消息先塞进
+    // `messages`，紧接着 `deliver` 又推一条本地用户消息（或把正在写 delta 的气泡换掉）。
     await this.page.load(
       (d: SessionReply) => {
         // 服务端说这个会话在不在跑。**只在本地没连着流时才认**：连着流的时候
@@ -256,12 +258,17 @@ export class Live {
         // 那份只从页面加载后开始算。`last` 没有 = 这个会话还没跑过
         const u = d.usage as (Partial<Usage> & { last?: Usage | null }) | null;
         this.usage = u?.last ? { last: u.last, total: totalsOf(u) } : null;
-        if (d.turnError) this.showTurnError(d.turnError);
       },
-      () => this.busy,
+      () => this.busy || this.#delivering > 0,
+      (d: SessionReply) => {
+        // 必须在窗口套完之后补（且不能被 `unchanged` 跳过），否则刚补上的错误会被
+        // `Pager#load` 随后的 `#setWindow` 整份覆盖掉。
+        if (!d.busy && d.turnError) this.showTurnError(d.turnError);
+      },
     );
     // 服务端仍在跑：自动附着到它的回合流（`/api/session/stream`），升级为逐字流式
-    if (this.kind === "remote") void this.maybeAttach();
+    if (this.kind === "remote" && this.#delivering === 0)
+      void this.maybeAttach();
   }
 
   /**
@@ -276,6 +283,7 @@ export class Live {
       this.fresh ||
       this.#run !== null ||
       this.#attaching !== null ||
+      this.#delivering > 0 ||
       Date.now() < this.#attachRetryAt ||
       this.chat.get(this.sid) !== this
     ) {
@@ -306,6 +314,7 @@ export class Live {
       }
       if (
         this.#run !== null ||
+        this.#delivering > 0 ||
         this.kind !== "remote" ||
         this.sid !== sid ||
         this.chat.get(sid) !== this
@@ -473,6 +482,7 @@ export class Live {
   ): Promise<void> {
     const sid = this.sid;
     const me: Run = { controller: new AbortController() };
+    this.#delivering++;
     const stream = streamFrom(
       "/api/chat",
       { text, id, session: sid, attachments: attachments.map((a) => a.id) },
@@ -482,6 +492,7 @@ export class Live {
     try {
       first = (await stream.next()).value ?? null;
     } catch (e) {
+      this.#delivering--;
       // 连请求都没发出去：把那条虚线气泡撤了，用一条错误消息说清楚（字不能丢）
       this.chat.queue.remove(id);
       this.page.sent++;
@@ -496,6 +507,7 @@ export class Live {
     }
 
     if (isQueued(first)) {
+      this.#delivering--;
       // 排上了：服务端那边已经有它了，这条流到此为止（读完就扔，别挂着连接）
       this.chat.queue.settle(id);
       me.controller.abort();
@@ -521,6 +533,7 @@ export class Live {
     this.messages.push({ id, role: "user", parts, done: true });
     const msg = beginStreaming();
     this.messages.push(msg);
+    this.#delivering--;
     await this.#runStream(me, msg, prepend(first, stream));
   }
 

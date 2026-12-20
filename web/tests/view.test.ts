@@ -507,16 +507,18 @@ describe("新会话第一句：在途的 /api/session 不能冲掉正在流的�
     }) as typeof fetch;
 
     const chat = new Chat();
-    chat.show("");
-    // 发消息：`POST /api/sessions` 建出 id → `#adopt` 里 kind 落到 idle
-    const sent = chat.send("第一句", []);
-    await settle();
+    chat.show("s-new");
+    // 发消息之前就有一份 `/api/session` 在途挂着，同时第二次被 `#inflight` 合并并记下
+    // `#inflightAgain`（模拟切前台 / 轮询 / WS 与发送撞上）。
     const live = chat.get("s-new")!;
-
-    // 首帧还没到：此时 `syncAll`（WS 的 turn_active 会触发）发出去的 /api/session
-    // 在路上挂着。**两次**（syncAll + 一条 turn 事件就是这形状）—— 第二次被
-    // `#inflight` 合并掉并记下 `#inflightAgain`，这是复现的关键那半步。
     const inflight = live.load();
+    await settle();
+    void live.load();
+    await settle();
+    expect(sessionCalls).toBe(1);
+
+    // 用户发消息：`/api/chat` 发出后等待首帧期间，再来的 `live.load()` 直接被 `#delivering` 挡住
+    const sent = chat.send("第一句", []);
     await settle();
     void live.load();
     await settle();
@@ -547,7 +549,7 @@ describe("新会话第一句：在途的 /api/session 不能冲掉正在流的�
     await inflight;
     await settle();
 
-    // 关键：助手气泡还在数组里、还是同一个对象
+    // 关键：助手气泡还在数组里、还是同一个对象，且没有重复用户消息
     expect(live.messages.length).toBe(2);
     expect(live.messages.at(-1)).toBe(assistant);
     expect(live.kind).toBe("live");

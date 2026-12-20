@@ -384,3 +384,197 @@ describe("远端会话自动附着流（/api/session/stream）", () => {
     chat.close();
   });
 });
+
+describe("发送去重与最终错误保留", () => {
+  test("等待 /api/chat 首帧期间 WS 触发 load()：不会出现两条重复用户消息", async () => {
+    const enc = new TextEncoder();
+    let releaseChat!: () => void;
+    const chatReady = new Promise<void>((r) => {
+      releaseChat = r;
+    });
+    let sessionCalls = 0;
+
+    let chatCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/chat")) {
+        await chatReady;
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              chatCtrl = c;
+              c.enqueue(
+                enc.encode('data: {"type":"start","messageId":"m1"}\n\n'),
+              );
+              c.enqueue(
+                enc.encode('data: {"type":"text-start","id":"t1"}\n\n'),
+              );
+              c.enqueue(
+                enc.encode(
+                  'data: {"type":"text-delta","id":"t1","delta":"收到"}\n\n',
+                ),
+              );
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      sessionCalls++;
+      return new Response(
+        JSON.stringify({
+          session: "s-race",
+          messages: [
+            {
+              id: "u0",
+              role: "user",
+              parts: [{ type: "text", id: "u", text: "你好" }],
+              done: true,
+            },
+          ],
+          queued: [],
+          rev: "s-race:0:1:1",
+          busy: true,
+          from: 0,
+          hasMore: false,
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const chat = new Chat();
+    const live = chat.live("s-race");
+    chat.viewing = "s-race";
+
+    const sending = chat.send("你好", []);
+    await wait(10);
+
+    // 模拟 WS turn(active=true) 抢跑触发对账
+    await live.load();
+    expect(sessionCalls).toBe(0);
+
+    releaseChat();
+    await wait(30);
+
+    const userMsgs = live.messages.filter((m) => m.role === "user");
+    expect(userMsgs.length).toBe(1);
+    expect(chat.queuedOf("s-race").length).toBe(0);
+
+    chatCtrl?.enqueue(enc.encode('data: {"type":"finish"}\n\n'));
+    chatCtrl?.enqueue(enc.encode("data: [DONE]\n\n"));
+    chatCtrl?.close();
+    await sending;
+    chat.close();
+  });
+
+  test("QueueMirror#replace 合并时对同 id 的 pending 项去重", () => {
+    const chat = new Chat();
+    chat.queue.add({
+      id: "q-dup",
+      sid: "s1",
+      parts: [{ type: "text", id: "u", text: "排队消息" }],
+      pending: true,
+    });
+    chat.queue.replace("s1", [
+      {
+        id: "q-dup",
+        role: "user",
+        parts: [{ type: "text", id: "u", text: "排队消息" }],
+        done: false,
+      },
+    ]);
+    const list = chat.queuedOf("s1");
+    expect(list.length).toBe(1);
+    expect(list[0].id).toBe("q-dup");
+    chat.close();
+  });
+
+  test("重试 3 次后流以 error 结束：收尾 load() 套完服务端历史后仍保留最终错误", async () => {
+    const enc = new TextEncoder();
+    const errText = "网络连接超时（重试 3 次后仍失败）";
+    let sessionCalls = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/chat")) {
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(
+                enc.encode('data: {"type":"start","messageId":"m1"}\n\n'),
+              );
+              c.enqueue(
+                enc.encode(
+                  'data: {"type":"data-warning","data":{"message":"网络错误，2 秒后重试（第 1/3 次）","transient":true}}\n\n',
+                ),
+              );
+              c.enqueue(
+                enc.encode(
+                  `data: {"type":"error","errorText":${JSON.stringify(errText)}}\n\n`,
+                ),
+              );
+              c.enqueue(enc.encode('data: {"type":"finish"}\n\n'));
+              c.enqueue(enc.encode("data: [DONE]\n\n"));
+              c.close();
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      sessionCalls++;
+      if (sessionCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            session: "s-err",
+            messages: [
+              {
+                id: "u0",
+                role: "user",
+                parts: [{ type: "text", id: "u", text: "帮我查一下" }],
+                done: true,
+              },
+            ],
+            queued: [],
+            rev: "s-err:0:1:1",
+            busy: false,
+            turnError: errText,
+            from: 0,
+            hasMore: false,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          session: "s-err",
+          unchanged: true,
+          queued: [],
+          rev: "s-err:0:1:1",
+          busy: false,
+          turnError: errText,
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const chat = new Chat();
+    const live = chat.live("s-err");
+    chat.viewing = "s-err";
+
+    await chat.send("帮我查一下", []);
+    await wait(50);
+
+    expect(sessionCalls).toBeGreaterThanOrEqual(1);
+    const last = live.messages.at(-1);
+    expect(last?.role).toBe("assistant");
+    expect(last?.parts).toContainEqual({ type: "error", text: errText });
+
+    const countBefore = live.messages.length;
+    await live.load();
+    expect(live.messages.length).toBe(countBefore);
+    expect(live.messages.at(-1)?.parts).toContainEqual({
+      type: "error",
+      text: errText,
+    });
+    chat.close();
+  });
+});

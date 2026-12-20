@@ -307,6 +307,7 @@ export class Pager {
   async load(
     onReply: (d: SessionReply) => boolean | void,
     blocked?: () => boolean,
+    afterApply?: (d: SessionReply) => void,
   ): Promise<void> {
     const sid0 = this.sid();
     const at = this.sent;
@@ -332,31 +333,34 @@ export class Pager {
       // 这份回包还作不作数（路上发过消息、翻了页、会话被丢掉了、本地开始收流了）
       if (blocked?.() || this.#stale(sid0, at, winAt)) return;
       this.rev = d.rev ?? "";
-      // 调用方先处理它关心的（busy / 排队 / 用量 / 错误），再由这里套窗口
-      if (onReply(d) === false) return;
-      // 服务端说没变：连 JSON 里都不带 messages，什么都不用做
-      if (d.unchanged) return;
-      // 到这儿 `#stale()` 已经确认过「还是这条会话、没发过消息、窗口没动」，
-      // 所以 `same` 恒为真、`applyPatch` 的 `stale` 那一支**不可能**再返回。
-      //
-      // 补丁 / 整窗两条路的规则在 `lib/session.ts` 里（有测试盯着，见 `bun test`）。
-      if (d.append) {
-        const r = applyPatch(this.#window(), d, winAt);
-        if (!r.ok) {
-          if (r.why === "mismatch") {
-            // 本地那条和服务端以为的对不上：老老实实重新要一份全量
-            //（`rev = ''` → 下一份是尾部窗口，回来时会按 `from` 接在旧的那段后面）
-            this.rev = "";
-            if (blocked?.()) return;
-            return this.load(onReply, blocked);
+      // 调用方先处理它关心的（busy / 排队 / 用量），再由这里套窗口
+      const apply = onReply(d) !== false;
+      // 服务端说没变：连 JSON 里都不带 messages，窗口不用动
+      if (apply && !d.unchanged) {
+        // 到这儿 `#stale()` 已经确认过「还是这条会话、没发过消息、窗口没动」，
+        // 所以 `same` 恒为真、`applyPatch` 的 `stale` 那一支**不可能**再返回。
+        //
+        // 补丁 / 整窗两条路的规则在 `lib/session.ts` 里（有测试盯着，见 `bun test`）。
+        if (d.append) {
+          const r = applyPatch(this.#window(), d, winAt);
+          if (!r.ok) {
+            if (r.why === "mismatch") {
+              // 本地那条和服务端以为的对不上：老老实实重新要一份全量
+              //（`rev = ''` → 下一份是尾部窗口，回来时会按 `from` 接在旧的那段后面）
+              this.rev = "";
+              if (blocked?.()) return;
+              return this.load(onReply, blocked, afterApply);
+            }
+            return; // 理论上到不了（见上面那段）
           }
-          return; // 理论上到不了（见上面那段）
+          this.#setWindow(r.window);
+        } else {
+          // `reset`：整段换过了（`/api/reset`）。这时 id 会和旧消息撞上，不能合并。
+          this.#setWindow(applyWindow(this.#window(), d, !d.reset));
         }
-        this.#setWindow(r.window);
-      } else {
-        // `reset`：整段换过了（`/api/reset`）。这时 id 会和旧消息撞上，不能合并。
-        this.#setWindow(applyWindow(this.#window(), d, !d.reset));
       }
+      // 窗口套完后再补视图尾部的纯展示状态（如 `turnError`），避免被上面的 `#setWindow` 覆盖
+      afterApply?.(d);
     } catch {
       /* 拉不到就算了 */
     } finally {
@@ -366,7 +370,7 @@ export class Pager {
         if (this.#inflightAgain) {
           this.#inflightAgain = false;
           // 正在收流时别补这一份（见 `blocked` 那段）
-          if (!blocked?.()) void this.load(onReply, blocked);
+          if (!blocked?.()) void this.load(onReply, blocked, afterApply);
         }
       }
     }

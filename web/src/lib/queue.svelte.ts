@@ -53,8 +53,12 @@ export class QueueMirror {
    */
   replace(sid: string, next: Message[]): void {
     // `pending` 的那几条是刚发出去、还没听到回话的，留着 —— 服务端下一份就会
-    // 报上它们（或者它们已经开跑了）。
-    const hoping = this.items.filter((q) => q.pending && q.sid === sid);
+    // 报上它们（或者它们已经开跑了）。服务端已经带上同一 id 时按服务端那份为准，
+    // 避免同一条排队消息在 `settle()` 前后出现两个同 id 气泡。
+    const seen = new Set(next.map((m) => m.id));
+    const hoping = this.items.filter(
+      (q) => q.pending && q.sid === sid && !seen.has(q.id),
+    );
     const merged = [
       ...this.items.filter((q) => q.sid !== sid),
       ...next.map((m): Queued => ({ id: m.id, sid, parts: m.parts })),
