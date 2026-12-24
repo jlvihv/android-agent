@@ -2,8 +2,13 @@
 #
 # 重启电脑上那个核心（改完 Rust 代码要生效时用它）。
 #
-# 顺序讲究：**先编译**（编不动就什么都不做，老核心照旧跑着）→ **等空闲**（别掐掉正在
-# 跑的回合，也就是正在跟你说话的那个）→ 让系统服务重启它 → 验健康。
+# 顺序讲究：**先编译**（前端 `bun run build` → Rust release；编不动就什么都不做，
+# 老核心照旧跑着）→ **等空闲**（别掐掉正在跑的回合，也就是正在跟你说话的那个）→
+# 让系统服务重启它 → 验健康。
+#
+# 为什么前端也要在这里编：release 是**编译期**把 `web/dist` 嵌进 .so 的
+# （`core/src/assets.rs` 的 rust-embed），只跑 cargo 会嵌进上一次的 dist。
+# `--no-build` 两边都不编。
 #
 # 核心归 launchd（macOS）/ systemd 用户服务（Linux）管时**只**走它们，不手动 kill / 起：
 # 手动那套会和它抢端口、抢单实例锁（它有 KeepAlive / Restart=always，会先把旧的核心
@@ -196,6 +201,23 @@ fi
 
 # --- 1. 先编译（失败什么都不动） --------------------------------------------
 if [ "$BUILD" = 1 ]; then
+    # 前端必须先编：release 构建是**编译期**把 `web/dist` 嵌进 .so 的
+    # （`core/src/assets.rs` 的 rust-embed），不先 `bun run build` 的话，
+    # 嵌进去的还是上一次的 dist —— 改了前端重启完跟没改一样。
+    if [ ! -d web/node_modules ]; then
+        log "装前端依赖：bun install --frozen-lockfile"
+        if ! (cd web && bun install --frozen-lockfile) >>"$LOG" 2>&1; then
+            log "❌ 前端依赖安装失败 —— 什么都不动，老核心（pid=$PID）照旧跑着"
+            echo "❌ 前端依赖安装失败，老核心照旧跑着（日志：$LOG）" >&2
+            exit 1
+        fi
+    fi
+    log "编译前端：bun run build"
+    if ! (cd web && bun run build) >>"$LOG" 2>&1; then
+        log "❌ 前端编译失败 —— 什么都不动，老核心（pid=$PID）照旧跑着"
+        echo "❌ 前端编译失败，老核心照旧跑着（日志：$LOG）" >&2
+        exit 1
+    fi
     log "编译中：cargo build --release --bin agent-dev"
     if ! cargo build --release --bin agent-dev --manifest-path core/Cargo.toml >>"$LOG" 2>&1; then
         log "❌ 编译失败 —— 什么都不动，老核心（pid=$PID）照旧跑着"
