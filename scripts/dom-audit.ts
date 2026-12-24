@@ -400,8 +400,17 @@ async function click(desc: string, expr: string) {
 
 const BY_TEXT = (t: string) =>
   `(() => { const b = [...document.querySelectorAll('button')].find(x => x.textContent.trim().startsWith(${JSON.stringify(t)})); if(!b) return 0; b.click(); return 1; })()`;
-const PILL = `(() => { const b = [...document.querySelectorAll('button')].find(x => (x.className||'').includes('max-w-[60%]')); if(!b) return 0; b.click(); return 1; })()`;
+// 会话里的「思考行」和「工具行」都是 button，class 一样（`px-2.5 py-0.5`）。
+// 区分靠子结构：工具行的摘要是直接挂在 button 下的 `<span class="truncate text-sm">`；
+// 思考行是 ThoughtLine（外层 span 是 `flex min-w-0 flex-1 text-sm`，不带 truncate）。
+// 以前按 class 一把抓，`.find` 拿到的永远是第一个（思考行）—— 工具面板根本没打开过。
+const TOOL_ROW = `(() => { const b = [...document.querySelectorAll('button')].find(x => (x.className||'').includes('px-2.5 py-0.5') && [...x.children].some(c => c.tagName === 'SPAN' && (c.className||'').includes('truncate'))); if(!b) return 0; b.click(); return 1; })()`;
+const REASONING_ROW = `(() => { const b = [...document.querySelectorAll('button')].find(x => (x.className||'').includes('px-2.5 py-0.5') && ![...x.children].some(c => c.tagName === 'SPAN' && (c.className||'').includes('truncate'))); if(!b) return 0; b.click(); return 1; })()`;
+// 模型药丸按 title 找：宽度 class（以前是 `max-w-[60%]`，现在是 `max-w-[52%]`）不该当选择器。
+const PILL = `(() => { const b = document.querySelector('button[title="模型 / 思考强度"]'); if(!b) return 0; b.click(); return 1; })()`;
 const CLOSE = `document.querySelector('button[aria-label="关闭"]')?.click(), 1`;
+// 抽屉的遮罩是 `z-40 bg-scrim`（以前是 `bg-black/50`）；Sheet 的遮罩是 `z-[55] bg-scrim`。
+const CLOSE_DRAWER = `document.querySelector('button[aria-label="关闭"][class*="z-40"]')?.click(), 1`;
 
 /** 走真 UI 的路径发一条消息：填 textarea（触发 Svelte 的 bind:value）+ 点发送。 */
 async function sendMessage(text: string) {
@@ -497,10 +506,11 @@ if (SNAPSHOT || DIFF) {
 await sendMessage("渲染一下夹具内容");
 await audit("主界面 · 夹具（思考行 + 工具行 + Markdown 各种块级结构）");
 
-await click(
-  "工具行",
-  `(() => { const b = [...document.querySelectorAll('button')].find(x => (x.className||'').includes('px-2.5 py-0.5')); if(!b) return 0; b.click(); return 1; })()`,
-);
+await click("思考行", REASONING_ROW);
+await audit("思考面板（Sheet）");
+await click("遮罩关闭", CLOSE);
+await wait(600);
+await click("工具行", TOOL_ROW);
 await audit("工具面板（Sheet）");
 await click("遮罩关闭", CLOSE);
 await wait(600);
@@ -572,10 +582,7 @@ if (!QUIET_PANELS) {
     `document.querySelector('button[aria-label="返回"]')?.click(), 1`,
   );
   await wait(600);
-  await click(
-    "关抽屉",
-    `(() => { const b = [...document.querySelectorAll('button[aria-label="关闭"]')].find(x => (x.className||'').includes('bg-black/50')); if(!b) return 0; b.click(); return 1; })()`,
-  );
+  await click("关抽屉", CLOSE_DRAWER);
   await wait(600);
   await click(
     "附件 +",
