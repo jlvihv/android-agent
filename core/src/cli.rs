@@ -786,7 +786,8 @@ const SCHEDULE_BODY: &str = r#"    shift || true
     _body="{\"argv\":$(json_args "$@"),\"session\":\"$(esc "${AGENT_SESSION_ID:-}")\"}"
     say "$(post /api/schedule "$_body")""#;
 
-const MEMORY_HELP: &str = "  agent memory list [主题]                      查看跨会话记忆与各主题配额\n\
+const MEMORY_HELP: &str =
+    "  agent memory list [主题]                      查看跨会话记忆与各主题配额\n\
   agent memory search <关键词…> [--topic 主题]  按关键词检索记忆\n\
   agent memory save <主题> <内容> [--pin]       保存全局记忆（≤140 字；满额先 update 合并或 del）\n\
   agent memory update <ID> <新内容> [--topic 主题] [--pin|--unpin]  修改/合并已有记忆\n\

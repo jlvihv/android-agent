@@ -21,10 +21,6 @@ pub(crate) mod browser_js;
 /// 浏览器动作的结果 → 人话（标签表 / readable / 沙箱地址改写 / 取消钩子）。
 /// 见模块说明：这一块和 `Core` 的生命周期无关，单独一个文件。
 pub(crate) mod browser_reply;
-/// 桌面上的浏览器：内置 WebSocket Bridge（`/api/browser/ws`）+ 本机 Chrome 扩展。
-/// 安卓那边是壳里的 WebView（`BrowserController.kt`），用不到这个模块 —— 别把它编进 .so。
-#[cfg(not(target_os = "android"))]
-pub(crate) mod pilot;
 pub(crate) mod cli;
 pub(crate) mod db;
 pub(crate) mod demo;
@@ -47,6 +43,10 @@ pub(crate) mod models;
 pub(crate) mod notify;
 pub(crate) mod openai;
 pub(crate) mod phone;
+/// 桌面上的浏览器：内置 WebSocket Bridge（`/api/browser/ws`）+ 本机 Chrome 扩展。
+/// 安卓那边是壳里的 WebView（`BrowserController.kt`），用不到这个模块 —— 别把它编进 .so。
+#[cfg(not(target_os = "android"))]
+pub(crate) mod pilot;
 pub(crate) mod plain;
 pub mod platform;
 pub mod prompt;
@@ -621,11 +621,7 @@ impl Core {
         if let Some(shot) = v.get("image").and_then(|i| i.as_str()) {
             let shot = shot.to_string();
             if !shot.is_empty() {
-                let text = v
-                    .get("text")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .trim();
+                let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
                 let merged = if text.is_empty() {
                     format!("截图路径：{shot}")
                 } else {
@@ -913,10 +909,8 @@ impl Core {
         let path = path.to_string();
         let content = content.to_string();
         let workdir = workdir.map(std::path::Path::to_path_buf);
-        tokio::task::spawn_blocking(move || {
-            sb.create_file_in(&path, &content, workdir.as_deref())
-        })
-        .await?
+        tokio::task::spawn_blocking(move || sb.create_file_in(&path, &content, workdir.as_deref()))
+            .await?
     }
 
     /// 写入文件（`write` 工具：新建或整文件覆写）。同步本地 I/O，包一层 `spawn_blocking`。
@@ -941,10 +935,8 @@ impl Core {
         let path = path.to_string();
         let content = content.to_string();
         let workdir = workdir.map(std::path::Path::to_path_buf);
-        tokio::task::spawn_blocking(move || {
-            sb.write_file_in(&path, &content, workdir.as_deref())
-        })
-        .await?
+        tokio::task::spawn_blocking(move || sb.write_file_in(&path, &content, workdir.as_deref()))
+            .await?
     }
 
     pub fn port(&self) -> u16 {

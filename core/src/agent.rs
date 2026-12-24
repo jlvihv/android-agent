@@ -3699,7 +3699,10 @@ async fn execute_tool(
         return match core.write_file_in(path, content, workdir.as_deref()).await {
             Ok(w) => {
                 let verb = if w.existed { "已覆写" } else { "已创建" };
-                ToolOutcome::text(format!("{verb} {path}（{} 行 / {} 字节）", w.lines, w.bytes))
+                ToolOutcome::text(format!(
+                    "{verb} {path}（{} 行 / {} 字节）",
+                    w.lines, w.bytes
+                ))
             }
             Err(e) => ToolOutcome::error(format!("{e:#}")),
         };
@@ -4801,8 +4804,8 @@ mod bench_search {
     #[test]
     fn responses_request_sets_prompt_cache_key_from_provider_session() {
         let sess = ChatSession::new();
-        let req = build_responses_request(&sess, Platform::Macos, "gpt-5", true, true, None)
-            .unwrap();
+        let req =
+            build_responses_request(&sess, Platform::Macos, "gpt-5", true, true, None).unwrap();
         assert_eq!(
             req.prompt_cache_key.as_deref(),
             Some(sess.provider_session.as_str())

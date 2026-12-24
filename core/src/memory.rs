@@ -121,8 +121,52 @@ pub fn normalize_content(raw: &str) -> Result<String> {
 }
 
 pub fn short_id(id: &str) -> &str {
-    let n = id.len().min(8);
-    &id[..n]
+    prefix_of(id, MIN_PREFIX)
+}
+
+/// 展示用最短前缀的下限。
+const MIN_PREFIX: usize = 8;
+
+fn prefix_of(id: &str, n: usize) -> &str {
+    match id.char_indices().nth(n) {
+        Some((idx, _)) => &id[..idx],
+        None => id,
+    }
+}
+
+/// 一批记忆的展示用前缀表：每条取**能唯一区分**的最短前缀（≥8 位）。
+///
+/// 为什么不能固定取 8 位：记忆 ID 曾用 UUIDv7，前 8 位只是时间戳的高位，同一秒内连续
+/// 保存的多条会撞成同一个前缀，复制 `agent memory list` 里的 ID 去 `update`/`del` 就会
+/// 报「匹配到多条」。撞了就把这条的前缀加长到能唯一定位为止，保证展示出来的 ID 直接可用。
+pub struct DisplayIds {
+    map: std::collections::HashMap<String, String>,
+}
+
+impl DisplayIds {
+    pub fn new(rows: &[MemoryRow]) -> Self {
+        let mut map = std::collections::HashMap::with_capacity(rows.len());
+        for r in rows {
+            let mut n = MIN_PREFIX;
+            let total = r.id.chars().count();
+            while n < total {
+                let prefix = prefix_of(&r.id, n);
+                let dup = rows
+                    .iter()
+                    .any(|o| o.id != r.id && o.id.starts_with(prefix));
+                if !dup {
+                    break;
+                }
+                n += 1;
+            }
+            map.insert(r.id.clone(), prefix_of(&r.id, n).to_string());
+        }
+        Self { map }
+    }
+
+    pub fn get<'a>(&'a self, id: &'a str) -> &'a str {
+        self.map.get(id).map(String::as_str).unwrap_or(short_id(id))
+    }
 }
 
 fn now_ms() -> u64 {
@@ -140,17 +184,16 @@ fn resolve_active<'a>(rows: &'a [MemoryRow], id_or_prefix: &str) -> Result<&'a M
     if let Some(exact) = rows.iter().find(|r| r.id == key) {
         return Ok(exact);
     }
-    let matches: Vec<&MemoryRow> = rows
-        .iter()
-        .filter(|r| r.id.starts_with(key))
-        .collect();
+    let matches: Vec<&MemoryRow> = rows.iter().filter(|r| r.id.starts_with(key)).collect();
     match matches.len() {
         0 => bail!("没找到 ID 为 `{key}` 的记忆（可用 agent memory list 查看）"),
         1 => Ok(matches[0]),
         _ => {
+            let shown: Vec<MemoryRow> = matches.iter().map(|r| (*r).clone()).collect();
+            let ids = DisplayIds::new(&shown);
             let candidates = matches
                 .iter()
-                .map(|r| format!("{}({})", short_id(&r.id), r.topic))
+                .map(|r| format!("{}({})", ids.get(&r.id), r.topic))
                 .collect::<Vec<_>>()
                 .join(", ");
             bail!("前缀 `{key}` 匹配到多条记忆：{candidates}，请多写几位 ID");
@@ -160,9 +203,10 @@ fn resolve_active<'a>(rows: &'a [MemoryRow], id_or_prefix: &str) -> Result<&'a M
 
 fn format_topic_items(rows: &[MemoryRow], topic: &str) -> String {
     let mut out = String::new();
+    let ids = DisplayIds::new(rows);
     for r in rows.iter().filter(|r| r.topic == topic) {
         let pin = if r.pinned { " [置顶]" } else { "" };
-        let _ = writeln!(out, "- [{}]{pin} {}", short_id(&r.id), r.content);
+        let _ = writeln!(out, "- [{}]{pin} {}", ids.get(&r.id), r.content);
     }
     out.trim_end().to_string()
 }
@@ -175,10 +219,14 @@ pub enum SaveOutcome {
     Refreshed(MemoryRow),
 }
 
-pub fn save_memory(db: &Db, topic_raw: &str, content_raw: &str, pinned: bool) -> Result<SaveOutcome> {
-    let spec = topic_spec(topic_raw).ok_or_else(|| {
-        anyhow!("未知主题 `{topic_raw}`，可选主题：{}", valid_topics_hint())
-    })?;
+pub fn save_memory(
+    db: &Db,
+    topic_raw: &str,
+    content_raw: &str,
+    pinned: bool,
+) -> Result<SaveOutcome> {
+    let spec = topic_spec(topic_raw)
+        .ok_or_else(|| anyhow!("未知主题 `{topic_raw}`，可选主题：{}", valid_topics_hint()))?;
     let content = normalize_content(content_raw)?;
     let active = db.list_memories(false)?;
     let now = now_ms();
@@ -210,7 +258,8 @@ pub fn save_memory(db: &Db, topic_raw: &str, content_raw: &str, pinned: bool) ->
     }
 
     let row = MemoryRow {
-        id: Uuid::now_v7().to_string(),
+        // v4 随机：前缀天然不撞（v7 的时间戳前缀会让同秒连续写入的多条显示成同一个短 ID）
+        id: Uuid::new_v4().to_string(),
         topic: spec.id.to_string(),
         content,
         pinned,
@@ -237,9 +286,8 @@ pub fn update_memory(
         next.content = normalize_content(raw)?;
     }
     if let Some(t_raw) = new_topic_raw {
-        let spec = topic_spec(t_raw).ok_or_else(|| {
-            anyhow!("未知主题 `{t_raw}`，可选主题：{}", valid_topics_hint())
-        })?;
+        let spec = topic_spec(t_raw)
+            .ok_or_else(|| anyhow!("未知主题 `{t_raw}`，可选主题：{}", valid_topics_hint()))?;
         if spec.id != cur.topic {
             let target_count = active.iter().filter(|r| r.topic == spec.id).count();
             if target_count >= spec.limit {
@@ -322,6 +370,7 @@ pub fn render_session_context(db: &Db) -> Option<String> {
             .then_with(|| b.updated_at.cmp(&a.updated_at))
     });
 
+    let ids = DisplayIds::new(&active);
     let mut core_lines = Vec::new();
     let mut used_chars = 0usize;
     let mut omitted_core = 0usize;
@@ -332,7 +381,7 @@ pub fn render_session_context(db: &Db) -> Option<String> {
             continue;
         }
         let pin = if r.pinned { "*" } else { "" };
-        let line = format!("- [{}]({}{pin}) {}", short_id(&r.id), r.topic, r.content);
+        let line = format!("- [{}]({}{pin}) {}", ids.get(&r.id), r.topic, r.content);
         let len = line.chars().count() + 1;
         if used_chars + len > MAX_INJECT_CHARS {
             omitted_core += 1;
@@ -504,10 +553,17 @@ pub async fn cli_run(st: Arc<AppState>, argv: Vec<String>) -> Result<String> {
             if hits.is_empty() {
                 return Ok(format!("没有找到包含「{q}」的记忆。"));
             }
+            let ids = DisplayIds::new(&hits);
             let mut out = format!("找到 {} 条相关记忆：\n", hits.len());
             for r in hits {
                 let pin = if r.pinned { " [置顶]" } else { "" };
-                let _ = writeln!(out, "- [{}] ({}){pin} {}", short_id(&r.id), r.topic, r.content);
+                let _ = writeln!(
+                    out,
+                    "- [{}] ({}){pin} {}",
+                    ids.get(&r.id),
+                    r.topic,
+                    r.content
+                );
             }
             Ok(out.trim_end().to_string())
         }
@@ -522,7 +578,10 @@ pub async fn cli_run(st: Arc<AppState>, argv: Vec<String>) -> Result<String> {
                 }
             }
             if positional.len() < 2 {
-                bail!("用法：agent memory save <主题> <内容> [--pin]\n可选主题：{}", valid_topics_hint());
+                bail!(
+                    "用法：agent memory save <主题> <内容> [--pin]\n可选主题：{}",
+                    valid_topics_hint()
+                );
             }
             let topic = &positional[0];
             let content = positional[1..].join(" ");
@@ -530,26 +589,27 @@ pub async fn cli_run(st: Arc<AppState>, argv: Vec<String>) -> Result<String> {
             trigger_bg_sync(&st);
             match outcome {
                 SaveOutcome::Created(r) => {
-                    let count = db
-                        .list_memories(false)?
-                        .iter()
-                        .filter(|m| m.topic == r.topic)
-                        .count();
+                    let all = db.list_memories(false)?;
+                    let ids = DisplayIds::new(&all);
+                    let count = all.iter().filter(|m| m.topic == r.topic).count();
                     let limit = topic_spec(&r.topic).map_or(0, |t| t.limit);
                     Ok(format!(
                         "已保存 [{}] ({} {count}/{limit}){}：{}",
-                        short_id(&r.id),
+                        ids.get(&r.id),
                         r.topic,
                         if r.pinned { " [置顶]" } else { "" },
                         r.content
                     ))
                 }
-                SaveOutcome::Refreshed(r) => Ok(format!(
-                    "已有相同记忆 [{}] ({})，已刷新时间：{}",
-                    short_id(&r.id),
-                    r.topic,
-                    r.content
-                )),
+                SaveOutcome::Refreshed(r) => {
+                    let ids = DisplayIds::new(&db.list_memories(false)?);
+                    Ok(format!(
+                        "已有相同记忆 [{}] ({})，已刷新时间：{}",
+                        ids.get(&r.id),
+                        r.topic,
+                        r.content
+                    ))
+                }
             }
         }
         "update" | "edit" => {
@@ -589,9 +649,10 @@ pub async fn cli_run(st: Arc<AppState>, argv: Vec<String>) -> Result<String> {
             }
             let r = update_memory(&db, id, content.as_deref(), new_topic.as_deref(), pinned)?;
             trigger_bg_sync(&st);
+            let ids = DisplayIds::new(&db.list_memories(false)?);
             Ok(format!(
                 "已更新 [{}] ({}){}：{}",
-                short_id(&r.id),
+                ids.get(&r.id),
                 r.topic,
                 if r.pinned { " [置顶]" } else { "" },
                 r.content
@@ -603,9 +664,10 @@ pub async fn cli_run(st: Arc<AppState>, argv: Vec<String>) -> Result<String> {
             };
             let r = delete_memory(&db, id)?;
             trigger_bg_sync(&st);
+            let ids = DisplayIds::new(&db.list_memories(false)?);
             Ok(format!(
                 "已删除 [{}] ({})：{}",
-                short_id(&r.id),
+                ids.get(&r.id),
                 r.topic,
                 r.content
             ))
@@ -616,7 +678,13 @@ pub async fn cli_run(st: Arc<AppState>, argv: Vec<String>) -> Result<String> {
             };
             let r = update_memory(&db, id, None, None, Some(true))?;
             trigger_bg_sync(&st);
-            Ok(format!("已置顶 [{}] ({})：{}", short_id(&r.id), r.topic, r.content))
+            let ids = DisplayIds::new(&db.list_memories(false)?);
+            Ok(format!(
+                "已置顶 [{}] ({})：{}",
+                ids.get(&r.id),
+                r.topic,
+                r.content
+            ))
         }
         "unpin" => {
             let Some(id) = argv.get(1) else {
@@ -624,9 +692,10 @@ pub async fn cli_run(st: Arc<AppState>, argv: Vec<String>) -> Result<String> {
             };
             let r = update_memory(&db, id, None, None, Some(false))?;
             trigger_bg_sync(&st);
+            let ids = DisplayIds::new(&db.list_memories(false)?);
             Ok(format!(
                 "已取消置顶 [{}] ({})：{}",
-                short_id(&r.id),
+                ids.get(&r.id),
                 r.topic,
                 r.content
             ))
@@ -660,7 +729,11 @@ fn format_topics_overview(db: &Db) -> Result<String> {
     let mut out = format!("跨会话记忆主题与配额（单条 ≤ {MAX_CHARS} 字）：\n");
     for t in TOPICS {
         let count = active.iter().filter(|r| r.topic == t.id).count();
-        let mode = if t.always_inject { "常驻首轮" } else { "按需查询" };
+        let mode = if t.always_inject {
+            "常驻首轮"
+        } else {
+            "按需查询"
+        };
         let _ = writeln!(
             out,
             "- {}（{}）：{}/{} [{}] — {}",
@@ -673,9 +746,8 @@ fn format_topics_overview(db: &Db) -> Result<String> {
 fn format_list(db: &Db, topic_raw: Option<&str>) -> Result<String> {
     let active = db.list_memories(false)?;
     if let Some(t_raw) = topic_raw {
-        let spec = topic_spec(t_raw).ok_or_else(|| {
-            anyhow!("未知主题 `{t_raw}`，可选主题：{}", valid_topics_hint())
-        })?;
+        let spec = topic_spec(t_raw)
+            .ok_or_else(|| anyhow!("未知主题 `{t_raw}`，可选主题：{}", valid_topics_hint()))?;
         let items: Vec<&MemoryRow> = active.iter().filter(|r| r.topic == spec.id).collect();
         let over = if items.len() > spec.limit {
             "（离线同步超额，下次写入前请合并或删除旧条）"
@@ -695,9 +767,10 @@ fn format_list(db: &Db, topic_raw: Option<&str>) -> Result<String> {
             items.len(),
             spec.limit
         );
+        let ids = DisplayIds::new(&active);
         for r in items {
             let pin = if r.pinned { " [置顶]" } else { "" };
-            let _ = writeln!(out, "- [{}]{pin} {}", short_id(&r.id), r.content);
+            let _ = writeln!(out, "- [{}]{pin} {}", ids.get(&r.id), r.content);
         }
         return Ok(out.trim_end().to_string());
     }
@@ -709,6 +782,7 @@ fn format_list(db: &Db, topic_raw: Option<&str>) -> Result<String> {
         ));
     }
 
+    let ids = DisplayIds::new(&active);
     let mut out = String::new();
     for spec in TOPICS {
         let items: Vec<&MemoryRow> = active.iter().filter(|r| r.topic == spec.id).collect();
@@ -730,7 +804,7 @@ fn format_list(db: &Db, topic_raw: Option<&str>) -> Result<String> {
         } else {
             for r in items {
                 let pin = if r.pinned { " [置顶]" } else { "" };
-                let _ = writeln!(out, "- [{}]{pin} {}", short_id(&r.id), r.content);
+                let _ = writeln!(out, "- [{}]{pin} {}", ids.get(&r.id), r.content);
             }
         }
     }
@@ -788,14 +862,78 @@ mod tests {
     }
 
     #[test]
+    fn display_ids_stay_unique_when_short_prefixes_collide() {
+        let db = mem_db();
+        // 模拟旧 UUIDv7 同秒连续写入：前 8 位完全相同
+        for (i, (tail, topic)) in [
+            ("2330-7014-b0ce-7f9ba337baa8", "project"),
+            ("2342-7072-afe5-03b075413202", "preference"),
+            ("2354-7426-93c4-833d66541501", "device"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            db.upsert_memory(&MemoryRow {
+                id: format!("01a2a289-{tail}"),
+                topic: topic.to_string(),
+                content: format!("条目 {i}"),
+                pinned: false,
+                created_at: 1,
+                updated_at: 1 + i as u64,
+                deleted_at: None,
+            })
+            .unwrap();
+        }
+        let active = db.list_memories(false).unwrap();
+        let ids = DisplayIds::new(&active);
+        let mut shown: Vec<&str> = active.iter().map(|r| ids.get(&r.id)).collect();
+        shown.sort();
+        shown.dedup();
+        assert_eq!(shown.len(), 3, "展示前缀应互不相同：{shown:?}");
+
+        // 每个展示前缀都能唯一定位，且用它能精确改到那一条
+        for r in &active {
+            let p = ids.get(&r.id);
+            let hits: Vec<&MemoryRow> = active.iter().filter(|o| o.id.starts_with(p)).collect();
+            assert_eq!(hits.len(), 1, "前缀 {p} 不唯一");
+            assert_eq!(hits[0].id, r.id);
+        }
+        let target = active.iter().find(|r| r.content == "条目 1").unwrap();
+        let updated =
+            update_memory(&db, ids.get(&target.id), Some("改过的条目 1"), None, None).unwrap();
+        assert_eq!(updated.id, target.id);
+    }
+
+    #[test]
+    fn new_memories_use_random_v4_ids() {
+        let db = mem_db();
+        for i in 0..5 {
+            save_memory(&db, "lesson", &format!("经验 {i}"), false).unwrap();
+        }
+        let active = db.list_memories(false).unwrap();
+        let mut prefixes: Vec<&str> = active.iter().map(|r| short_id(&r.id)).collect();
+        prefixes.sort();
+        prefixes.dedup();
+        assert_eq!(prefixes.len(), 5, "前 8 位不应撞（v7 时间戳前缀会撞）");
+    }
+
+    #[test]
     fn update_and_delete_work_with_short_prefix_and_tombstone() {
         let db = mem_db();
-        let row = match save_memory(&db, "lesson", "浏览器用完记得关标签页", false).unwrap() {
+        let row = match save_memory(&db, "lesson", "浏览器用完记得关标签页", false).unwrap()
+        {
             SaveOutcome::Created(r) => r,
             _ => unreachable!(),
         };
         let prefix = short_id(&row.id).to_string();
-        let updated = update_memory(&db, &prefix, Some("每个任务只用一个 session 并关闭标签页"), None, Some(true)).unwrap();
+        let updated = update_memory(
+            &db,
+            &prefix,
+            Some("每个任务只用一个 session 并关闭标签页"),
+            None,
+            Some(true),
+        )
+        .unwrap();
         assert_eq!(updated.id, row.id);
         assert!(updated.pinned);
         assert!(updated.updated_at > row.updated_at);
@@ -863,7 +1001,9 @@ mod tests {
         let linux_active = linux.list_memories(false).unwrap();
         assert_eq!(phone_active.len(), 2);
         assert_eq!(linux_active.len(), 2);
-        assert!(phone_active.iter().any(|r| r.id == shared.id && r.content == "更新后的偏好"));
+        assert!(phone_active
+            .iter()
+            .any(|r| r.id == shared.id && r.content == "更新后的偏好"));
         assert!(linux_active.iter().any(|r| r.id == phone_only.id));
         assert!(!phone_active.iter().any(|r| r.id == to_del.id));
     }

@@ -71,19 +71,43 @@ pub const ACTIONS: &[&str] = &[
 // ---------------------------------------------------------------------------
 
 const BUNDLED_EXT_FILES: &[(&str, &str)] = &[
-    ("manifest.json", include_str!("../../browser-extension/manifest.json")),
-    ("background.js", include_str!("../../browser-extension/background.js")),
-    ("content.js", include_str!("../../browser-extension/content.js")),
-    ("sidepanel.html", include_str!("../../browser-extension/sidepanel.html")),
-    ("sidepanel.js", include_str!("../../browser-extension/sidepanel.js")),
-    ("sidepanel.css", include_str!("../../browser-extension/sidepanel.css")),
+    (
+        "manifest.json",
+        include_str!("../../browser-extension/manifest.json"),
+    ),
+    (
+        "background.js",
+        include_str!("../../browser-extension/background.js"),
+    ),
+    (
+        "content.js",
+        include_str!("../../browser-extension/content.js"),
+    ),
+    (
+        "sidepanel.html",
+        include_str!("../../browser-extension/sidepanel.html"),
+    ),
+    (
+        "sidepanel.js",
+        include_str!("../../browser-extension/sidepanel.js"),
+    ),
+    (
+        "sidepanel.css",
+        include_str!("../../browser-extension/sidepanel.css"),
+    ),
 ];
 
 /// 对内嵌的扩展资产计算稳定 64 位指纹（FNV-1a），用于判断是否需要同步及通知扩展热重载。
 pub fn bundled_extension_hash() -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for (name, body) in BUNDLED_EXT_FILES {
-        for b in name.as_bytes().iter().chain(b"\0").chain(body.as_bytes()).chain(b"\0") {
+        for b in name
+            .as_bytes()
+            .iter()
+            .chain(b"\0")
+            .chain(body.as_bytes())
+            .chain(b"\0")
+        {
             h ^= u64::from(*b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
@@ -109,7 +133,9 @@ pub fn sync_extension_dir(dir: &std::path::Path) -> std::io::Result<String> {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.get("hash").and_then(Value::as_str).map(str::to_string))
         .is_some_and(|h| h == hash)
-        && BUNDLED_EXT_FILES.iter().all(|(name, _)| dir.join(name).is_file());
+        && BUNDLED_EXT_FILES
+            .iter()
+            .all(|(name, _)| dir.join(name).is_file());
     if already_synced {
         return Ok(hash);
     }
@@ -124,7 +150,10 @@ pub fn sync_extension_dir(dir: &std::path::Path) -> std::io::Result<String> {
     }
     let version = bundled_extension_version();
     let info = json!({ "version": version, "hash": hash });
-    std::fs::write(&info_path, serde_json::to_string_pretty(&info).unwrap_or_default())?;
+    std::fs::write(
+        &info_path,
+        serde_json::to_string_pretty(&info).unwrap_or_default(),
+    )?;
     Ok(hash)
 }
 
@@ -179,7 +208,10 @@ impl PilotHub {
     }
 
     /// 暂存一个待上传的本地文件（一次性读取，有效期 2 分钟，上限 50MB），供扩展拉取。
-    pub fn stage_file(&self, path: &std::path::Path) -> Result<(String, String, String, u64), String> {
+    pub fn stage_file(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<(String, String, String, u64), String> {
         const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
         let meta = std::fs::metadata(path)
             .map_err(|e| format!("找不到待上传文件 {}：{e}", path.display()))?;
@@ -260,10 +292,7 @@ impl PilotHub {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|g| g.tx.is_some())
-            .unwrap_or(false)
+        self.inner.lock().map(|g| g.tx.is_some()).unwrap_or(false)
     }
 
     pub fn status(&self) -> Value {
@@ -341,16 +370,15 @@ impl PilotHub {
                         g.version = ver.clone();
                         g.ext_hash = ext_hash.clone();
                         let hash_stale = !g.expected_hash.is_empty() && ext_hash != g.expected_hash;
-                        let ver_stale =
-                            !g.expected_version.is_empty() && ver != g.expected_version;
+                        let ver_stale = !g.expected_version.is_empty() && ver != g.expected_version;
                         if hash_stale || ver_stale {
                             let reload_key = format!("{}:{}", g.expected_version, g.expected_hash);
-                            let recently_sent = g.reload_sent_for.as_ref().is_some_and(|(k, at)| {
-                                k == &reload_key && at.elapsed() < Duration::from_secs(30)
-                            });
+                            let recently_sent =
+                                g.reload_sent_for.as_ref().is_some_and(|(k, at)| {
+                                    k == &reload_key && at.elapsed() < Duration::from_secs(30)
+                                });
                             if !recently_sent {
-                                g.reload_sent_for =
-                                    Some((reload_key, std::time::Instant::now()));
+                                g.reload_sent_for = Some((reload_key, std::time::Instant::now()));
                                 should_reload =
                                     Some((g.expected_version.clone(), g.expected_hash.clone()));
                             }
@@ -361,8 +389,16 @@ impl PilotHub {
                     tracing::info!(
                         "检测到 Chrome 扩展版本落后（当前=v{}/{}，期望=v{}/{}），已通知自动热重载",
                         if ver.is_empty() { "?" } else { &ver },
-                        if ext_hash.is_empty() { "none" } else { &ext_hash },
-                        if expected_ver.is_empty() { "?" } else { &expected_ver },
+                        if ext_hash.is_empty() {
+                            "none"
+                        } else {
+                            &ext_hash
+                        },
+                        if expected_ver.is_empty() {
+                            "?"
+                        } else {
+                            &expected_ver
+                        },
                         expected_hash,
                     );
                     return Some(
@@ -394,11 +430,7 @@ impl PilotHub {
                             .get("error")
                             .and_then(Value::as_str)
                             .unwrap_or("Chrome 扩展执行失败");
-                        let hint = msg
-                            .get("hint")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
+                        let hint = msg.get("hint").and_then(Value::as_str).unwrap_or("").trim();
                         if hint.is_empty() {
                             Err(err.to_string())
                         } else {
@@ -500,7 +532,7 @@ impl PilotHub {
                 }
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    let secs = (timeout_ms + 999) / 1000;
+                    let secs = timeout_ms.div_ceil(1000);
                     return Err(format!(
                         "内置 Chrome 扩展命令「{action}」超时（{secs}s）。注意：页面上的异步请求或提交可能仍在后台继续，请先用 screenshot / get_text 或查列表确认实际状态，不要直接新开 session 重复提交。"
                     ));
@@ -663,7 +695,11 @@ impl PilotBrowser {
     }
 
     fn act_backbone(&self, target: Target<'_>) -> Result<Value, String> {
-        let data = self.call("snapshot", with_target(json!({}), target), DEFAULT_TIMEOUT_MS)?;
+        let data = self.call(
+            "snapshot",
+            with_target(json!({}), target),
+            DEFAULT_TIMEOUT_MS,
+        )?;
         let mut text = str_field(&data, "formatted");
         if text.is_empty() {
             text = data.to_string();
@@ -681,7 +717,11 @@ impl PilotBrowser {
     }
 
     fn act_click(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
-        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        let sel = a
+            .get("selector")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let wait_ms = a
             .get("wait_ms")
             .and_then(Value::as_u64)
@@ -768,7 +808,11 @@ impl PilotBrowser {
     }
 
     fn act_type(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
-        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        let sel = a
+            .get("selector")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if sel.is_empty() {
             return Err("缺少参数 selector".into());
         }
@@ -776,7 +820,10 @@ impl PilotBrowser {
         let submit = a.get("submit").and_then(Value::as_bool).unwrap_or(false);
         let data = self.call(
             "fill",
-            with_target(json!({ "target": sel, "text": text, "submit": submit }), target),
+            with_target(
+                json!({ "target": sel, "text": text, "submit": submit }),
+                target,
+            ),
             DEFAULT_TIMEOUT_MS,
         )?;
         let len = data
@@ -794,7 +841,11 @@ impl PilotBrowser {
     }
 
     fn act_get_text(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
-        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        let sel = a
+            .get("selector")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if sel.is_empty() {
             let data = self.call(
                 "text",
@@ -922,7 +973,11 @@ impl PilotBrowser {
     fn act_scroll(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
         let dir = a.get("direction").and_then(Value::as_str).unwrap_or("down");
         let amount = a.get("amount").and_then(Value::as_i64);
-        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        let sel = a
+            .get("selector")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
 
         if sel.is_empty() {
             let mut params = json!({ "direction": dir });
@@ -931,7 +986,10 @@ impl PilotBrowser {
             }
             let data = self.call("scroll", with_target(params, target), DEFAULT_TIMEOUT_MS)?;
             let y = data.get("scrollY").and_then(Value::as_i64).unwrap_or(0);
-            let h = data.get("scrollHeight").and_then(Value::as_i64).unwrap_or(0);
+            let h = data
+                .get("scrollHeight")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             let mut out = json!({
                 "ok": true,
                 "text": format!("滚动 window（{dir}）：y={y} / {h}"),
@@ -974,10 +1032,7 @@ impl PilotBrowser {
     }
 
     fn act_screenshot(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
-        let full = a
-            .get("full_page")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let full = a.get("full_page").and_then(Value::as_bool).unwrap_or(false);
         let data = self.call(
             "screenshot",
             with_target(json!({ "quality": 80 }), target),
@@ -1001,8 +1056,14 @@ impl PilotBrowser {
         } else {
             "当前视口"
         };
-        let vw = data.get("viewportWidth").and_then(Value::as_i64).unwrap_or(0);
-        let vh = data.get("viewportHeight").and_then(Value::as_i64).unwrap_or(0);
+        let vw = data
+            .get("viewportWidth")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let vh = data
+            .get("viewportHeight")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         let iw = data.get("imageWidth").and_then(Value::as_i64).unwrap_or(0);
         let ih = data.get("imageHeight").and_then(Value::as_i64).unwrap_or(0);
         let scaled = data
@@ -1036,13 +1097,19 @@ impl PilotBrowser {
         attach_page_meta(
             &mut out,
             &data,
-            target.tab.or_else(|| data.get("tabId").and_then(Value::as_i64)),
+            target
+                .tab
+                .or_else(|| data.get("tabId").and_then(Value::as_i64)),
         );
         Ok(out)
     }
 
     fn act_hover(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
-        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        let sel = a
+            .get("selector")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if sel.is_empty() {
             return Err("缺少参数 selector（或 @eN 引用）".into());
         }
@@ -1066,7 +1133,11 @@ impl PilotBrowser {
     }
 
     fn act_select(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
-        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        let sel = a
+            .get("selector")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if sel.is_empty() {
             return Err("缺少参数 selector（或 @eN 引用）".into());
         }
@@ -1092,7 +1163,11 @@ impl PilotBrowser {
         if text.is_empty() {
             return Err("缺少参数 text".into());
         }
-        let secs = a.get("timeout").and_then(Value::as_i64).unwrap_or(10).clamp(1, 120);
+        let secs = a
+            .get("timeout")
+            .and_then(Value::as_i64)
+            .unwrap_or(10)
+            .clamp(1, 120);
         let timeout_ms = (secs as u64) * 1000;
         let data = self.call(
             "wait_text",
@@ -1109,12 +1184,20 @@ impl PilotBrowser {
     }
 
     fn act_wait_selector(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
-        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        let sel = a
+            .get("selector")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if sel.is_empty() {
             return Err("缺少参数 selector".into());
         }
         let state = a.get("state").and_then(Value::as_str).unwrap_or("visible");
-        let secs = a.get("timeout").and_then(Value::as_i64).unwrap_or(10).clamp(1, 120);
+        let secs = a
+            .get("timeout")
+            .and_then(Value::as_i64)
+            .unwrap_or(10)
+            .clamp(1, 120);
         let timeout_ms = (secs as u64) * 1000;
         let data = self.call(
             "wait_selector",
@@ -1139,7 +1222,11 @@ impl PilotBrowser {
             "ok": true,
             "text": "已后退",
         });
-        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(target.tab));
+        attach_page_meta(
+            &mut out,
+            &data,
+            data.get("id").and_then(Value::as_i64).or(target.tab),
+        );
         Ok(out)
     }
 
@@ -1149,7 +1236,11 @@ impl PilotBrowser {
             "ok": true,
             "text": "已前进",
         });
-        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(target.tab));
+        attach_page_meta(
+            &mut out,
+            &data,
+            data.get("id").and_then(Value::as_i64).or(target.tab),
+        );
         Ok(out)
     }
 
@@ -1159,7 +1250,11 @@ impl PilotBrowser {
             "ok": true,
             "text": "已刷新",
         });
-        attach_page_meta(&mut out, &data, data.get("id").and_then(Value::as_i64).or(target.tab));
+        attach_page_meta(
+            &mut out,
+            &data,
+            data.get("id").and_then(Value::as_i64).or(target.tab),
+        );
         Ok(out)
     }
 
@@ -1231,7 +1326,11 @@ impl PilotBrowser {
     }
 
     fn act_find_elements(&self, a: &Value, target: Target<'_>) -> Result<Value, String> {
-        let sel = a.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+        let sel = a
+            .get("selector")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if sel.is_empty() {
             return Err("缺少参数 selector".into());
         }
@@ -1253,7 +1352,7 @@ impl PilotBrowser {
             let frame_tag = it
                 .get("frameId")
                 .and_then(Value::as_i64)
-                .map(|fid| format!(" [iframe #{fid}]")) 
+                .map(|fid| format!(" [iframe #{fid}]"))
                 .unwrap_or_default();
             let _ = write!(
                 text,
@@ -1391,19 +1490,18 @@ impl PilotBrowser {
             upload_params["filename"] = first["filename"].clone();
             upload_params["mimeType"] = first["mimeType"].clone();
         }
-        let data = self.call(
-            "upload",
-            with_target(upload_params, target),
-            120_000,
-        )?;
-        let kb = (total_size + 1023) / 1024;
+        let data = self.call("upload", with_target(upload_params, target), 120_000)?;
+        let kb = total_size.div_ceil(1024);
         let target_note = if sel.is_empty() {
             String::new()
         } else {
             format!("（目标 {sel}）")
         };
         let text = if names.len() == 1 {
-            format!("已上传文件「{}」（{kb} KB）到上传控件{target_note}", names[0])
+            format!(
+                "已上传文件「{}」（{kb} KB）到上传控件{target_note}",
+                names[0]
+            )
         } else {
             format!(
                 "已按顺序上传 {} 个文件（{}，共 {kb} KB）到上传控件{target_note}",
@@ -1430,17 +1528,28 @@ impl PilotBrowser {
         } else {
             normalize_url(raw).ok_or_else(|| format!("只支持 http/https：{raw}"))?
         };
-        let session_only = Target { tab: None, session: target.session, fast: target.fast };
+        let session_only = Target {
+            tab: None,
+            session: target.session,
+            fast: target.fast,
+        };
         let data = self.call(
             "tab_new",
-            with_target(json!({ "url": dest, "wait": dest != "about:blank" }), session_only),
+            with_target(
+                json!({ "url": dest, "wait": dest != "about:blank" }),
+                session_only,
+            ),
             LONG_TIMEOUT_MS,
         )?;
         let opened = data.get("id").and_then(Value::as_i64).unwrap_or(0);
         let url = str_field(&data, "url");
         let title = str_field(&data, "title");
         let total = self
-            .call("tabs", with_target(json!({}), session_only), DEFAULT_TIMEOUT_MS)
+            .call(
+                "tabs",
+                with_target(json!({}), session_only),
+                DEFAULT_TIMEOUT_MS,
+            )
             .ok()
             .and_then(|v| v.as_array().map(Vec::len))
             .unwrap_or(1);
@@ -1455,8 +1564,16 @@ impl PilotBrowser {
     }
 
     fn act_list_tabs(&self, target: Target<'_>) -> Result<Value, String> {
-        let session_only = Target { tab: None, session: target.session, fast: target.fast };
-        let data = self.call("tabs", with_target(json!({}), session_only), DEFAULT_TIMEOUT_MS)?;
+        let session_only = Target {
+            tab: None,
+            session: target.session,
+            fast: target.fast,
+        };
+        let data = self.call(
+            "tabs",
+            with_target(json!({}), session_only),
+            DEFAULT_TIMEOUT_MS,
+        )?;
         let raw_list = data.as_array().cloned().unwrap_or_default();
         let list: Vec<Value> = raw_list
             .iter()
@@ -1487,7 +1604,14 @@ impl PilotBrowser {
             .ok_or_else(|| "缺少参数 tab".to_string())?;
         let data = self.call(
             "tab_switch",
-            with_target(json!({ "tabId": id }), Target { tab: None, session: target.session, fast: target.fast }),
+            with_target(
+                json!({ "tabId": id }),
+                Target {
+                    tab: None,
+                    session: target.session,
+                    fast: target.fast,
+                },
+            ),
             DEFAULT_TIMEOUT_MS,
         )?;
         Ok(json!({
@@ -1499,15 +1623,27 @@ impl PilotBrowser {
     }
 
     fn act_close_tab(&self, target: Target<'_>) -> Result<Value, String> {
-        let data = self.call("tab_close", with_target(json!({}), target), DEFAULT_TIMEOUT_MS)?;
+        let data = self.call(
+            "tab_close",
+            with_target(json!({}), target),
+            DEFAULT_TIMEOUT_MS,
+        )?;
         let closed = data
             .get("closedTabId")
             .and_then(Value::as_i64)
             .or(target.tab)
             .unwrap_or(0);
-        let session_only = Target { tab: None, session: target.session, fast: target.fast };
+        let session_only = Target {
+            tab: None,
+            session: target.session,
+            fast: target.fast,
+        };
         let remaining = self
-            .call("tabs", with_target(json!({}), session_only), DEFAULT_TIMEOUT_MS)
+            .call(
+                "tabs",
+                with_target(json!({}), session_only),
+                DEFAULT_TIMEOUT_MS,
+            )
             .ok()
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
@@ -1591,10 +1727,7 @@ fn with_target(mut params: Value, target: Target<'_>) -> Value {
 }
 
 fn str_field(v: &Value, key: &str) -> String {
-    v.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
+    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
 fn attach_page_meta(out: &mut Value, data: &Value, tab: Option<i64>) {
@@ -1690,10 +1823,8 @@ mod tests {
     }
 
     fn test_shots(tag: &str) -> ShotDir {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-pilot-test-{tag}-{}",
-            uuid::Uuid::now_v7()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("agent-pilot-test-{tag}-{}", uuid::Uuid::now_v7()));
         ShotDir {
             host: dir.clone(),
             guest: dir.display().to_string(),
@@ -1710,10 +1841,7 @@ mod tests {
         assert!(hub.is_connected());
 
         // hello
-        let ack = hub.handle_incoming(
-            conn_id,
-            r#"{"type":"hello","version":"1.1.0"}"#,
-        );
+        let ack = hub.handle_incoming(conn_id, r#"{"type":"hello","version":"1.1.0"}"#);
         assert!(ack.unwrap().contains("hello_ack"));
         assert!(hub.describe().contains("v1.1.0"));
         assert!(hub.describe().contains("已连接"));
@@ -1744,9 +1872,7 @@ mod tests {
         });
 
         let cancel = AtomicBool::new(false);
-        let data = hub
-            .send_command("tabs", json!({}), 5_000, &cancel)
-            .unwrap();
+        let data = hub.send_command("tabs", json!({}), 5_000, &cancel).unwrap();
         assert_eq!(data.as_array().unwrap().len(), 1);
         worker.join().unwrap();
 
@@ -1778,20 +1904,29 @@ mod tests {
         );
 
         let h: Value = serde_json::from_str(
-            &browser.execute(r#"{"action":"hover","selector":"@e1"}"#).unwrap(),
-        ).unwrap();
+            &browser
+                .execute(r#"{"action":"hover","selector":"@e1"}"#)
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(h["ok"], true);
         assert!(h["text"].as_str().unwrap().contains("已悬停"));
 
         let s: Value = serde_json::from_str(
-            &browser.execute(r##"{"action":"select","selector":"#country","value":"SG"}"##).unwrap(),
-        ).unwrap();
+            &browser
+                .execute(r##"{"action":"select","selector":"#country","value":"SG"}"##)
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(s["ok"], true);
         assert!(s["text"].as_str().unwrap().contains("Singapore"));
 
         let w: Value = serde_json::from_str(
-            &browser.execute(r#"{"action":"wait_text","text":"Done","timeout":5}"#).unwrap(),
-        ).unwrap();
+            &browser
+                .execute(r#"{"action":"wait_text","text":"Done","timeout":5}"#)
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(w["ok"], true);
         assert!(w["text"].as_str().unwrap().contains("Done"));
     }
@@ -1856,7 +1991,9 @@ mod tests {
         assert!(reply.contains(&format!("[101] A — {tab_url}  ← 当前")));
         assert!(reply.contains("[102] 空白页"));
 
-        let close_raw = browser.execute(r#"{"action":"close_tab","tab":102}"#).unwrap();
+        let close_raw = browser
+            .execute(r#"{"action":"close_tab","tab":102}"#)
+            .unwrap();
         let close_v: Value = serde_json::from_str(&close_raw).unwrap();
         assert_eq!(close_v["ok"], true);
         assert_eq!(close_v["closed"], 102);
@@ -1870,7 +2007,7 @@ mod tests {
         let shots = test_shots("shot");
         let b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfake");
         let data_url = format!("data:image/png;base64,{b64}");
-        let page_url = base.clone();
+        let page_url = base;
         let browser = PilotBrowser::with_transport(
             shots.clone(),
             Arc::new(move |action, _, _| {
@@ -1900,7 +2037,9 @@ mod tests {
             test_shots("readable"),
             Arc::new(|action, _, _| match action {
                 "eval" => Err("EVAL_TRUSTED_TYPES".into()),
-                "html" => Ok(json!({ "html": "<html><body><article><p>Hello World</p></article></body></html>" })),
+                "html" => Ok(
+                    json!({ "html": "<html><body><article><p>Hello World</p></article></body></html>" }),
+                ),
                 other => Err(format!("unexpected {other}")),
             }),
         );
@@ -1913,10 +2052,8 @@ mod tests {
 
     #[test]
     fn set_user_agent_returns_clear_error() {
-        let browser = PilotBrowser::with_transport(
-            test_shots("ua"),
-            Arc::new(|_, _, _| Ok(Value::Null)),
-        );
+        let browser =
+            PilotBrowser::with_transport(test_shots("ua"), Arc::new(|_, _, _| Ok(Value::Null)));
         let raw = browser
             .execute(r#"{"action":"set_user_agent","user_agent":"mobile"}"#)
             .unwrap();
@@ -1938,7 +2075,9 @@ mod tests {
                 match action {
                     "open" => Ok(json!({ "id": 88, "url": page_url, "title": "S" })),
                     "snapshot" => Ok(json!({ "formatted": "ok" })),
-                    "tabs" => Ok(json!([{ "id": 88, "url": "about:blank", "title": "S", "isCurrent": true }])),
+                    "tabs" => Ok(
+                        json!([{ "id": 88, "url": "about:blank", "title": "S", "isCurrent": true }]),
+                    ),
                     "tab_close" => Ok(json!({ "closedTabId": 88 })),
                     other => Err(format!("unexpected {other}")),
                 }
@@ -1990,7 +2129,10 @@ mod tests {
                 .unwrap();
         assert_eq!(info["hash"], hash);
         let bg = std::fs::read_to_string(dir.join("background.js")).unwrap();
-        assert!(bg.contains(&hash), "background.js should have baked build hash");
+        assert!(
+            bg.contains(&hash),
+            "background.js should have baked build hash"
+        );
         assert!(!bg.contains("__AAB_BUILD_HASH__"));
 
         // 第二次同步是幂等快路径
@@ -2007,7 +2149,10 @@ mod tests {
 
         let (conn1, _rx1) = hub.attach();
         let reply1 = hub
-            .handle_incoming(conn1, r#"{"type":"hello","version":"1.2.0","hash":"oldhash"}"#)
+            .handle_incoming(
+                conn1,
+                r#"{"type":"hello","version":"1.2.0","hash":"oldhash"}"#,
+            )
             .unwrap();
         let v1: Value = serde_json::from_str(&reply1).unwrap();
         assert_eq!(v1["type"], "reload");
@@ -2016,7 +2161,10 @@ mod tests {
         // 短时间内哪怕旧哈希又连上来，也不会陷入无限重载循环
         let (conn2, _rx2) = hub.attach();
         let reply2 = hub
-            .handle_incoming(conn2, r#"{"type":"hello","version":"1.2.0","hash":"oldhash"}"#)
+            .handle_incoming(
+                conn2,
+                r#"{"type":"hello","version":"1.2.0","hash":"oldhash"}"#,
+            )
             .unwrap();
         let v2: Value = serde_json::from_str(&reply2).unwrap();
         assert_eq!(v2["type"], "hello_ack");

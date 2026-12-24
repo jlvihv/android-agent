@@ -1242,13 +1242,29 @@ async fn execute_schedule(core: Core, id: String, scheduled: bool) {
 
     if row.session_mode == "reuse" {
         let Some(sid) = row.session_id.clone().filter(|s| !s.is_empty()) else {
-            update_status(&st, &id, "error", Some("未绑定目标会话".into()), true, false, true);
+            update_status(
+                &st,
+                &id,
+                "error",
+                Some("未绑定目标会话".into()),
+                true,
+                false,
+                true,
+            );
             return;
         };
 
         let exists = st.chat.read().await.get(&sid).is_some();
         if !exists {
-            update_status(&st, &id, "error", Some("目标会话已删除".into()), true, false, true);
+            update_status(
+                &st,
+                &id,
+                "error",
+                Some("目标会话已删除".into()),
+                true,
+                false,
+                true,
+            );
             st.log(
                 "warn",
                 format!("定时任务 [{}] 目标会话 {sid} 已删除，已自动停用", row.name),
@@ -1277,7 +1293,9 @@ async fn execute_schedule(core: Core, id: String, scheduled: bool) {
                     update_status(&st, &id, "ok", None, false, false, false);
                     maybe_auto_delete(&st, &id, scheduled, "ok");
                 }
-                Err(e) => update_status(&st, &id, "error", Some(e.to_string()), false, false, false),
+                Err(e) => {
+                    update_status(&st, &id, "error", Some(e.to_string()), false, false, false)
+                }
             }
         } else {
             // 会话正忙：排入该会话的消息队列，当前回合结束后自动接力执行
@@ -1432,7 +1450,17 @@ pub async fn cli_run(
                 };
                 lines.push(format!(
                     "{} [{}]{}{} {} | {}:{} | {} | 下次:{} | 次数:{}{}",
-                    it.id, state, event_tag, auto_del_tag, it.name, it.kind, it.spec, target, next, it.run_count, last
+                    it.id,
+                    state,
+                    event_tag,
+                    auto_del_tag,
+                    it.name,
+                    it.kind,
+                    it.spec,
+                    target,
+                    next,
+                    it.run_count,
+                    last
                 ));
             }
             Ok(lines.join("\n"))
@@ -1802,11 +1830,23 @@ mod tests {
 
         // 手动触发不删除
         execute_schedule(core.clone(), once_id.clone(), false).await;
-        assert!(core.state.db().unwrap().get_schedule(&once_id).unwrap().is_some());
+        assert!(core
+            .state
+            .db()
+            .unwrap()
+            .get_schedule(&once_id)
+            .unwrap()
+            .is_some());
 
         // 正常到期触发 skipped 自动删除
         execute_schedule(core.clone(), once_id.clone(), true).await;
-        assert!(core.state.db().unwrap().get_schedule(&once_id).unwrap().is_none());
+        assert!(core
+            .state
+            .db()
+            .unwrap()
+            .get_schedule(&once_id)
+            .unwrap()
+            .is_none());
 
         // 2. 周期事件任务加 --once：skipped 不删，ok 自动删，error 不删
         let msg2 = cli_run(
@@ -1829,19 +1869,39 @@ mod tests {
         .await
         .unwrap();
         assert!(msg2.contains("首次唤醒后自动删除"), "{msg2}");
-        let list_out = cli_run(core.clone(), vec!["list".into()], None).await.unwrap();
+        let list_out = cli_run(core.clone(), vec!["list".into()], None)
+            .await
+            .unwrap();
         assert!(list_out.contains("[事件][唤醒即删]"), "{list_out}");
         let rec_id = list_views(&core.state).await.unwrap()[0].id.clone();
 
         // skipped 时保留继续轮询
         execute_schedule(core.clone(), rec_id.clone(), true).await;
-        assert!(core.state.db().unwrap().get_schedule(&rec_id).unwrap().is_some());
+        assert!(core
+            .state
+            .db()
+            .unwrap()
+            .get_schedule(&rec_id)
+            .unwrap()
+            .is_some());
 
         // error 不删；ok 时自动删
         maybe_auto_delete(&core.state, &rec_id, true, "error");
-        assert!(core.state.db().unwrap().get_schedule(&rec_id).unwrap().is_some());
+        assert!(core
+            .state
+            .db()
+            .unwrap()
+            .get_schedule(&rec_id)
+            .unwrap()
+            .is_some());
         maybe_auto_delete(&core.state, &rec_id, true, "ok");
-        assert!(core.state.db().unwrap().get_schedule(&rec_id).unwrap().is_none());
+        assert!(core
+            .state
+            .db()
+            .unwrap()
+            .get_schedule(&rec_id)
+            .unwrap()
+            .is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

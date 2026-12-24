@@ -818,13 +818,8 @@ impl Machines {
     /// 未连接其他设备时返回 `Ok(None)`。
     pub async fn sync_memories_now(&self) -> anyhow::Result<Option<MemorySyncSummary>> {
         let target = self.current.lock().ok().and_then(|g| {
-            g.as_ref().map(|c| {
-                (
-                    c.conn.name.clone(),
-                    c.conn.port,
-                    c.conn.token.clone(),
-                )
-            })
+            g.as_ref()
+                .map(|c| (c.conn.name.clone(), c.conn.port, c.conn.token.clone()))
         });
         let Some((peer_name, port, token)) = target else {
             return Ok(None);

@@ -361,7 +361,8 @@ impl VirtualDesktop {
         if let Some(child) = guard.as_mut() {
             if matches!(child.try_wait(), Ok(None)) {
                 if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
-                    let mut cmd = build_chrome_cmd(&bin, &display, custom_profile.as_deref(), Some(u));
+                    let mut cmd =
+                        build_chrome_cmd(&bin, &display, custom_profile.as_deref(), Some(u));
                     let _ = cmd.spawn();
                 }
                 return Ok(ChromeLaunchInfo {

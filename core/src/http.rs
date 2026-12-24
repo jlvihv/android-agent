@@ -484,7 +484,13 @@ async fn workdir_get(
         .into_response();
     };
     let default_dir = sb.workspace().map(|w| w.display().to_string());
-    let current = match (sb.is_native(), q.session.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+    let current = match (
+        sb.is_native(),
+        q.session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
         (true, Some(sid)) => {
             let store = st.chat.read().await;
             store
@@ -785,10 +791,7 @@ async fn list_memories(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn memory_cli(
-    State(st): State<Arc<AppState>>,
-    Json(body): Json<MemoryCliBody>,
-) -> Response {
+async fn memory_cli(State(st): State<Arc<AppState>>, Json(body): Json<MemoryCliBody>) -> Response {
     match crate::memory::cli_run(st, body.argv).await {
         Ok(out) => (StatusCode::OK, out).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, format!("错误：{e}")).into_response(),
@@ -1500,7 +1503,10 @@ fn browser_actions_schema() -> Vec<Value> {
 }
 
 fn render_browser_help_text(status: &Value, ext_dir: &str, actions: &[Value]) -> String {
-    let connected = status.get("connected").and_then(Value::as_bool).unwrap_or(false);
+    let connected = status
+        .get("connected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let ver = status.get("version").and_then(Value::as_str).unwrap_or("");
     let mut out = String::new();
     let _ = writeln!(out, "# Android Agent Browser API");
@@ -1509,32 +1515,52 @@ fn render_browser_help_text(status: &Value, ext_dir: &str, actions: &[Value]) ->
         if status.get("backend").and_then(Value::as_str) == Some("webview") {
             let _ = writeln!(out, "状态：已连接（Android 内置 WebView，0 CDP）");
         } else {
-            let _ = writeln!(out, "状态：已连接（内置 Chrome 扩展 v{ver}，复用本机已登录浏览器，0 CDP）");
+            let _ = writeln!(
+                out,
+                "状态：已连接（内置 Chrome 扩展 v{ver}，复用本机已登录浏览器，0 CDP）"
+            );
         }
     } else if !ext_dir.is_empty() {
-        let _ = writeln!(out, "状态：未连接 —— 请在 Chrome 扩展页加载已解压目录：{ext_dir}");
+        let _ = writeln!(
+            out,
+            "状态：未连接 —— 请在 Chrome 扩展页加载已解压目录：{ext_dir}"
+        );
     } else {
         let _ = writeln!(out, "状态：未连接");
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "## 调用方式");
-    let _ = writeln!(out, "- 执行动作：POST /api/browser（Content-Type: application/json）");
+    let _ = writeln!(
+        out,
+        "- 执行动作：POST /api/browser（Content-Type: application/json）"
+    );
     let _ = writeln!(out, "- 返回格式：text/plain（失败时以 `错误：` 开头）");
     let _ = writeln!(out, "- 查询状态：GET /api/browser/status（JSON）");
     let _ = writeln!(out, "- 结构化帮助：GET /api/browser?format=json");
-    let _ = writeln!(out, "- 鉴权：本机 127.0.0.1 默认免鉴权；若服务端设置了 AGENT_TOKEN，请带请求头 `x-agent-token`");
+    let _ = writeln!(
+        out,
+        "- 鉴权：本机 127.0.0.1 默认免鉴权；若服务端设置了 AGENT_TOKEN，请带请求头 `x-agent-token`"
+    );
     let _ = writeln!(out);
     let _ = writeln!(out, "## 通用可选参数（所有动作均支持）");
     let _ = writeln!(out, "- `session`（字符串，推荐）：多 Agent 并发严格隔离标识，也可通过请求头 `X-Browser-Session` 传递；每个 session 仅可见且仅可操作自己创建的标签页，互不干扰、绝不碰用户或其他 Agent 的标签。");
-    let _ = writeln!(out, "- `tab`（整数）：显式指定操作本 session 在 list_tabs 中返回的某个 tabId。");
+    let _ = writeln!(
+        out,
+        "- `tab`（整数）：显式指定操作本 session 在 list_tabs 中返回的某个 tabId。"
+    );
     let _ = writeln!(out, "- `fast`（布尔，默认 false）：关闭内置拟人延迟（鼠标轨迹/逐字输入/平滑滚动/同标签节流）；localhost 与 127.0.0.1 默认自动豁免。");
     let _ = writeln!(out);
     let _ = writeln!(out, "## 推荐操作流");
-    let _ = writeln!(out, "1. 打开网页：{}", r#"{"action":"navigate","session":"my-agent","url":"<url>"}"#);
-    let _ = writeln!(out, "2. 扫描元素：{}", r#"{"action":"get_backbone","session":"my-agent"}"#);
-    let _ = writeln!(out, "3. 交互操作：{}", r#"{"action":"click","session":"my-agent","selector":"@e1"}"#);
-    let _ = writeln!(out, "4. 提取正文：{}", r#"{"action":"get_readable","session":"my-agent"}"#);
-    let _ = writeln!(out, "5. 结束清理：{}", r#"{"action":"close_tab","session":"my-agent"}"#);
+    let ex_navigate = r#"{"action":"navigate","session":"my-agent","url":"<url>"}"#;
+    let ex_backbone = r#"{"action":"get_backbone","session":"my-agent"}"#;
+    let ex_click = r#"{"action":"click","session":"my-agent","selector":"@e1"}"#;
+    let ex_readable = r#"{"action":"get_readable","session":"my-agent"}"#;
+    let ex_close = r#"{"action":"close_tab","session":"my-agent"}"#;
+    let _ = writeln!(out, "1. 打开网页：{ex_navigate}");
+    let _ = writeln!(out, "2. 扫描元素：{ex_backbone}");
+    let _ = writeln!(out, "3. 交互操作：{ex_click}");
+    let _ = writeln!(out, "4. 提取正文：{ex_readable}");
+    let _ = writeln!(out, "5. 结束清理：{ex_close}");
     let _ = writeln!(out);
     let _ = writeln!(out, "## 支持的动作（{} 个）", actions.len());
     for a in actions {
@@ -2539,9 +2565,8 @@ const SCHEME_PREFIX: &str = "preview:";
 pub fn sandbox_page_url(raw: &str, port: u16, key: &str) -> Option<String> {
     let raw = raw.trim();
     let lower = raw.to_ascii_lowercase();
-    let is_tilde = |s: &str| {
-        s == "~" || s.starts_with("~/") || s.starts_with("~?") || s.starts_with("~#")
-    };
+    let is_tilde =
+        |s: &str| s == "~" || s.starts_with("~/") || s.starts_with("~?") || s.starts_with("~#");
     let rest = if lower.starts_with(SCHEME_PREFIX) {
         let after = &raw[SCHEME_PREFIX.len()..];
         let r = after.trim_start_matches('/');
@@ -3751,10 +3776,7 @@ struct NewSessionBody {
 ///
 /// 只是建一条空会话并回它的 id（可选带 `workdir` 初始化桌面工作目录）。
 /// **不动任何「当前会话」** —— 服务端已经没有那个概念了（见 `SessionStore` 的注释）。
-async fn new_session(
-    State(st): State<Arc<AppState>>,
-    body: axum::body::Bytes,
-) -> Response {
+async fn new_session(State(st): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
     let parsed: NewSessionBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
         NewSessionBody::default()
     } else {
@@ -4169,7 +4191,11 @@ async fn browser_ws_upgrade(
     if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
         let origin = origin.to_str().unwrap_or("");
         if !origin.starts_with("chrome-extension://") {
-            return (StatusCode::FORBIDDEN, "only chrome extension origin allowed").into_response();
+            return (
+                StatusCode::FORBIDDEN,
+                "only chrome extension origin allowed",
+            )
+                .into_response();
         }
     }
     let hub = st.browser_hub.clone();
@@ -4202,16 +4228,19 @@ async fn browser_upload_file(
     UrlPath(id): UrlPath<String>,
 ) -> Response {
     let Some((path, _filename, mime_type)) = st.browser_hub.take_staged_file(&id) else {
-        return (StatusCode::NOT_FOUND, "staged upload file not found or expired").into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            "staged upload file not found or expired",
+        )
+            .into_response();
     };
     match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, mime_type)],
-            bytes,
+        Ok(bytes) => (StatusCode::OK, [(header::CONTENT_TYPE, mime_type)], bytes).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("read failed: {e}"),
         )
             .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("read failed: {e}")).into_response(),
     }
 }
 
@@ -4334,7 +4363,11 @@ async fn desktop_chrome(
             plain(format!(
                 "虚拟桌面：{disp}\n托管 Chrome：{}\n内置扩展连接：{}",
                 if running { "运行中" } else { "未运行" },
-                if ext_connected { "已连接" } else { "未连接" }
+                if ext_connected {
+                    "已连接"
+                } else {
+                    "未连接"
+                }
             ))
         }
         "stop" => {
@@ -4347,12 +4380,14 @@ async fn desktop_chrome(
         }
         "start" => {
             // 1. 确保虚拟桌面已启动（按需拉起）
-            let vd = if let Some(existing) = st.virtual_desktop().filter(|v| v.display().is_some()) {
+            let vd = if let Some(existing) = st.virtual_desktop().filter(|v| v.display().is_some())
+            {
                 existing
             } else {
-                let started = tokio::task::spawn_blocking(crate::vdesktop::VirtualDesktop::start_now)
-                    .await
-                    .ok();
+                let started =
+                    tokio::task::spawn_blocking(crate::vdesktop::VirtualDesktop::start_now)
+                        .await
+                        .ok();
                 let Some(started) = started else {
                     return plain("错误：启动虚拟桌面失败".to_string());
                 };
@@ -4403,7 +4438,9 @@ async fn desktop_chrome(
                 Err(e) => plain(format!("错误：{e}")),
             }
         }
-        other => plain(format!("错误：不支持的动作「{other}」（可选：start / status / stop）")),
+        other => plain(format!(
+            "错误：不支持的动作「{other}」（可选：start / status / stop）"
+        )),
     }
 }
 
@@ -6117,7 +6154,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_empty.status().as_u16(), 200);
-        let body = axum::body::to_bytes(r_empty.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(r_empty.into_body(), 4096)
+            .await
+            .unwrap();
         let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(j["active"], false);
         assert_eq!(j["vnc"], false);
@@ -6136,7 +6175,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let body = axum::body::to_bytes(r_status.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(r_status.into_body(), 4096)
+            .await
+            .unwrap();
         let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(j["active"], true);
         assert_eq!(j["vnc"], true);

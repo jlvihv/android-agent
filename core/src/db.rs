@@ -488,7 +488,8 @@ impl Db {
             })?;
 
             for row in rows {
-                let (id, title, created_at, updated_at, provider_session, workdir, len, users) = row?;
+                let (id, title, created_at, updated_at, provider_session, workdir, len, users) =
+                    row?;
                 let s = ChatSession {
                     id,
                     title,
@@ -1765,7 +1766,10 @@ mod tests {
 
         // 修改 workdir 并落盘，再重新打开应保留
         store.sessions[0].workdir = Some("/tmp/proj-a".into());
-        let plan = db.plan(&store).unwrap().expect("workdir 变更应产生落盘计划");
+        let plan = db
+            .plan(&store)
+            .unwrap()
+            .expect("workdir 变更应产生落盘计划");
         db.write(plan).unwrap();
 
         let db2 = Db::open(&path).unwrap();
