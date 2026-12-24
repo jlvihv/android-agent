@@ -113,7 +113,10 @@
     client = null;
   });
 
-  function mapCoords(clientX: number, clientY: number): [number, number] | null {
+  function mapCoords(
+    clientX: number,
+    clientY: number,
+  ): [number, number] | null {
     if (!canvas || fbWidth === 0 || fbHeight === 0) return null;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
@@ -186,7 +189,8 @@
   function sendCombo(keysyms: number[]) {
     if (!client) return;
     for (const ks of keysyms) client.sendKey(ks, true);
-    for (let i = keysyms.length - 1; i >= 0; i--) client.sendKey(keysyms[i], false);
+    for (let i = keysyms.length - 1; i >= 0; i--)
+      client.sendKey(keysyms[i], false);
     stage?.focus();
   }
 
@@ -262,7 +266,9 @@
         Ctrl+Alt+Del
       </button>
       <button
-        class="rounded-full px-2.5 py-1.5 text-xs text-white/85 hover:bg-white/20 {clipOpen ? 'bg-white/25' : 'bg-white/10'}"
+        class="rounded-full px-2.5 py-1.5 text-xs text-white/85 hover:bg-white/20 {clipOpen
+          ? 'bg-white/25'
+          : 'bg-white/10'}"
         onclick={() => (clipOpen = !clipOpen)}
         title="剪贴板同步"
       >
@@ -289,7 +295,9 @@
   </header>
 
   {#if clipOpen}
-    <div class="flex shrink-0 items-center gap-2 border-b border-white/10 bg-black/50 px-4 py-2">
+    <div
+      class="flex shrink-0 items-center gap-2 border-b border-white/10 bg-black/50 px-4 py-2"
+    >
       <input
         type="text"
         bind:value={clipText}
@@ -337,7 +345,9 @@
         class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/60 px-6 text-center"
       >
         <p class="max-w-md text-sm font-medium whitespace-pre-wrap text-white">
-          {status === "connecting" ? detail || "正在连接虚拟桌面…" : detail || "虚拟桌面连接已断开"}
+          {status === "connecting"
+            ? detail || "正在连接虚拟桌面…"
+            : detail || "虚拟桌面连接已断开"}
         </p>
         {#if status !== "connecting"}
           <button

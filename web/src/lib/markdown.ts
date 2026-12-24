@@ -404,7 +404,8 @@ export function safeHref(href: string): string | null {
   // 就是沙箱里的文件：模型常漏写 `preview:`，尤其是桌面宿主模式下截图或临时文件
   // 不在 /workspace 里的时候 —— 不兜的话图片直接消失，只剩 alt。这个 App 里没有
   // 别的「站内相对路径」会出现在回复里。`//host/…` 是协议相对的网址，不算。
-  if (/^\/(?!\/)/.test(h) || h === "~" || h.startsWith("~/")) return `preview:${h}`;
+  if (/^\/(?!\/)/.test(h) || h === "~" || h.startsWith("~/"))
+    return `preview:${h}`;
   // 其余都放行：**用户点一个链接是明确的动作**，App 自定义 scheme
   // （`weixin://`、`androidamap://`、`tel:`…）就该交给系统去挑对应的 App。
   // 这条也是「模型把网址转述在回复里、用户自己点开」的前提 ——

@@ -212,7 +212,10 @@ describe("data-* 不是消息内容", () => {
     const msg = m();
     applyChunk(msg, {
       type: "data-warning",
-      data: { message: "请求出错（502），2 秒后重试（第 1/3 次）", transient: true },
+      data: {
+        message: "请求出错（502），2 秒后重试（第 1/3 次）",
+        transient: true,
+      },
     } as UiChunk);
     expect(msg.retryWarning).toBe("请求出错（502），2 秒后重试（第 1/3 次）");
     expect(msg.warnings).toBeUndefined();
@@ -220,7 +223,10 @@ describe("data-* 不是消息内容", () => {
     // 第二次重试覆盖旧的，不堆叠
     applyChunk(msg, {
       type: "data-warning",
-      data: { message: "请求出错（502），5 秒后重试（第 2/3 次）", transient: true },
+      data: {
+        message: "请求出错（502），5 秒后重试（第 2/3 次）",
+        transient: true,
+      },
     } as UiChunk);
     expect(msg.retryWarning).toBe("请求出错（502），5 秒后重试（第 2/3 次）");
 

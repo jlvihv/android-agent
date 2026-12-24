@@ -29,7 +29,8 @@
 body {
   margin: 0;
   padding: 14px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 13px;
   background: var(--bg);
   color: var(--text);
@@ -66,8 +67,12 @@ h1 {
   color: #fff;
 }
 
-.badge-on { background: var(--ok); }
-.badge-off { background: var(--muted); }
+.badge-on {
+  background: var(--ok);
+}
+.badge-off {
+  background: var(--muted);
+}
 
 .card {
   background: var(--card);
@@ -173,6 +178,12 @@ h1 {
   color: var(--text);
 }
 
-.log-error .log-action { color: var(--err); }
-.log-warn .log-action { color: var(--warn); }
-.log-success .log-action { color: var(--ok); }
+.log-error .log-action {
+  color: var(--err);
+}
+.log-warn .log-action {
+  color: var(--warn);
+}
+.log-success .log-action {
+  color: var(--ok);
+}

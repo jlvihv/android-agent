@@ -10,7 +10,9 @@
   const CONTENT_VERSION = "1.10.0";
   if (window.__AAB_CONTENT_VERSION__ === CONTENT_VERSION) return;
   if (typeof window.__AAB_CONTENT_CLEANUP__ === "function") {
-    try { window.__AAB_CONTENT_CLEANUP__(); } catch {}
+    try {
+      window.__AAB_CONTENT_CLEANUP__();
+    } catch {}
   }
   window.__AAB_CONTENT_LOADED__ = true;
   window.__AAB_CONTENT_VERSION__ = CONTENT_VERSION;
@@ -134,7 +136,11 @@
     if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
     const win = el.ownerDocument?.defaultView || window;
     const style = win.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.opacity === "0"
+    ) {
       return false;
     }
     const rect = el.getBoundingClientRect();
@@ -144,7 +150,9 @@
   function getVisibleModals() {
     const raw = queryAllDeep(MODAL_SELECTOR).filter(isVisible);
     // 去掉嵌套在另一个可见弹窗内部的重复外框
-    return raw.filter((el) => !raw.some((other) => other !== el && other.contains(el)));
+    return raw.filter(
+      (el) => !raw.some((other) => other !== el && other.contains(el)),
+    );
   }
 
   function cleanText(str, maxLen = 80) {
@@ -177,7 +185,7 @@
         el.getAttribute("alt") ||
         el.getAttribute("name") ||
         el.value ||
-        ""
+        "",
     );
   }
 
@@ -186,10 +194,14 @@
     if (!raw) throw new Error("缺少目标选择器或 @eN 引用");
 
     if (/^@?e\d+$/i.test(raw)) {
-      const key = raw.startsWith("@") ? raw.toLowerCase() : `@${raw.toLowerCase()}`;
+      const key = raw.startsWith("@")
+        ? raw.toLowerCase()
+        : `@${raw.toLowerCase()}`;
       const el = refMap.get(key);
       if (!el || !el.isConnected) {
-        throw new Error(`引用 ${key} 已失效或不存在，请先重新执行 get_backbone`);
+        throw new Error(
+          `引用 ${key} 已失效或不存在，请先重新执行 get_backbone`,
+        );
       }
       return el;
     }
@@ -207,7 +219,11 @@
     let cy = y;
     let el = doc.elementFromPoint(cx, cy);
     // 若命中同源 iframe，继续向下定位 iframe 内的真实元素
-    for (let depth = 0; depth < 3 && el && (el.tagName === "IFRAME" || el.tagName === "FRAME"); depth++) {
+    for (
+      let depth = 0;
+      depth < 3 && el && (el.tagName === "IFRAME" || el.tagName === "FRAME");
+      depth++
+    ) {
       try {
         const innerDoc = el.contentDocument;
         if (!innerDoc) break;
@@ -251,14 +267,25 @@
     if (!isVisible(el)) return false;
     if (tag === "LABEL") {
       // 仅保留关联表单控件或可点击的 label（如 AntD/TDesign 自定义 radio/checkbox 外壳）
-      if (el.getAttribute("for") || el.querySelector("input, select, textarea")) return true;
+      if (el.getAttribute("for") || el.querySelector("input, select, textarea"))
+        return true;
       const win = el.ownerDocument?.defaultView || window;
-      return win.getComputedStyle(el).cursor === "pointer" && cleanText(el.innerText, 80).length > 0;
+      return (
+        win.getComputedStyle(el).cursor === "pointer" &&
+        cleanText(el.innerText, 80).length > 0
+      );
     }
-    if (el.hasAttribute("tabindex") && !el.matches("a[href], button, input, textarea, select, summary, [role]")) {
+    if (
+      el.hasAttribute("tabindex") &&
+      !el.matches("a[href], button, input, textarea, select, summary, [role]")
+    ) {
       const rect = el.getBoundingClientRect();
       // 排除整页/整弹窗级别的大容器 wrapper
-      if (rect.width > window.innerWidth * 0.7 && rect.height > window.innerHeight * 0.5) return false;
+      if (
+        rect.width > window.innerWidth * 0.7 &&
+        rect.height > window.innerHeight * 0.5
+      )
+        return false;
       const lbl = getLabel(el);
       if (!lbl && !inModal) return false;
     }
@@ -270,7 +297,11 @@
     const win = modal.ownerDocument?.defaultView || window;
     for (const el of modal.querySelectorAll("div, span, li, p")) {
       if (existingSet.has(el) || !isVisible(el)) continue;
-      if (el.querySelector("button, a[href], input, select, textarea, [role='button'], [role='radio'], [role='checkbox']")) {
+      if (
+        el.querySelector(
+          "button, a[href], input, select, textarea, [role='button'], [role='radio'], [role='checkbox']",
+        )
+      ) {
         continue;
       }
       const style = win.getComputedStyle(el);
@@ -287,7 +318,9 @@
 
   function formatInteractiveLine(el, ref, inModal) {
     const tag = el.tagName.toLowerCase();
-    let role = el.getAttribute("role") || (tag === "input" ? `input:${el.type || "text"}` : tag);
+    let role =
+      el.getAttribute("role") ||
+      (tag === "input" ? `input:${el.type || "text"}` : tag);
     let label = getLabel(el);
     const extras = [];
     if (inModal) extras.push("[modal]");
@@ -297,7 +330,10 @@
       if (el.accept) extras.push(`accept="${cleanText(el.accept, 30)}"`);
       if (!label) {
         const p = el.parentElement;
-        const hint = cleanText(p?.innerText || p?.parentElement?.innerText || "", 40);
+        const hint = cleanText(
+          p?.innerText || p?.parentElement?.innerText || "",
+          40,
+        );
         if (hint) label = hint;
       }
     } else if (tag === "input" || tag === "textarea" || tag === "select") {
@@ -307,7 +343,9 @@
         extras.push(el.checked ? "[checked]" : "[unchecked]");
       }
     } else if (tag === "label") {
-      const innerInput = el.querySelector("input[type='radio'], input[type='checkbox']");
+      const innerInput = el.querySelector(
+        "input[type='radio'], input[type='checkbox']",
+      );
       if (innerInput) {
         role = innerInput.type;
         extras.push(innerInput.checked ? "[checked]" : "[unchecked]");
@@ -317,11 +355,14 @@
       extras.push("[draggable]");
     }
     const ariaChecked = el.getAttribute("aria-checked");
-    if (ariaChecked === "true" && !extras.includes("[checked]")) extras.push("[checked]");
-    if (ariaChecked === "false" && !extras.includes("[unchecked]")) extras.push("[unchecked]");
+    if (ariaChecked === "true" && !extras.includes("[checked]"))
+      extras.push("[checked]");
+    if (ariaChecked === "false" && !extras.includes("[unchecked]"))
+      extras.push("[unchecked]");
     if (tag === "a" && el.getAttribute("href")) {
       const href = cleanText(el.getAttribute("href"), 60);
-      if (href && !href.startsWith("javascript:")) extras.push(`href="${href}"`);
+      if (href && !href.startsWith("javascript:"))
+        extras.push(`href="${href}"`);
     }
     if (el.ownerDocument !== document) {
       extras.push("[iframe]");
@@ -429,7 +470,13 @@
     try {
       if (location.protocol === "file:") return true;
       const h = location.hostname || "";
-      if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost")) {
+      if (
+        h === "localhost" ||
+        h === "127.0.0.1" ||
+        h === "::1" ||
+        h === "[::1]" ||
+        h.endsWith(".localhost")
+      ) {
         return true;
       }
     } catch {}
@@ -460,10 +507,18 @@
       rect.right <= window.innerWidth;
     if (inView) return;
     if (fast) {
-      el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+      el.scrollIntoView({
+        behavior: "instant",
+        block: "center",
+        inline: "center",
+      });
       return;
     }
-    el.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+    el.scrollIntoView({
+      behavior: "smooth",
+      block: "center",
+      inline: "center",
+    });
     await sleep(randInt(140, 280));
   }
 
@@ -481,11 +536,17 @@
       const startX =
         lastPointer.x !== null
           ? lastPointer.x
-          : Math.max(4, Math.min(win.innerWidth - 4, targetX + randBetween(-140, 140)));
+          : Math.max(
+              4,
+              Math.min(win.innerWidth - 4, targetX + randBetween(-140, 140)),
+            );
       const startY =
         lastPointer.y !== null
           ? lastPointer.y
-          : Math.max(4, Math.min(win.innerHeight - 4, targetY + randBetween(-110, 110)));
+          : Math.max(
+              4,
+              Math.min(win.innerHeight - 4, targetY + randBetween(-110, 110)),
+            );
 
       // 二次贝塞尔曲线控制点，带一点自然弧度
       const midX = (startX + targetX) / 2 + randBetween(-35, 35);
@@ -510,9 +571,13 @@
 
     const finalInit = { ...baseInit, clientX: targetX, clientY: targetY };
     el.dispatchEvent(new PointerEvent("pointerover", finalInit));
-    el.dispatchEvent(new PointerEvent("pointerenter", { ...finalInit, bubbles: false }));
+    el.dispatchEvent(
+      new PointerEvent("pointerenter", { ...finalInit, bubbles: false }),
+    );
     el.dispatchEvent(new MouseEvent("mouseover", finalInit));
-    el.dispatchEvent(new MouseEvent("mouseenter", { ...finalInit, bubbles: false }));
+    el.dispatchEvent(
+      new MouseEvent("mouseenter", { ...finalInit, bubbles: false }),
+    );
     el.dispatchEvent(new PointerEvent("pointermove", finalInit));
     el.dispatchEvent(new MouseEvent("mousemove", finalInit));
     return finalInit;
@@ -543,7 +608,12 @@
             src: hit.el.src || hit.el.getAttribute("src") || "",
             innerX: hit.x - rect.left,
             innerY: hit.y - rect.top,
-            rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+            rect: {
+              left: rect.left,
+              top: rect.top,
+              width: rect.width,
+              height: rect.height,
+            },
           },
         };
       }
@@ -566,21 +636,31 @@
       await sleep(randInt(30, 85));
     }
 
-    el.dispatchEvent(new PointerEvent("pointerdown", { ...init, button: 0, buttons: 1 }));
-    el.dispatchEvent(new MouseEvent("mousedown", { ...init, button: 0, buttons: 1 }));
+    el.dispatchEvent(
+      new PointerEvent("pointerdown", { ...init, button: 0, buttons: 1 }),
+    );
+    el.dispatchEvent(
+      new MouseEvent("mousedown", { ...init, button: 0, buttons: 1 }),
+    );
     if (typeof el.focus === "function") el.focus();
 
     if (!fast) {
       await sleep(randInt(45, 125));
     }
 
-    el.dispatchEvent(new PointerEvent("pointerup", { ...init, button: 0, buttons: 0 }));
-    el.dispatchEvent(new MouseEvent("mouseup", { ...init, button: 0, buttons: 0 }));
+    el.dispatchEvent(
+      new PointerEvent("pointerup", { ...init, button: 0, buttons: 0 }),
+    );
+    el.dispatchEvent(
+      new MouseEvent("mouseup", { ...init, button: 0, buttons: 0 }),
+    );
     // SVG/path/use 等非 HTMLElement 没有 .click()；改派发可冒泡 MouseEvent("click")，避免报 el.click is not a function
     if (typeof el.click === "function") {
       el.click();
     } else {
-      el.dispatchEvent(new MouseEvent("click", { ...init, button: 0, buttons: 0, detail: 1 }));
+      el.dispatchEvent(
+        new MouseEvent("click", { ...init, button: 0, buttons: 0, detail: 1 }),
+      );
     }
 
     const waitMs = Math.min(5000, Math.max(0, Number(params.waitMs) || 0));
@@ -635,7 +715,12 @@
           innerY1: hit.y - rect.top,
           innerX2: x2 - rect.left,
           innerY2: y2 - rect.top,
-          rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+          rect: {
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height,
+          },
         },
       };
     }
@@ -656,21 +741,38 @@
       isPrimary: true,
     };
 
-    const dragSrc = el.closest?.('[draggable="true"]') || (el.draggable ? el : null);
+    const dragSrc =
+      el.closest?.('[draggable="true"]') || (el.draggable ? el : null);
     const useHtml5 = Boolean(dragSrc || params.html5);
-    const dt = useHtml5 && typeof DataTransfer === "function" ? new DataTransfer() : null;
+    const dt =
+      useHtml5 && typeof DataTransfer === "function"
+        ? new DataTransfer()
+        : null;
 
     const startInit = await movePointerHuman(el, win, sx, sy, fast);
-    el.dispatchEvent(new PointerEvent("pointerdown", { ...startInit, button: 0, buttons: 1 }));
-    el.dispatchEvent(new MouseEvent("mousedown", { ...startInit, button: 0, buttons: 1 }));
+    el.dispatchEvent(
+      new PointerEvent("pointerdown", { ...startInit, button: 0, buttons: 1 }),
+    );
+    el.dispatchEvent(
+      new MouseEvent("mousedown", { ...startInit, button: 0, buttons: 1 }),
+    );
     if (useHtml5 && dt) {
       (dragSrc || el).dispatchEvent(
-        new DragEvent("dragstart", { bubbles: true, cancelable: true, clientX: sx, clientY: sy, dataTransfer: dt }),
+        new DragEvent("dragstart", {
+          bubbles: true,
+          cancelable: true,
+          clientX: sx,
+          clientY: sy,
+          dataTransfer: dt,
+        }),
       );
     }
     if (!fast) await sleep(randInt(35, 75));
 
-    const steps = Math.max(4, Math.min(40, Number(params.steps) || (fast ? 8 : 16)));
+    const steps = Math.max(
+      4,
+      Math.min(40, Number(params.steps) || (fast ? 8 : 16)),
+    );
     let lastOver = null;
     for (let i = 1; i <= steps; i++) {
       const t = i / steps;
@@ -679,7 +781,13 @@
       const jitterY = !fast && i < steps ? randBetween(-1.5, 1.5) : 0;
       const cx = sx + (ex - sx) * ease;
       const cy = sy + (ey - sy) * ease + jitterY;
-      const moveInit = { ...baseInit, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+      const moveInit = {
+        ...baseInit,
+        clientX: cx,
+        clientY: cy,
+        button: 0,
+        buttons: 1,
+      };
       const over = doc.elementFromPoint(cx, cy) || el;
       el.dispatchEvent(new PointerEvent("pointermove", moveInit));
       win.dispatchEvent(new PointerEvent("pointermove", moveInit));
@@ -688,24 +796,78 @@
       if (useHtml5 && dt) {
         if (over !== lastOver) {
           if (lastOver) {
-            lastOver.dispatchEvent(new DragEvent("dragleave", { bubbles: true, cancelable: true, clientX: cx, clientY: cy, dataTransfer: dt }));
+            lastOver.dispatchEvent(
+              new DragEvent("dragleave", {
+                bubbles: true,
+                cancelable: true,
+                clientX: cx,
+                clientY: cy,
+                dataTransfer: dt,
+              }),
+            );
           }
-          over.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, clientX: cx, clientY: cy, dataTransfer: dt }));
+          over.dispatchEvent(
+            new DragEvent("dragenter", {
+              bubbles: true,
+              cancelable: true,
+              clientX: cx,
+              clientY: cy,
+              dataTransfer: dt,
+            }),
+          );
           lastOver = over;
         }
-        over.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, clientX: cx, clientY: cy, dataTransfer: dt }));
+        over.dispatchEvent(
+          new DragEvent("dragover", {
+            bubbles: true,
+            cancelable: true,
+            clientX: cx,
+            clientY: cy,
+            dataTransfer: dt,
+          }),
+        );
       }
       lastPointer.x = cx;
       lastPointer.y = cy;
       await sleep(fast ? 6 : randInt(12, 24));
     }
 
-    const endInit = { ...baseInit, clientX: ex, clientY: ey, button: 0, buttons: 0 };
+    const endInit = {
+      ...baseInit,
+      clientX: ex,
+      clientY: ey,
+      button: 0,
+      buttons: 0,
+    };
     const endTarget = doc.elementFromPoint(ex, ey) || el;
     if (useHtml5 && dt) {
-      endTarget.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, clientX: ex, clientY: ey, dataTransfer: dt }));
-      endTarget.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: ex, clientY: ey, dataTransfer: dt }));
-      (dragSrc || el).dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true, clientX: ex, clientY: ey, dataTransfer: dt }));
+      endTarget.dispatchEvent(
+        new DragEvent("dragover", {
+          bubbles: true,
+          cancelable: true,
+          clientX: ex,
+          clientY: ey,
+          dataTransfer: dt,
+        }),
+      );
+      endTarget.dispatchEvent(
+        new DragEvent("drop", {
+          bubbles: true,
+          cancelable: true,
+          clientX: ex,
+          clientY: ey,
+          dataTransfer: dt,
+        }),
+      );
+      (dragSrc || el).dispatchEvent(
+        new DragEvent("dragend", {
+          bubbles: true,
+          cancelable: true,
+          clientX: ex,
+          clientY: ey,
+          dataTransfer: dt,
+        }),
+      );
     }
     el.dispatchEvent(new PointerEvent("pointerup", endInit));
     win.dispatchEvent(new PointerEvent("pointerup", endInit));
@@ -738,7 +900,9 @@
       try {
         list = Array.from(root.querySelectorAll(selector));
       } catch (err) {
-        throw new Error(`无效 CSS 选择器「${selector}」：${err?.message || err}`);
+        throw new Error(
+          `无效 CSS 选择器「${selector}」：${err?.message || err}`,
+        );
       }
       for (const el of list) {
         if (seen.has(el)) continue;
@@ -766,8 +930,17 @@
     const items = matched.slice(0, limit).map(({ el, ox, oy }, i) => {
       const r = el.getBoundingClientRect();
       const st = getComputedStyle(el);
-      const visible = st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0;
-      const text = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "")
+      const visible =
+        st.display !== "none" &&
+        st.visibility !== "hidden" &&
+        r.width > 0 &&
+        r.height > 0;
+      const text = (
+        el.innerText ||
+        el.getAttribute("aria-label") ||
+        el.getAttribute("placeholder") ||
+        ""
+      )
         .trim()
         .replace(/\s+/g, " ")
         .slice(0, 60);
@@ -822,18 +995,27 @@
     }
 
     const chars = Array.from(text);
-    const useHumanType = !fast && chars.length > 0 && chars.length <= HUMAN_TYPE_MAX_CHARS;
+    const useHumanType =
+      !fast && chars.length > 0 && chars.length <= HUMAN_TYPE_MAX_CHARS;
 
     if (!fast && useHumanType) {
       const rect = el.getBoundingClientRect();
       const { x, y } = pickHumanPoint(rect, false);
       const init = await movePointerHuman(el, win, x, y, false);
-      el.dispatchEvent(new PointerEvent("pointerdown", { ...init, button: 0, buttons: 1 }));
-      el.dispatchEvent(new MouseEvent("mousedown", { ...init, button: 0, buttons: 1 }));
+      el.dispatchEvent(
+        new PointerEvent("pointerdown", { ...init, button: 0, buttons: 1 }),
+      );
+      el.dispatchEvent(
+        new MouseEvent("mousedown", { ...init, button: 0, buttons: 1 }),
+      );
       if (typeof el.focus === "function") el.focus();
       await sleep(randInt(35, 90));
-      el.dispatchEvent(new PointerEvent("pointerup", { ...init, button: 0, buttons: 0 }));
-      el.dispatchEvent(new MouseEvent("mouseup", { ...init, button: 0, buttons: 0 }));
+      el.dispatchEvent(
+        new PointerEvent("pointerup", { ...init, button: 0, buttons: 0 }),
+      );
+      el.dispatchEvent(
+        new MouseEvent("mouseup", { ...init, button: 0, buttons: 0 }),
+      );
       el.click();
       await sleep(randInt(40, 110));
     } else if (typeof el.focus === "function") {
@@ -849,7 +1031,13 @@
           el.dispatchEvent(new KeyboardEvent("keydown", keyInit));
           cur += ch;
           setNativeValue(el, cur);
-          el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: ch }));
+          el.dispatchEvent(
+            new InputEvent("input", {
+              bubbles: true,
+              inputType: "insertText",
+              data: ch,
+            }),
+          );
           el.dispatchEvent(new KeyboardEvent("keyup", keyInit));
           const isPauseChar = ch === " " || /[.,，。!?！？\n]/.test(ch);
           const delay = isPauseChar ? randInt(55, 100) : randInt(18, 50);
@@ -858,7 +1046,13 @@
         el.dispatchEvent(new Event("change", { bubbles: true }));
       } else {
         setNativeValue(el, text);
-        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
+        el.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            inputType: "insertReplacementText",
+            data: text,
+          }),
+        );
         el.dispatchEvent(new Event("change", { bubbles: true }));
       }
     } else {
@@ -875,7 +1069,13 @@
           if (!doc.execCommand("insertText", false, ch)) {
             el.innerText = (el.innerText || "") + ch;
           }
-          el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: ch }));
+          el.dispatchEvent(
+            new InputEvent("input", {
+              bubbles: true,
+              inputType: "insertText",
+              data: ch,
+            }),
+          );
           el.dispatchEvent(new KeyboardEvent("keyup", keyInit));
           const delay = ch === " " ? randInt(55, 100) : randInt(18, 50);
           await sleep(delay);
@@ -885,14 +1085,27 @@
         if (!doc.execCommand("insertText", false, text)) {
           el.innerText = text;
         }
-        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
+        el.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            inputType: "insertReplacementText",
+            data: text,
+          }),
+        );
         el.dispatchEvent(new Event("change", { bubbles: true }));
       }
     }
 
     if (shouldSubmit) {
       if (!fast) await sleep(randInt(120, 260));
-      const keyInit = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+      const keyInit = {
+        key: "Enter",
+        code: "Enter",
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+        cancelable: true,
+      };
       el.dispatchEvent(new KeyboardEvent("keydown", keyInit));
       el.dispatchEvent(new KeyboardEvent("keypress", keyInit));
       if (!fast) await sleep(randInt(35, 85));
@@ -903,7 +1116,9 @@
     }
 
     await sleep(20);
-    const actual = isInput ? String(el.value ?? "") : String(el.innerText ?? "");
+    const actual = isInput
+      ? String(el.value ?? "")
+      : String(el.innerText ?? "");
     return {
       ok: true,
       data: {
@@ -917,16 +1132,23 @@
   function cmdSelect(params = {}) {
     const el = resolveElement(params.target);
     if (el.tagName !== "SELECT") {
-      throw new Error(`目标元素 <${el.tagName.toLowerCase()}> 不是 <select> 下拉框`);
+      throw new Error(
+        `目标元素 <${el.tagName.toLowerCase()}> 不是 <select> 下拉框`,
+      );
     }
     const want = String(params.value ?? "");
     const options = Array.from(el.options);
     const match =
       options.find((o) => o.value === want) ||
       options.find((o) => o.text.trim() === want) ||
-      options.find((o) => o.text.trim().toLowerCase().includes(want.toLowerCase()));
+      options.find((o) =>
+        o.text.trim().toLowerCase().includes(want.toLowerCase()),
+      );
     if (!match) {
-      const available = options.slice(0, 15).map((o) => `${o.value} (${o.text.trim()})`).join(", ");
+      const available = options
+        .slice(0, 15)
+        .map((o) => `${o.value} (${o.text.trim()})`)
+        .join(", ");
       throw new Error(`下拉框中找不到选项 "${want}"。可选：${available}`);
     }
     el.value = match.value;
@@ -952,7 +1174,8 @@
     const keyInit = {
       key,
       code: key,
-      keyCode: key === "Enter" ? 13 : key === "Escape" ? 27 : key === "Tab" ? 9 : 0,
+      keyCode:
+        key === "Enter" ? 13 : key === "Escape" ? 27 : key === "Tab" ? 9 : 0,
       bubbles: true,
       cancelable: true,
     };
@@ -961,7 +1184,11 @@
     if (!fast) await sleep(randInt(35, 90));
     targetEl.dispatchEvent(new KeyboardEvent("keyup", keyInit));
 
-    if (key === "Enter" && targetEl.form && typeof targetEl.form.requestSubmit === "function") {
+    if (
+      key === "Enter" &&
+      targetEl.form &&
+      typeof targetEl.form.requestSubmit === "function"
+    ) {
       targetEl.form.requestSubmit();
     }
     return { ok: true, data: { key } };
@@ -970,13 +1197,17 @@
   async function cmdScroll(params = {}) {
     const direction = String(params.direction || "down").toLowerCase();
     const fast = isFastMode(params);
-    const baseAmount = Number(params.amount) || Math.round(window.innerHeight * 0.8);
+    const baseAmount =
+      Number(params.amount) || Math.round(window.innerHeight * 0.8);
 
     if (fast) {
       if (direction === "top") {
         window.scrollTo({ top: 0, behavior: "instant" });
       } else if (direction === "bottom") {
-        window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
+        window.scrollTo({
+          top: document.documentElement.scrollHeight,
+          behavior: "instant",
+        });
       } else if (direction === "up") {
         window.scrollBy({ top: -baseAmount, behavior: "instant" });
       } else {
@@ -987,7 +1218,12 @@
       if (direction === "top") {
         totalDelta = -window.scrollY;
       } else if (direction === "bottom") {
-        totalDelta = Math.max(0, document.documentElement.scrollHeight - window.innerHeight - window.scrollY);
+        totalDelta = Math.max(
+          0,
+          document.documentElement.scrollHeight -
+            window.innerHeight -
+            window.scrollY,
+        );
       } else {
         const jittered = Math.round(baseAmount * randBetween(0.85, 1.15));
         totalDelta = direction === "up" ? -jittered : jittered;
@@ -1045,7 +1281,10 @@
   }
 
   function cmdText(params = {}) {
-    const maxLen = Math.min(30000, Math.max(500, Number(params.maxLength) || 12000));
+    const maxLen = Math.min(
+      30000,
+      Math.max(500, Number(params.maxLength) || 12000),
+    );
     const parts = [];
     const state = { total: 0 };
 
@@ -1089,7 +1328,10 @@
   }
 
   function cmdHtml(params = {}) {
-    const maxLen = Math.min(500000, Math.max(1000, Number(params.maxLength) || 200000));
+    const maxLen = Math.min(
+      500000,
+      Math.max(1000, Number(params.maxLength) || 200000),
+    );
     const raw = document.documentElement?.outerHTML || "";
     return {
       ok: true,
@@ -1106,7 +1348,10 @@
   async function cmdWaitText(params = {}) {
     const needle = String(params.text || "").trim();
     if (!needle) throw new Error("缺少等待的文本参数");
-    const timeoutMs = Math.min(120000, Math.max(500, Number(params.timeout) || 10000));
+    const timeoutMs = Math.min(
+      120000,
+      Math.max(500, Number(params.timeout) || 10000),
+    );
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       for (const root of getDocRoots(document)) {
@@ -1115,7 +1360,12 @@
         if (txt.includes(needle)) {
           return {
             ok: true,
-            data: { text: needle, elapsedMs: Date.now() - start, url: location.href, title: document.title || "" },
+            data: {
+              text: needle,
+              elapsedMs: Date.now() - start,
+              url: location.href,
+              title: document.title || "",
+            },
           };
         }
       }
@@ -1127,8 +1377,12 @@
   async function cmdWaitSelector(params = {}) {
     const selector = String(params.selector || "").trim();
     if (!selector) throw new Error("缺少等待的选择器参数");
-    const wantHidden = String(params.state || "visible").toLowerCase() === "hidden";
-    const timeoutMs = Math.min(120000, Math.max(500, Number(params.timeout) || 10000));
+    const wantHidden =
+      String(params.state || "visible").toLowerCase() === "hidden";
+    const timeoutMs = Math.min(
+      120000,
+      Math.max(500, Number(params.timeout) || 10000),
+    );
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       const el = queryFirstDeep(selector);
@@ -1147,7 +1401,9 @@
       }
       await new Promise((r) => setTimeout(r, 150));
     }
-    throw new Error(`等待选择器 "${selector}" (${wantHidden ? "隐藏" : "可见"}) 超时（${timeoutMs}ms）`);
+    throw new Error(
+      `等待选择器 "${selector}" (${wantHidden ? "隐藏" : "可见"}) 超时（${timeoutMs}ms）`,
+    );
   }
 
   function findFileInput(target) {
@@ -1158,12 +1414,19 @@
       return first;
     }
     const el = resolveElement(raw);
-    if (el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file") {
+    if (
+      el.tagName === "INPUT" &&
+      String(el.type || "").toLowerCase() === "file"
+    ) {
       return el;
     }
     if (el.tagName === "LABEL" && el.htmlFor) {
       const linked = el.ownerDocument?.getElementById(el.htmlFor);
-      if (linked && linked.tagName === "INPUT" && String(linked.type || "").toLowerCase() === "file") {
+      if (
+        linked &&
+        linked.tagName === "INPUT" &&
+        String(linked.type || "").toLowerCase() === "file"
+      ) {
         return linked;
       }
     }
@@ -1175,13 +1438,22 @@
       if (found) return found;
       cur = cur.parentElement;
     }
-    throw new Error(`目标元素「${raw}」不是文件上传控件，周围也未找到 input[type="file"]`);
+    throw new Error(
+      `目标元素「${raw}」不是文件上传控件，周围也未找到 input[type="file"]`,
+    );
   }
 
   function cmdUpload(params = {}) {
-    const rawList = Array.isArray(params.files) && params.files.length > 0
-      ? params.files
-      : [{ filename: params.filename, mimeType: params.mimeType, base64: params.base64 }];
+    const rawList =
+      Array.isArray(params.files) && params.files.length > 0
+        ? params.files
+        : [
+            {
+              filename: params.filename,
+              mimeType: params.mimeType,
+              base64: params.base64,
+            },
+          ];
     const input = findFileInput(params.target);
     const dt = new DataTransfer();
     let totalSize = 0;
@@ -1198,7 +1470,12 @@
       }
       totalSize += bytes.length;
       names.push(filename);
-      dt.items.add(new File([bytes], filename, { type: mimeType, lastModified: Date.now() }));
+      dt.items.add(
+        new File([bytes], filename, {
+          type: mimeType,
+          lastModified: Date.now(),
+        }),
+      );
     }
     input.files = dt.files;
     input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
@@ -1252,14 +1529,19 @@
       }
     })()
       .then((res) => sendResponse(res))
-      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      .catch((err) =>
+        sendResponse({ ok: false, error: err?.message || String(err) }),
+      );
     return true;
   };
   const onBlockedOpenMsg = (ev) => {
-    if (ev.source !== window || !ev.data || ev.data.__aabBlockedOpen !== true) return;
+    if (ev.source !== window || !ev.data || ev.data.__aabBlockedOpen !== true)
+      return;
     const url = typeof ev.data.url === "string" ? ev.data.url.trim() : "";
     if (!/^https?:\/\//i.test(url)) return;
-    chrome.runtime.sendMessage({ type: "AAB_BLOCKED_OPEN", url }).catch(() => {});
+    chrome.runtime
+      .sendMessage({ type: "AAB_BLOCKED_OPEN", url })
+      .catch(() => {});
   };
   window.addEventListener("message", onBlockedOpenMsg);
   chrome.runtime.onMessage.addListener(onDomCommand);

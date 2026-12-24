@@ -480,12 +480,16 @@
                     {formatTrigger(it)}
                   </span>
                   {#if it.condition_cmd}
-                    <span class="rounded-full bg-accent/15 px-2 py-0.5 text-accent">
+                    <span
+                      class="rounded-full bg-accent/15 px-2 py-0.5 text-accent"
+                    >
                       事件唤醒
                     </span>
                   {/if}
                   {#if it.kind !== "once" && it.auto_delete}
-                    <span class="rounded-full bg-control px-2 py-0.5 text-muted">
+                    <span
+                      class="rounded-full bg-control px-2 py-0.5 text-muted"
+                    >
                       唤醒即删
                     </span>
                   {/if}
@@ -722,14 +726,17 @@
           class="mt-1.5 w-full resize-none rounded-xl bg-ink px-3 py-2 font-mono text-code text-fg placeholder:text-faint"
         ></textarea>
         <p class="mt-1.5 text-meta text-faint">
-          留空则到点直接唤醒；填写 Shell 脚本后，到点先执行脚本，仅退出码为 0 时才唤醒 AI 并附带脚本输出，非 0 则静默跳过。
+          留空则到点直接唤醒；填写 Shell 脚本后，到点先执行脚本，仅退出码为 0
+          时才唤醒 AI 并附带脚本输出，非 0 则静默跳过。
         </p>
         {#if kind === "once"}
           <p class="mt-2 text-meta text-faint">
             一次性任务在触发完成后会自动删除（失败或错过时保留以便重试）。
           </p>
         {:else}
-          <label class="mt-2.5 flex cursor-pointer items-center gap-2 text-code text-fg">
+          <label
+            class="mt-2.5 flex cursor-pointer items-center gap-2 text-code text-fg"
+          >
             <input
               type="checkbox"
               bind:checked={autoDelete}

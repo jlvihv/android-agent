@@ -15,7 +15,16 @@ const DEFAULT_WS_URL = "ws" + "://127.0.0.1:8787/api/browser/ws";
 const DEFAULT_SESSION = "default";
 const KEEPALIVE_ALARM = "aab_keepalive";
 const MAX_LOGS = 40;
-const INTERACTIVE_ACTIONS = new Set(["click", "hover", "fill", "select", "press", "scroll", "back", "forward"]);
+const INTERACTIVE_ACTIONS = new Set([
+  "click",
+  "hover",
+  "fill",
+  "select",
+  "press",
+  "scroll",
+  "back",
+  "forward",
+]);
 
 let ws = null;
 let connected = false;
@@ -67,9 +76,13 @@ async function loadConfig() {
 }
 
 async function handleAutoReload(expectedHash) {
-  const targetHash = typeof expectedHash === "string" ? expectedHash.trim() : "";
+  const targetHash =
+    typeof expectedHash === "string" ? expectedHash.trim() : "";
   try {
-    const saved = await chrome.storage.local.get(["aab_last_reload_at", "aab_last_reload_hash"]);
+    const saved = await chrome.storage.local.get([
+      "aab_last_reload_at",
+      "aab_last_reload_hash",
+    ]);
     const lastAt = Number(saved.aab_last_reload_at || 0);
     const lastHash = String(saved.aab_last_reload_hash || "");
     if (lastHash === targetHash && Date.now() - lastAt < 30000) {
@@ -127,7 +140,9 @@ function getUiState() {
 }
 
 function broadcastUiState() {
-  chrome.runtime.sendMessage({ type: "AAB_STATE", state: getUiState() }).catch(() => {});
+  chrome.runtime
+    .sendMessage({ type: "AAB_STATE", state: getUiState() })
+    .catch(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +189,11 @@ function scheduleReconnect() {
 
 function connectWs(force = false) {
   if (ws) {
-    if (!force && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      !force &&
+      (ws.readyState === WebSocket.OPEN ||
+        ws.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
     try {
@@ -289,7 +308,12 @@ async function restoreTabRegistry() {
     if (reg.ownedTabs && typeof reg.ownedTabs === "object") {
       for (const [rawId, rec] of Object.entries(reg.ownedTabs)) {
         const tid = Number(rawId);
-        if (Number.isFinite(tid) && alive.has(tid) && rec && typeof rec.session === "string") {
+        if (
+          Number.isFinite(tid) &&
+          alive.has(tid) &&
+          rec &&
+          typeof rec.session === "string"
+        ) {
           ownedTabs.set(tid, {
             session: normalizeSession(rec.session),
             lastUsedAt: Number(rec.lastUsedAt) || Date.now(),
@@ -301,7 +325,11 @@ async function restoreTabRegistry() {
       for (const [sid, rawId] of Object.entries(reg.sessionTabs)) {
         const tid = Number(rawId);
         const normSid = normalizeSession(sid);
-        if (Number.isFinite(tid) && alive.has(tid) && ownedTabs.get(tid)?.session === normSid) {
+        if (
+          Number.isFinite(tid) &&
+          alive.has(tid) &&
+          ownedTabs.get(tid)?.session === normSid
+        ) {
           sessionTabs.set(normSid, tid);
         }
       }
@@ -316,7 +344,9 @@ async function withWindowCaptureLock(windowId, fn) {
   const key = Number.isFinite(windowId) ? windowId : -1;
   const prev = windowCaptureLocks.get(key) || Promise.resolve();
   let release;
-  const next = new Promise((r) => { release = r; });
+  const next = new Promise((r) => {
+    release = r;
+  });
   const chained = prev.then(() => next);
   windowCaptureLocks.set(key, chained);
   await prev;
@@ -351,10 +381,14 @@ function touchOwnedTab(tabId) {
 function assertTabOwnedBySession(tabId, session) {
   const rec = ownedTabs.get(tabId);
   if (!rec) {
-    throw new Error(`标签 [${tabId}] 不属于当前会话（不可操作用户或其他未登记的标签页，请先用 navigate 或 new_tab 打开自己的标签）`);
+    throw new Error(
+      `标签 [${tabId}] 不属于当前会话（不可操作用户或其他未登记的标签页，请先用 navigate 或 new_tab 打开自己的标签）`,
+    );
   }
   if (rec.session !== session) {
-    throw new Error(`标签 [${tabId}] 属于其他会话，当前会话无权操作（请用 list_tabs 查看本会话自己的标签页）`);
+    throw new Error(
+      `标签 [${tabId}] 属于其他会话，当前会话无权操作（请用 list_tabs 查看本会话自己的标签页）`,
+    );
   }
 }
 
@@ -398,7 +432,11 @@ async function enforceSessionTabLimit(session, keepTabId) {
     tabPacing.delete(item.tid);
     forgetTab(item.tid);
     await chrome.tabs.remove(item.tid).catch(() => {});
-    addLog("info", "tab_gc", `${sessionTag(session)}超出单会话上限(${MAX_TABS_PER_SESSION})，自动关闭最旧标签 [${item.tid}]`);
+    addLog(
+      "info",
+      "tab_gc",
+      `${sessionTag(session)}超出单会话上限(${MAX_TABS_PER_SESSION})，自动关闭最旧标签 [${item.tid}]`,
+    );
     excess--;
   }
   persistTabRegistry();
@@ -424,7 +462,11 @@ async function reapIdleTabs() {
     tabPacing.delete(item.tid);
     forgetTab(item.tid);
     await chrome.tabs.remove(item.tid).catch(() => {});
-    addLog("info", "tab_gc", `${sessionTag(item.session)}空闲超 30 分钟，自动关闭标签 [${item.tid}]`);
+    addLog(
+      "info",
+      "tab_gc",
+      `${sessionTag(item.session)}空闲超 30 分钟，自动关闭标签 [${item.tid}]`,
+    );
   }
   if (stale.length > 0) {
     persistTabRegistry();
@@ -454,7 +496,13 @@ function isLocalUrl(url) {
     const u = new URL(url);
     if (u.protocol === "file:") return true;
     const h = u.hostname || "";
-    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost");
+    return (
+      h === "localhost" ||
+      h === "127.0.0.1" ||
+      h === "::1" ||
+      h === "[::1]" ||
+      h.endsWith(".localhost")
+    );
   } catch {
     return false;
   }
@@ -504,7 +552,11 @@ async function getSessionTabIfAlive(session) {
   }
 }
 
-async function resolveTargetTab(tabId, session, { createIfMissing = false, url = "about:blank" } = {}) {
+async function resolveTargetTab(
+  tabId,
+  session,
+  { createIfMissing = false, url = "about:blank" } = {},
+) {
   // 1. 显式指定了 tabId：严格校验归属当前 session，禁止跨会话或碰用户标签
   if (tabId !== undefined && tabId !== null) {
     const id = Number(tabId);
@@ -518,7 +570,9 @@ async function resolveTargetTab(tabId, session, { createIfMissing = false, url =
     }
   }
   // 2. 优先复用该 session 当前工作标签，若已关闭则自动切到该 session 的下一个存活标签
-  const existing = (await getSessionTabIfAlive(session)) || (await promoteNextSessionTab(session));
+  const existing =
+    (await getSessionTabIfAlive(session)) ||
+    (await promoteNextSessionTab(session));
   if (existing) return existing;
 
   // 3. navigate 等需要新开页面的动作：后台创建该 session 专属标签，不覆盖用户正在看的网页
@@ -531,7 +585,9 @@ async function resolveTargetTab(tabId, session, { createIfMissing = false, url =
   }
 
   // 4. 严格隔离：本会话还没有专属标签时，绝不回退到用户或其他 Agent 的活动标签
-  throw new Error("当前会话还没有打开任何标签页，请先用 navigate <url> 或 new_tab 打开页面");
+  throw new Error(
+    "当前会话还没有打开任何标签页，请先用 navigate <url> 或 new_tab 打开页面",
+  );
 }
 
 function waitForTabComplete(tabId, timeoutMs = 15000) {
@@ -551,9 +607,12 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
     };
     chrome.tabs.onUpdated.addListener(onUpdated);
     const timer = setTimeout(finish, timeoutMs);
-    chrome.tabs.get(tabId).then((t) => {
-      if (t && t.status === "complete") finish();
-    }).catch(finish);
+    chrome.tabs
+      .get(tabId)
+      .then((t) => {
+        if (t && t.status === "complete") finish();
+      })
+      .catch(finish);
   });
 }
 
@@ -587,7 +646,14 @@ async function listChildFrames(tabId) {
       func: () => location.href,
     });
     return (res || [])
-      .filter((r) => r && r.frameId && r.frameId !== 0 && typeof r.result === "string" && /^https?:\/\//i.test(r.result))
+      .filter(
+        (r) =>
+          r &&
+          r.frameId &&
+          r.frameId !== 0 &&
+          typeof r.result === "string" &&
+          /^https?:\/\//i.test(r.result),
+      )
       .slice(0, 12)
       .map((r) => ({ frameId: r.frameId, url: r.result }));
   } catch {
@@ -601,7 +667,9 @@ function normUrlNoHash(u) {
     p.hash = "";
     return p.toString().replace(/\/+$/, "");
   } catch {
-    return String(u || "").replace(/#.*$/, "").replace(/\/+$/, "");
+    return String(u || "")
+      .replace(/#.*$/, "")
+      .replace(/\/+$/, "");
   }
 }
 
@@ -614,7 +682,9 @@ function urlOrigin(u) {
 }
 
 async function matchChildFrame(tabId, src, excludeFrameId = -1) {
-  const children = (await listChildFrames(tabId)).filter((f) => f.frameId !== excludeFrameId);
+  const children = (await listChildFrames(tabId)).filter(
+    (f) => f.frameId !== excludeFrameId,
+  );
   if (children.length === 0) return null;
   if (src) {
     const exact = children.find((f) => f.url === src);
@@ -635,10 +705,15 @@ async function listTopIframeOffsets(tabId) {
   try {
     const res = await chrome.scripting.executeScript({
       target: { tabId, frameIds: [0] },
-      func: () => Array.from(document.querySelectorAll("iframe, frame")).map((el) => {
-        const r = el.getBoundingClientRect();
-        return { src: el.src || el.getAttribute("src") || "", left: r.left, top: r.top };
-      }),
+      func: () =>
+        Array.from(document.querySelectorAll("iframe, frame")).map((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            src: el.src || el.getAttribute("src") || "",
+            left: r.left,
+            top: r.top,
+          };
+        }),
     });
     return Array.isArray(res?.[0]?.result) ? res[0].result : [];
   } catch {
@@ -664,13 +739,23 @@ function bytesToBase64(bytes) {
 
 async function compressDataUrl(dataUrl, quality, targetW = 0, targetH = 0) {
   if (!quality && !(targetW > 0 && targetH > 0)) {
-    return { mimeType: "image/png", dataUrl, width: 0, height: 0, scaled: false };
+    return {
+      mimeType: "image/png",
+      dataUrl,
+      width: 0,
+      height: 0,
+      scaled: false,
+    };
   }
   try {
     const resp = await fetch(dataUrl);
     const blob = await resp.blob();
     const bitmap = await createImageBitmap(blob);
-    const shouldScale = targetW > 0 && targetH > 0 && (Math.abs(bitmap.width - targetW) > 2 || Math.abs(bitmap.height - targetH) > 2);
+    const shouldScale =
+      targetW > 0 &&
+      targetH > 0 &&
+      (Math.abs(bitmap.width - targetW) > 2 ||
+        Math.abs(bitmap.height - targetH) > 2);
     const outW = shouldScale ? Math.round(targetW) : bitmap.width;
     const outH = shouldScale ? Math.round(targetH) : bitmap.height;
     const canvas = new OffscreenCanvas(outW, outH);
@@ -696,7 +781,13 @@ async function compressDataUrl(dataUrl, quality, targetW = 0, targetH = 0) {
       scaled: shouldScale,
     };
   } catch {
-    return { mimeType: "image/png", dataUrl, width: 0, height: 0, scaled: false };
+    return {
+      mimeType: "image/png",
+      dataUrl,
+      width: 0,
+      height: 0,
+      scaled: false,
+    };
   }
 }
 
@@ -727,7 +818,11 @@ async function openBlockedPopupTab(sourceTabId, rawUrl) {
     broadcastUiState();
     const opened = { id: created.id, url, via: "window.open" };
     recentPopupOpens.set(dedupKey, { at: Date.now(), tab: opened });
-    addLog("info", "popup", `${sessionTag(owner.session)}接管被拦 window.open → 新标签 [${created.id}] ${url}`);
+    addLog(
+      "info",
+      "popup",
+      `${sessionTag(owner.session)}接管被拦 window.open → 新标签 [${created.id}] ${url}`,
+    );
     return opened;
   } catch {
     recentPopupOpens.delete(dedupKey);
@@ -750,15 +845,31 @@ async function armMainWorldWindowOpenHook(tabId, frameId = 0) {
         window.open = function (...args) {
           const ret = origOpen.apply(this, args);
           if (!ret && Date.now() - (window.__AAB_CLICK_AT__ || 0) < 10000) {
-            const raw = args[0] !== undefined && args[0] !== null ? String(args[0]).trim() : "";
+            const raw =
+              args[0] !== undefined && args[0] !== null
+                ? String(args[0]).trim()
+                : "";
             if (raw && raw !== "about:blank") {
               let resolved = raw;
-              try { resolved = new URL(raw, location.href).href; } catch {}
-              const item = { url: resolved, target: String(args[1] || ""), at: Date.now() };
+              try {
+                resolved = new URL(raw, location.href).href;
+              } catch {}
+              const item = {
+                url: resolved,
+                target: String(args[1] || ""),
+                at: Date.now(),
+              };
               window.__AAB_BLOCKED_OPENS__ = window.__AAB_BLOCKED_OPENS__ || [];
               window.__AAB_BLOCKED_OPENS__.push(item);
               try {
-                window.postMessage({ __aabBlockedOpen: true, url: resolved, target: item.target }, "*");
+                window.postMessage(
+                  {
+                    __aabBlockedOpen: true,
+                    url: resolved,
+                    target: item.target,
+                  },
+                  "*",
+                );
               } catch {}
             }
           }
@@ -777,7 +888,9 @@ async function drainMainWorldBlockedOpens(tabId, frameId = 0) {
       target: { tabId, frameIds: [frameId] },
       world: "MAIN",
       func: () => {
-        const list = Array.isArray(window.__AAB_BLOCKED_OPENS__) ? window.__AAB_BLOCKED_OPENS__.slice() : [];
+        const list = Array.isArray(window.__AAB_BLOCKED_OPENS__)
+          ? window.__AAB_BLOCKED_OPENS__.slice()
+          : [];
         window.__AAB_BLOCKED_OPENS__ = [];
         return list;
       },
@@ -795,7 +908,8 @@ async function execMainWorldDrag(tabId, frameId, params) {
     func: async (p) => {
       // 后台标签页里 Chrome 会把 setTimeout 限流到 >=1000ms，改用 MessageChannel 派发无节流宏任务
       const yieldTick = (ms) => {
-        if (!document.hidden && ms > 0) return new Promise((r) => setTimeout(r, ms));
+        if (!document.hidden && ms > 0)
+          return new Promise((r) => setTimeout(r, ms));
         return new Promise((r) => {
           const ch = new MessageChannel();
           ch.port1.onmessage = () => r();
@@ -807,7 +921,11 @@ async function execMainWorldDrag(tabId, frameId, params) {
         let cx = x;
         let cy = y;
         let el = doc.elementFromPoint(cx, cy);
-        for (let d = 0; d < 3 && el && (el.tagName === "IFRAME" || el.tagName === "FRAME"); d++) {
+        for (
+          let d = 0;
+          d < 3 && el && (el.tagName === "IFRAME" || el.tagName === "FRAME");
+          d++
+        ) {
           try {
             const innerDoc = el.contentDocument;
             if (!innerDoc) break;
@@ -834,7 +952,8 @@ async function execMainWorldDrag(tabId, frameId, params) {
       }
       const startHit = deepElementFromPoint(document, x1, y1);
       const el = startHit.el;
-      if (!el) return { ok: false, error: `起点坐标 (${x1}, ${y1}) 处没有元素` };
+      if (!el)
+        return { ok: false, error: `起点坐标 (${x1}, ${y1}) 处没有元素` };
       if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
         const rect = el.getBoundingClientRect();
         return {
@@ -845,7 +964,12 @@ async function execMainWorldDrag(tabId, frameId, params) {
             innerY1: startHit.y - rect.top,
             innerX2: x2 - rect.left,
             innerY2: y2 - rect.top,
-            rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+            rect: {
+              left: rect.left,
+              top: rect.top,
+              width: rect.width,
+              height: rect.height,
+            },
           },
         };
       }
@@ -895,8 +1019,9 @@ async function execMainWorldDrag(tabId, frameId, params) {
         });
 
       const dragSrc =
-        el.closest?.('[draggable="true"], [data-rbd-draggable-id], [data-draggable]') ||
-        (el.draggable ? el : null);
+        el.closest?.(
+          '[draggable="true"], [data-rbd-draggable-id], [data-draggable]',
+        ) || (el.draggable ? el : null);
       const isHtml5 = Boolean(dragSrc && typeof DataTransfer === "function");
 
       el.dispatchEvent(mkPtr(startWin, "pointerover", sx, sy, 0, 0));
@@ -910,7 +1035,9 @@ async function execMainWorldDrag(tabId, frameId, params) {
 
       if (isHtml5) {
         const dt = new DataTransfer();
-        try { dt.effectAllowed = "all"; } catch {}
+        try {
+          dt.effectAllowed = "all";
+        } catch {}
         dragSrc.dispatchEvent(mkDrag(startWin, "dragstart", sx, sy, dt));
         await yieldTick(25);
 
@@ -924,7 +1051,10 @@ async function execMainWorldDrag(tabId, frameId, params) {
           const over = hit.el || el;
           dragSrc.dispatchEvent(mkDrag(startWin, "drag", hit.x, hit.y, dt));
           if (over !== lastOver) {
-            if (lastOver) lastOver.dispatchEvent(mkDrag(hit.win, "dragleave", hit.x, hit.y, dt));
+            if (lastOver)
+              lastOver.dispatchEvent(
+                mkDrag(hit.win, "dragleave", hit.x, hit.y, dt),
+              );
             over.dispatchEvent(mkDrag(hit.win, "dragenter", hit.x, hit.y, dt));
             lastOver = over;
           }
@@ -935,12 +1065,23 @@ async function execMainWorldDrag(tabId, frameId, params) {
         endHit = deepElementFromPoint(document, x2, y2);
         const endTarget = endHit.el || el;
         if (endTarget !== lastOver) {
-          if (lastOver) lastOver.dispatchEvent(mkDrag(endHit.win, "dragleave", endHit.x, endHit.y, dt));
-          endTarget.dispatchEvent(mkDrag(endHit.win, "dragenter", endHit.x, endHit.y, dt));
+          if (lastOver)
+            lastOver.dispatchEvent(
+              mkDrag(endHit.win, "dragleave", endHit.x, endHit.y, dt),
+            );
+          endTarget.dispatchEvent(
+            mkDrag(endHit.win, "dragenter", endHit.x, endHit.y, dt),
+          );
         }
-        endTarget.dispatchEvent(mkDrag(endHit.win, "dragover", endHit.x, endHit.y, dt));
-        endTarget.dispatchEvent(mkDrag(endHit.win, "drop", endHit.x, endHit.y, dt));
-        dragSrc.dispatchEvent(mkDrag(startWin, "dragend", endHit.x, endHit.y, dt));
+        endTarget.dispatchEvent(
+          mkDrag(endHit.win, "dragover", endHit.x, endHit.y, dt),
+        );
+        endTarget.dispatchEvent(
+          mkDrag(endHit.win, "drop", endHit.x, endHit.y, dt),
+        );
+        dragSrc.dispatchEvent(
+          mkDrag(startWin, "dragend", endHit.x, endHit.y, dt),
+        );
       } else {
         for (let i = 1; i <= steps; i++) {
           const t = i / steps;
@@ -950,23 +1091,53 @@ async function execMainWorldDrag(tabId, frameId, params) {
           const hit = deepElementFromPoint(document, gx, gy);
           const over = hit.el || el;
           el.dispatchEvent(mkPtr(startWin, "pointermove", hit.x, hit.y, 0, 1));
-          startWin.dispatchEvent(mkPtr(startWin, "pointermove", hit.x, hit.y, 0, 1));
+          startWin.dispatchEvent(
+            mkPtr(startWin, "pointermove", hit.x, hit.y, 0, 1),
+          );
           over.dispatchEvent(mkMouse(hit.win, "mousemove", hit.x, hit.y, 0, 1));
-          hit.win.dispatchEvent(mkMouse(hit.win, "mousemove", hit.x, hit.y, 0, 1));
+          hit.win.dispatchEvent(
+            mkMouse(hit.win, "mousemove", hit.x, hit.y, 0, 1),
+          );
           await yieldTick(14);
         }
         endHit = deepElementFromPoint(document, x2, y2);
         const endTarget = endHit.el || el;
-        el.dispatchEvent(mkPtr(startWin, "pointerup", endHit.x, endHit.y, 0, 0));
-        startWin.dispatchEvent(mkPtr(startWin, "pointerup", endHit.x, endHit.y, 0, 0));
-        endTarget.dispatchEvent(mkMouse(endHit.win, "mouseup", endHit.x, endHit.y, 0, 0));
-        endHit.win.dispatchEvent(mkMouse(endHit.win, "mouseup", endHit.x, endHit.y, 0, 0));
+        el.dispatchEvent(
+          mkPtr(startWin, "pointerup", endHit.x, endHit.y, 0, 0),
+        );
+        startWin.dispatchEvent(
+          mkPtr(startWin, "pointerup", endHit.x, endHit.y, 0, 0),
+        );
+        endTarget.dispatchEvent(
+          mkMouse(endHit.win, "mouseup", endHit.x, endHit.y, 0, 0),
+        );
+        endHit.win.dispatchEvent(
+          mkMouse(endHit.win, "mouseup", endHit.x, endHit.y, 0, 0),
+        );
       }
 
       const srcNode = dragSrc || el;
       const dropNode = endHit.el || el;
-      const label = (srcNode.innerText || srcNode.getAttribute?.("aria-label") || srcNode.getAttribute?.("title") || "").replace(/\s+/g, " ").trim().slice(0, 60);
-      const dropLabel = (dropNode.innerText || dropNode.getAttribute?.("aria-label") || dropNode.getAttribute?.("title") || dropNode.className || "").toString().replace(/\s+/g, " ").trim().slice(0, 40);
+      const label = (
+        srcNode.innerText ||
+        srcNode.getAttribute?.("aria-label") ||
+        srcNode.getAttribute?.("title") ||
+        ""
+      )
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 60);
+      const dropLabel = (
+        dropNode.innerText ||
+        dropNode.getAttribute?.("aria-label") ||
+        dropNode.getAttribute?.("title") ||
+        dropNode.className ||
+        ""
+      )
+        .toString()
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 40);
       return {
         ok: true,
         data: {
@@ -1013,8 +1184,12 @@ async function dispatchAction(action, params) {
         chrome.tabs.query({}),
         chrome.windows.getAll({ populate: false }),
       ]);
-      const focusedMap = new Map(allWins.map((w) => [w.id, Boolean(w.focused)]));
-      const myTab = (await getSessionTabIfAlive(session)) || (await promoteNextSessionTab(session));
+      const focusedMap = new Map(
+        allWins.map((w) => [w.id, Boolean(w.focused)]),
+      );
+      const myTab =
+        (await getSessionTabIfAlive(session)) ||
+        (await promoteNextSessionTab(session));
       const myTabId = myTab ? myTab.id : null;
       const includeAll = params.all === true;
       const visibleTabs = includeAll
@@ -1029,7 +1204,8 @@ async function dispatchAction(action, params) {
       const data = visibleTabs.map((t) => {
         const windowFocused = Boolean(focusedMap.get(t.windowId));
         const owner = ownedTabs.get(t.id);
-        const sessions = tabSessions.get(t.id) || (owner ? [owner.session] : []);
+        const sessions =
+          tabSessions.get(t.id) || (owner ? [owner.session] : []);
         return {
           id: t.id,
           windowId: t.windowId,
@@ -1043,7 +1219,11 @@ async function dispatchAction(action, params) {
           status: t.status || "",
         };
       });
-      addLog("info", "tabs", `${stag}列出 ${data.length} 个${includeAll ? "全部" : "本会话"}标签页`);
+      addLog(
+        "info",
+        "tabs",
+        `${stag}列出 ${data.length} 个${includeAll ? "全部" : "本会话"}标签页`,
+      );
       return { ok: true, data };
     }
 
@@ -1053,7 +1233,8 @@ async function dispatchAction(action, params) {
         if (rec.session === session) toClose.add(tid);
       }
       const cur = sessionTabs.get(session);
-      if (cur !== undefined && ownedTabs.get(cur)?.session === session) toClose.add(cur);
+      if (cur !== undefined && ownedTabs.get(cur)?.session === session)
+        toClose.add(cur);
       let closed = 0;
       for (const tid of toClose) {
         ownedTabs.delete(tid);
@@ -1087,7 +1268,15 @@ async function dispatchAction(action, params) {
       markTabLoaded(tab.id);
       const finalTab = await chrome.tabs.get(tab.id);
       addLog("success", "tab_new", `${stag}[${finalTab.id}] ${finalTab.url}`);
-      return { ok: true, data: { id: finalTab.id, title: finalTab.title || "", url: finalTab.url || "", session } };
+      return {
+        ok: true,
+        data: {
+          id: finalTab.id,
+          title: finalTab.title || "",
+          url: finalTab.url || "",
+          session,
+        },
+      };
     }
 
     case "tab_switch": {
@@ -1100,7 +1289,15 @@ async function dispatchAction(action, params) {
       persistTabRegistry();
       broadcastUiState();
       addLog("success", "tab_switch", `${stag}工作标签切到 [${tab.id}]`);
-      return { ok: true, data: { id: tab.id, title: tab.title || "", url: tab.url || "", session } };
+      return {
+        ok: true,
+        data: {
+          id: tab.id,
+          title: tab.title || "",
+          url: tab.url || "",
+          session,
+        },
+      };
     }
 
     case "tab_close": {
@@ -1122,7 +1319,9 @@ async function dispatchAction(action, params) {
         await chrome.tabs.update(tab.id, { url: params.url });
         touchOwnedTab(tab.id);
       } else {
-        const existing = (await getSessionTabIfAlive(session)) || (await promoteNextSessionTab(session));
+        const existing =
+          (await getSessionTabIfAlive(session)) ||
+          (await promoteNextSessionTab(session));
         if (existing) {
           tab = existing;
           await chrome.tabs.update(tab.id, { url: params.url });
@@ -1140,8 +1339,20 @@ async function dispatchAction(action, params) {
       }
       markTabLoaded(tab.id);
       const updated = await chrome.tabs.get(tab.id);
-      addLog("success", "open", `${stag}[${updated.id}] ${updated.url || params.url}`);
-      return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "", session } };
+      addLog(
+        "success",
+        "open",
+        `${stag}[${updated.id}] ${updated.url || params.url}`,
+      );
+      return {
+        ok: true,
+        data: {
+          id: updated.id,
+          title: updated.title || "",
+          url: updated.url || "",
+          session,
+        },
+      };
     }
 
     case "back": {
@@ -1152,7 +1363,14 @@ async function dispatchAction(action, params) {
       markTabLoaded(tab.id);
       const updated = await chrome.tabs.get(tab.id);
       addLog("info", "back", `${stag}标签 [${tab.id}] 后退`);
-      return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
+      return {
+        ok: true,
+        data: {
+          id: updated.id,
+          title: updated.title || "",
+          url: updated.url || "",
+        },
+      };
     }
 
     case "forward": {
@@ -1163,19 +1381,35 @@ async function dispatchAction(action, params) {
       markTabLoaded(tab.id);
       const updated = await chrome.tabs.get(tab.id);
       addLog("info", "forward", `${stag}标签 [${tab.id}] 前进`);
-      return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
+      return {
+        ok: true,
+        data: {
+          id: updated.id,
+          title: updated.title || "",
+          url: updated.url || "",
+        },
+      };
     }
 
     case "reload": {
       const tab = await resolveTargetTab(params.tabId, session);
-      await chrome.tabs.reload(tab.id, { bypassCache: Boolean(params.bypassCache) });
+      await chrome.tabs.reload(tab.id, {
+        bypassCache: Boolean(params.bypassCache),
+      });
       if (params.wait !== false) {
         await waitForTabComplete(tab.id, 15000);
       }
       markTabLoaded(tab.id);
       const updated = await chrome.tabs.get(tab.id);
       addLog("info", "reload", `${stag}标签 [${tab.id}] 已刷新`);
-      return { ok: true, data: { id: updated.id, title: updated.title || "", url: updated.url || "" } };
+      return {
+        ok: true,
+        data: {
+          id: updated.id,
+          title: updated.title || "",
+          url: updated.url || "",
+        },
+      };
     }
 
     case "screenshot": {
@@ -1183,7 +1417,9 @@ async function dispatchAction(action, params) {
       try {
         const win = await chrome.windows.get(tab.windowId);
         if (win && win.state === "minimized") {
-          throw new Error("目标 Chrome 窗口已最小化，无法截图（请还原窗口后再试）");
+          throw new Error(
+            "目标 Chrome 窗口已最小化，无法截图（请还原窗口后再试）",
+          );
         }
       } catch (e) {
         if (String(e?.message || "").includes("最小化")) throw e;
@@ -1194,7 +1430,10 @@ async function dispatchAction(action, params) {
         let prevActiveId = null;
         if (!freshTab.active) {
           try {
-            const [cur] = await chrome.tabs.query({ windowId: freshTab.windowId, active: true });
+            const [cur] = await chrome.tabs.query({
+              windowId: freshTab.windowId,
+              active: true,
+            });
             if (cur && cur.id && cur.id !== freshTab.id) prevActiveId = cur.id;
           } catch {
             // ignore
@@ -1208,10 +1447,15 @@ async function dispatchAction(action, params) {
         try {
           for (let attempt = 0; ; attempt++) {
             try {
-              return await chrome.tabs.captureVisibleTab(freshTab.windowId, { format: "png" });
+              return await chrome.tabs.captureVisibleTab(freshTab.windowId, {
+                format: "png",
+              });
             } catch (err) {
               const msg = err?.message || String(err);
-              const transient = /image readback failed|MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|cannot be edited right now/i.test(msg);
+              const transient =
+                /image readback failed|MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|cannot be edited right now/i.test(
+                  msg,
+                );
               if (!transient || attempt >= retryDelays.length) {
                 throw err;
               }
@@ -1220,7 +1464,9 @@ async function dispatchAction(action, params) {
           }
         } finally {
           if (prevActiveId !== null) {
-            await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
+            await chrome.tabs
+              .update(prevActiveId, { active: true })
+              .catch(() => {});
           }
         }
       });
@@ -1229,14 +1475,23 @@ async function dispatchAction(action, params) {
       try {
         const vpRes = await chrome.scripting.executeScript({
           target: { tabId: tab.id, frameIds: [0] },
-          func: () => ({ width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1 }),
+          func: () => ({
+            width: window.innerWidth,
+            height: window.innerHeight,
+            dpr: window.devicePixelRatio || 1,
+          }),
         });
         if (vpRes?.[0]?.result) vp = vpRes[0].result;
       } catch {
         // ignore
       }
 
-      const processed = await compressDataUrl(rawUrl, params.quality, vp.width, vp.height);
+      const processed = await compressDataUrl(
+        rawUrl,
+        params.quality,
+        vp.width,
+        vp.height,
+      );
       addLog("success", "screenshot", `${stag}截取标签 [${tab.id}]`);
       return {
         ok: true,
@@ -1249,7 +1504,11 @@ async function dispatchAction(action, params) {
           imageWidth: processed.width || 0,
           imageHeight: processed.height || 0,
           dpr: vp.dpr || 1,
-          scaledToViewport: Boolean(processed.scaled || (vp.width > 0 && Math.abs((processed.width || vp.width) - vp.width) <= 2)),
+          scaledToViewport: Boolean(
+            processed.scaled ||
+            (vp.width > 0 &&
+              Math.abs((processed.width || vp.width) - vp.width) <= 2),
+          ),
           mimeType: processed.mimeType,
           dataUrl: processed.dataUrl,
         },
@@ -1262,8 +1521,14 @@ async function dispatchAction(action, params) {
       if (!tab.url || !/^(https?|file):\/\//i.test(tab.url)) {
         throw new Error("当前页面不支持执行脚本（可能是 chrome:// 或空白页）");
       }
-      const world = String(params.world || "main").toLowerCase() === "isolated" ? "ISOLATED" : "MAIN";
-      const innerTimeoutMs = Math.max(1000, Math.min(60000, Number(params.timeoutMs) || 25000));
+      const world =
+        String(params.world || "main").toLowerCase() === "isolated"
+          ? "ISOLATED"
+          : "MAIN";
+      const innerTimeoutMs = Math.max(
+        1000,
+        Math.min(60000, Number(params.timeoutMs) || 25000),
+      );
       const results = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
         world,
@@ -1282,7 +1547,15 @@ async function dispatchAction(action, params) {
             const value = await Promise.race([
               fn(),
               new Promise((_, reject) =>
-                setTimeout(() => reject(new Error(`脚本执行超过 ${Math.round(limitMs / 1000)} 秒未返回`)), limitMs),
+                setTimeout(
+                  () =>
+                    reject(
+                      new Error(
+                        `脚本执行超过 ${Math.round(limitMs / 1000)} 秒未返回`,
+                      ),
+                    ),
+                  limitMs,
+                ),
               ),
             ]);
             return {
@@ -1305,7 +1578,9 @@ async function dispatchAction(action, params) {
         return {
           ok: false,
           error: `页面脚本执行报错：${evalOut.error}`,
-          hint: isTT ? "该站点启用了 Trusted Types，请改用 snapshot / get_text / click / type 等内置 DOM 动作" : "",
+          hint: isTT
+            ? "该站点启用了 Trusted Types，请改用 snapshot / get_text / click / type 等内置 DOM 动作"
+            : "",
         };
       }
       addLog("info", "eval", `${stag}${String(params.code).slice(0, 60)}`);
@@ -1325,9 +1600,16 @@ async function dispatchAction(action, params) {
         throw new Error(`当前页面（${tab.url || "空白页"}）不支持文件上传`);
       }
       touchOwnedTab(tab.id);
-      const rawSpecs = Array.isArray(params.files) && params.files.length > 0
-        ? params.files
-        : [{ stageId: params.stageId, filename: params.filename, mimeType: params.mimeType }];
+      const rawSpecs =
+        Array.isArray(params.files) && params.files.length > 0
+          ? params.files
+          : [
+              {
+                stageId: params.stageId,
+                filename: params.filename,
+                mimeType: params.mimeType,
+              },
+            ];
       const headers = authToken ? { Authorization: `Bearer ${authToken}` } : {};
       const fetched = [];
       let totalBytes = 0;
@@ -1361,7 +1643,11 @@ async function dispatchAction(action, params) {
       if (!res?.ok && frameId === 0) {
         const children = await listChildFrames(tab.id);
         for (const f of children) {
-          const childRes = await sendToContentScript(tab.id, payload, f.frameId).catch(() => null);
+          const childRes = await sendToContentScript(
+            tab.id,
+            payload,
+            f.frameId,
+          ).catch(() => null);
           if (childRes?.ok) {
             res = childRes;
             break;
@@ -1369,7 +1655,11 @@ async function dispatchAction(action, params) {
         }
       }
       if (res?.ok) {
-        addLog("success", "upload", `${stag}[${tab.id}] ${fetched.length}个文件 (${totalBytes}B)`);
+        addLog(
+          "success",
+          "upload",
+          `${stag}[${tab.id}] ${fetched.length}个文件 (${totalBytes}B)`,
+        );
       }
       return res || { ok: false, error: "文件上传失败" };
     }
@@ -1384,12 +1674,23 @@ async function dispatchAction(action, params) {
       await applyHumanPacing(tab, action, params);
 
       if (action === "snapshot") {
-        const res = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, 0);
+        const res = await sendToContentScript(
+          tab.id,
+          { type: "AAB_DOM_COMMAND", action, params },
+          0,
+        );
         if (res?.ok && res.data) {
           const children = await listChildFrames(tab.id);
           for (const f of children) {
-            const sub = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, f.frameId).catch(() => null);
-            const rawFmt = sub?.ok && typeof sub.data?.formatted === "string" ? sub.data.formatted.trim() : "";
+            const sub = await sendToContentScript(
+              tab.id,
+              { type: "AAB_DOM_COMMAND", action, params },
+              f.frameId,
+            ).catch(() => null);
+            const rawFmt =
+              sub?.ok && typeof sub.data?.formatted === "string"
+                ? sub.data.formatted.trim()
+                : "";
             const subCount = Number(sub?.data?.count) || 0;
             if (sub?.ok && (subCount > 0 || rawFmt.includes("@e"))) {
               const prefix = `@f${f.frameId}`;
@@ -1406,18 +1707,38 @@ async function dispatchAction(action, params) {
       }
 
       if (action === "find_elements") {
-        const res = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, 0);
+        const res = await sendToContentScript(
+          tab.id,
+          { type: "AAB_DOM_COMMAND", action, params },
+          0,
+        );
         if (res?.ok && res.data) {
           const limit = Math.max(1, Math.min(50, Number(params.limit) || 20));
-          const items = Array.isArray(res.data.items) ? [...res.data.items] : [];
+          const items = Array.isArray(res.data.items)
+            ? [...res.data.items]
+            : [];
           let total = Number(res.data.count) || items.length;
           const children = await listChildFrames(tab.id);
-          const offsets = children.length > 0 ? await listTopIframeOffsets(tab.id) : [];
+          const offsets =
+            children.length > 0 ? await listTopIframeOffsets(tab.id) : [];
           for (const f of children) {
-            const sub = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, f.frameId).catch(() => null);
-            if (sub?.ok && sub.data && Array.isArray(sub.data.items) && sub.data.items.length > 0) {
+            const sub = await sendToContentScript(
+              tab.id,
+              { type: "AAB_DOM_COMMAND", action, params },
+              f.frameId,
+            ).catch(() => null);
+            if (
+              sub?.ok &&
+              sub.data &&
+              Array.isArray(sub.data.items) &&
+              sub.data.items.length > 0
+            ) {
               total += Number(sub.data.count) || sub.data.items.length;
-              const off = offsets.find((o) => o.src === f.url || (o.src && normUrlNoHash(o.src) === normUrlNoHash(f.url))) || { left: 0, top: 0 };
+              const off = offsets.find(
+                (o) =>
+                  o.src === f.url ||
+                  (o.src && normUrlNoHash(o.src) === normUrlNoHash(f.url)),
+              ) || { left: 0, top: 0 };
               for (const it of sub.data.items) {
                 if (items.length >= limit) break;
                 items.push({
@@ -1438,12 +1759,23 @@ async function dispatchAction(action, params) {
       }
 
       if (action === "text") {
-        const res = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, 0);
+        const res = await sendToContentScript(
+          tab.id,
+          { type: "AAB_DOM_COMMAND", action, params },
+          0,
+        );
         if (res?.ok && res.data) {
           const children = await listChildFrames(tab.id);
           for (const f of children) {
-            const sub = await sendToContentScript(tab.id, { type: "AAB_DOM_COMMAND", action, params }, f.frameId).catch(() => null);
-            const subTxt = sub?.ok && typeof sub.data?.text === "string" ? sub.data.text.trim() : "";
+            const sub = await sendToContentScript(
+              tab.id,
+              { type: "AAB_DOM_COMMAND", action, params },
+              f.frameId,
+            ).catch(() => null);
+            const subTxt =
+              sub?.ok && typeof sub.data?.text === "string"
+                ? sub.data.text.trim()
+                : "";
             if (subTxt) {
               res.data.text = `${res.data.text || ""}\n\n[iframe #${f.frameId}]\n${subTxt}`;
             }
@@ -1463,40 +1795,69 @@ async function dispatchAction(action, params) {
         };
         if (action === "click") chrome.tabs.onCreated.addListener(onCreated);
         try {
-          const { frameId: initialFrame, innerTarget } = parseFrameTarget(params.target);
+          const { frameId: initialFrame, innerTarget } = parseFrameTarget(
+            params.target,
+          );
           let curFrame = initialFrame;
-          let curParams = initialFrame !== 0 ? { ...params, target: innerTarget } : { ...params };
+          let curParams =
+            initialFrame !== 0
+              ? { ...params, target: innerTarget }
+              : { ...params };
           let res = null;
           for (let depth = 0; depth < 3; depth++) {
             if (action === "click") {
               await armMainWorldWindowOpenHook(tab.id, curFrame);
-              res = await sendToContentScript(tab.id, {
-                type: "AAB_DOM_COMMAND",
-                action,
-                params: curParams,
-              }, curFrame);
-            } else {
-              // drag 优先走 MAIN world 原生函数注入（0 CDP / 免 eval），确保 React/Vue 等 HTML5 DnD 能读到真实 DataTransfer
-              res = await execMainWorldDrag(tab.id, curFrame, curParams).catch(() => null);
-              if (!res) {
-                res = await sendToContentScript(tab.id, {
+              res = await sendToContentScript(
+                tab.id,
+                {
                   type: "AAB_DOM_COMMAND",
                   action,
                   params: curParams,
-                }, curFrame);
+                },
+                curFrame,
+              );
+            } else {
+              // drag 优先走 MAIN world 原生函数注入（0 CDP / 免 eval），确保 React/Vue 等 HTML5 DnD 能读到真实 DataTransfer
+              res = await execMainWorldDrag(tab.id, curFrame, curParams).catch(
+                () => null,
+              );
+              if (!res) {
+                res = await sendToContentScript(
+                  tab.id,
+                  {
+                    type: "AAB_DOM_COMMAND",
+                    action,
+                    params: curParams,
+                  },
+                  curFrame,
+                );
               }
             }
             if (!res?.crossOriginIframe) break;
             const info = res.crossOriginIframe;
             const child = await matchChildFrame(tab.id, info.src, curFrame);
             if (!child) {
-              return { ok: false, error: `坐标命中跨域 iframe（${info.src || "未知地址"}），未能匹配到对应子页面` };
+              return {
+                ok: false,
+                error: `坐标命中跨域 iframe（${info.src || "未知地址"}），未能匹配到对应子页面`,
+              };
             }
             curFrame = child.frameId;
             if (action === "click") {
-              curParams = { ...curParams, target: undefined, x: info.innerX, y: info.innerY };
+              curParams = {
+                ...curParams,
+                target: undefined,
+                x: info.innerX,
+                y: info.innerY,
+              };
             } else {
-              curParams = { ...curParams, x1: info.innerX1, y1: info.innerY1, x2: info.innerX2, y2: info.innerY2 };
+              curParams = {
+                ...curParams,
+                x1: info.innerX1,
+                y1: info.innerY1,
+                x2: info.innerX2,
+                y2: info.innerY2,
+              };
             }
           }
           if (action === "click" && res?.ok && res.data) {
@@ -1504,8 +1865,13 @@ async function dispatchAction(action, params) {
             for (let attempt = 0; !openedTab && attempt < 8; attempt++) {
               await new Promise((r) => setTimeout(r, 100));
               if (openedTab) break;
-              const blocked = await drainMainWorldBlockedOpens(tab.id, curFrame);
-              const httpPopup = blocked.find((b) => /^https?:\/\//i.test(String(b?.url || "")));
+              const blocked = await drainMainWorldBlockedOpens(
+                tab.id,
+                curFrame,
+              );
+              const httpPopup = blocked.find((b) =>
+                /^https?:\/\//i.test(String(b?.url || "")),
+              );
               if (httpPopup) {
                 const opened = await openBlockedPopupTab(tab.id, httpPopup.url);
                 if (opened && opened.id) {
@@ -1517,7 +1883,9 @@ async function dispatchAction(action, params) {
               }
             }
             if (openedTab) {
-              const latest = await chrome.tabs.get(openedTab.id).catch(() => null);
+              const latest = await chrome.tabs
+                .get(openedTab.id)
+                .catch(() => null);
               res.data.openedTab = {
                 id: openedTab.id,
                 url: latest?.url || latest?.pendingUrl || openedTab.url || "",
@@ -1528,17 +1896,23 @@ async function dispatchAction(action, params) {
           if (res?.ok) addLog("info", action, `${stag}[${tab.id}] OK`);
           return res || { ok: false, error: `页面未响应动作：${action}` };
         } finally {
-          if (action === "click") chrome.tabs.onCreated.removeListener(onCreated);
+          if (action === "click")
+            chrome.tabs.onCreated.removeListener(onCreated);
         }
       }
 
       const { frameId, innerTarget } = parseFrameTarget(params.target);
-      const fwdParams = frameId !== 0 ? { ...params, target: innerTarget } : params;
-      const res = await sendToContentScript(tab.id, {
-        type: "AAB_DOM_COMMAND",
-        action,
-        params: fwdParams,
-      }, frameId);
+      const fwdParams =
+        frameId !== 0 ? { ...params, target: innerTarget } : params;
+      const res = await sendToContentScript(
+        tab.id,
+        {
+          type: "AAB_DOM_COMMAND",
+          action,
+          params: fwdParams,
+        },
+        frameId,
+      );
       if (res?.ok) {
         addLog("info", action, `${stag}[${tab.id}] OK`);
       }
@@ -1551,7 +1925,9 @@ async function dispatchAction(action, params) {
 // 扩展生命周期与侧边栏通信
 // ---------------------------------------------------------------------------
 
-chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
+chrome.sidePanel
+  ?.setPanelBehavior?.({ openPanelOnActionClick: true })
+  .catch(() => {});
 
 chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
 chrome.alarms.create(CLEANUP_ALARM, { periodInMinutes: 5 });
@@ -1584,7 +1960,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (typeof msg.authToken === "string") {
         authToken = msg.authToken.trim();
       }
-      await chrome.storage.local.set({ aab_ws_url: wsUrl, aab_token: authToken });
+      await chrome.storage.local.set({
+        aab_ws_url: wsUrl,
+        aab_token: authToken,
+      });
       reconnectAttempt = 0;
       connectWs(true);
       sendResponse(getUiState());

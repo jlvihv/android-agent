@@ -28,7 +28,8 @@ globalThis.location = {
   origin: "http://127.0.0.1",
 };
 
-const { parse, inline, safeHref, sandboxUrl } = await import("../src/lib/markdown.ts");
+const { parse, inline, safeHref, sandboxUrl } =
+  await import("../src/lib/markdown.ts");
 
 /** 块列表压成 `t` 序列，断言里一眼能看出结构（`html` 带内容，其余只报类型） */
 function kinds(src: string): string[] {
@@ -169,6 +170,8 @@ describe("preview: 链接与家目录 ~ 路径", () => {
     expect(sandboxUrl("preview:report.html")).toBe(
       "/sandbox//workspace/report.html",
     );
-    expect(safeHref("~/.agents/tmp/a.html")).toBe("preview:~/.agents/tmp/a.html");
+    expect(safeHref("~/.agents/tmp/a.html")).toBe(
+      "preview:~/.agents/tmp/a.html",
+    );
   });
 });

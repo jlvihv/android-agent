@@ -74,7 +74,11 @@
     pending?: Message[];
     /** 把排队的那条从队列里去掉（点那个 ×） */
     ondrop?: (id: string) => void;
-    onfork?: (msg: Message, msgIndex: number, text: string) => Promise<void> | void;
+    onfork?: (
+      msg: Message,
+      msgIndex: number,
+      text: string,
+    ) => Promise<void> | void;
     follow?: number;
     session?: string;
     hasolder?: boolean;
@@ -988,10 +992,7 @@
               title={copiedKey === copyKey ? "已复制" : "复制"}
               class="tap-y grid size-7 place-items-center rounded-full hover:bg-surface hover:text-fg"
             >
-              <Icon
-                name={copiedKey === copyKey ? "check" : "copy"}
-                size={15}
-              />
+              <Icon name={copiedKey === copyKey ? "check" : "copy"} size={15} />
             </button>
           {/if}
           {#if onfork}

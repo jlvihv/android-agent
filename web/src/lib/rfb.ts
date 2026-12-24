@@ -120,7 +120,13 @@ export class RfbClient {
   width = 0;
   height = 0;
   private fbPendingRects = 0;
-  private activeRect: { x: number; y: number; w: number; h: number; enc: number } | null = null;
+  private activeRect: {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    enc: number;
+  } | null = null;
   private hextileState: {
     tx: number;
     ty: number;
@@ -177,7 +183,8 @@ export class RfbClient {
       if (!this.closed) {
         this.cb.onStatus?.(
           "disconnected",
-          ev.reason || (ev.code === 1000 ? undefined : `连接已关闭 (${ev.code})`),
+          ev.reason ||
+            (ev.code === 1000 ? undefined : `连接已关闭 (${ev.code})`),
         );
       }
     };
@@ -187,7 +194,11 @@ export class RfbClient {
     this.closed = true;
     const ws = this.ws;
     this.ws = null;
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      ws &&
+      (ws.readyState === WebSocket.OPEN ||
+        ws.readyState === WebSocket.CONNECTING)
+    ) {
       ws.close(1000);
     }
     this.q.clear();
@@ -243,7 +254,11 @@ export class RfbClient {
   }
 
   private isReady(): boolean {
-    return !this.closed && this.state === "normal" && this.ws?.readyState === WebSocket.OPEN;
+    return (
+      !this.closed &&
+      this.state === "normal" &&
+      this.ws?.readyState === WebSocket.OPEN
+    );
   }
 
   private sendRaw(data: Uint8Array): void {
@@ -365,7 +380,9 @@ export class RfbClient {
 
       if (this.state === "server_init_name") {
         if (this.q.length < this.initNameLen) return;
-        const name = new TextDecoder().decode(this.q.slice(0, this.initNameLen));
+        const name = new TextDecoder().decode(
+          this.q.slice(0, this.initNameLen),
+        );
         this.q.consume(this.initNameLen);
         this.resizeCanvas(this.width, this.height);
         this.sendSetPixelFormat();
@@ -577,7 +594,12 @@ export class RfbClient {
     return false;
   }
 
-  private pumpHextile(rect: { x: number; y: number; w: number; h: number }): boolean {
+  private pumpHextile(rect: {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }): boolean {
     const st = this.hextileState!;
     if (rect.w === 0 || rect.h === 0) {
       this.finishRect();

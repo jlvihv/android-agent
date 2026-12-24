@@ -64,7 +64,7 @@ saveBtn.addEventListener("click", () => {
       wsUrl: wsUrlEl.value.trim(),
       authToken: authTokenEl.value.trim(),
     },
-    render
+    render,
   );
 });
 
