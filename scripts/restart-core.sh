@@ -235,7 +235,20 @@ fi
 # --- 3. 交给系统服务重启 ----------------------------------------------------
 if [ "$MANAGED" = launchd ]; then
     log "launchctl kickstart -k $LABEL"
-    launchctl kickstart -k "gui/$(id -u)/$LABEL"
+    launchctl kickstart -k "gui/$(id -u)/$LABEL" || true
+    # 重编二进制后 cdhash 变了，launchd 缓存的 LWCR 对不上：kickstart 不会重算它，
+    # 新进程直接 spawn failed（exit 78 EX_CONFIG）且一直卡着。那就 bootout +
+    # bootstrap 重新加载 plist，让 launchd 重算 LWCR。
+    sleep 3
+    info="$(launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null || true)"
+    if printf '%s\n' "$info" | grep -q 'job state = spawn failed' ||
+        { ! printf '%s\n' "$info" | grep -qE '^[[:space:]]*pid = ' &&
+            printf '%s\n' "$info" | grep -q 'last exit code = 78'; }; then
+        log "launchd 的 LWCR 过期（cdhash 变了）—— bootout + bootstrap 重新加载"
+        launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+        sleep 1
+        launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$LABEL.plist"
+    fi
 else
     log "systemctl --user restart $UNIT"
     systemctl --user restart "$UNIT"

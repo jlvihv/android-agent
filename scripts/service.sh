@@ -58,6 +58,25 @@ macos_pid() {
         awk '/^[[:space:]]*pid = /{print $3; exit}'
 }
 
+# kickstart -k 不会重算 launchd 缓存的 LWCR（可执行文件的 cdhash）。重编二进制之后
+# cdhash 变了，launchd 里还留着旧的要求，新进程直接 spawn failed、last exit code = 78
+# (EX_CONFIG)，而且一直卡在那儿 —— 这种情况下只能 bootout + bootstrap 重新加载 plist，
+# launchd 才会重算 LWCR（实测 `just build` 之后 `just service restart` 必踩）。
+macos_kickstart() {
+    launchctl kickstart -k "gui/$(id -u)/$LABEL" || true
+    sleep 3
+    local info
+    info="$(launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null || true)"
+    if printf '%s\n' "$info" | grep -q 'job state = spawn failed' ||
+        { ! printf '%s\n' "$info" | grep -qE '^[[:space:]]*pid = ' &&
+            printf '%s\n' "$info" | grep -q 'last exit code = 78'; }; then
+        echo "launchd 的 LWCR 过期（二进制重编后 cdhash 变了）—— bootout + bootstrap 重新加载" >&2
+        launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+        sleep 1
+        launchctl bootstrap "gui/$(id -u)" "$PLIST_DST"
+    fi
+}
+
 cmd_install() {
     if [ "$OS" = macos ]; then
         need_bin
@@ -133,7 +152,7 @@ cmd_status() {
 
 cmd_restart() {
     if [ "$OS" = macos ]; then
-        launchctl kickstart -k "gui/$(id -u)/$LABEL"
+        macos_kickstart
     else
         systemctl --user restart "$UNIT"
     fi
