@@ -1197,6 +1197,31 @@ mod tests {
     /// 这里从 `/proc/net/tcp` 读不出 backlog，所以直接问内核：把一个 listener
     /// 建出来，用 `getsockopt` 拿不到（Linux 没有这个选项），于是退一步——
     /// **断言我们自己传的值**，再断言 `somaxconn` 不小于它（否则设了也白设）。
+    /// 内核允许的 listen backlog 上限（Linux 在 `/proc`，macOS 问 sysctl 的
+    /// `kern.ipc.somaxconn`，默认 128）。
+    fn somaxconn() -> Option<i32> {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("sysctl")
+                .args(["-n", "kern.ipc.somaxconn"])
+                .output()
+                .ok()?;
+            String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
+    }
+
     #[test]
     fn listen_backlog_is_larger_than_tokios_default() {
         // tokio/mio 写死的那个值（标准库同款），见 mio 的 listener.rs。
@@ -1209,9 +1234,10 @@ mod tests {
             "backlog 必须比 tokio 默认的 {tokio_default} 大，否则这个修复没意义"
         );
         // 内核上限：设得比 somaxconn 大也不会更差（内核取 min），但小得离谱
-        // 就说明常量被改坏了
-        if let Ok(v) = std::fs::read_to_string("/proc/sys/net/core/somaxconn") {
-            let somaxconn: i32 = v.trim().parse().unwrap_or(0);
+        // 就说明常量被改坏了。只查 Linux —— macOS 的 somaxconn 只有 128，
+        // 那里内核会把 1024 压回去（见下面那条行为测试的注释）。
+        #[cfg(target_os = "linux")]
+        if let Some(somaxconn) = somaxconn() {
             if somaxconn > 0 {
                 assert!(
                     LISTEN_BACKLOG <= somaxconn,
@@ -1226,6 +1252,15 @@ mod tests {
     /// 本机回环上跑。
     #[tokio::test]
     async fn listen_tcp_accepts_a_burst_longer_than_tokios_backlog() {
+        // macOS 的 `kern.ipc.somaxconn` 默认只有 128：listen(1024) 会被内核压成 128，
+        // 队列满了还直接回 RST（Linux 是丢 SYN 等重传）—— 这种机器上「200 条不 accept」
+        // 是内核不许，不是 listen_tcp 没生效。这么小的上限就跳过（除非调大 somaxconn）。
+        if let Some(max) = somaxconn() {
+            if max < 200 {
+                eprintln!("跳过：somaxconn={max} < 200，内核上限压住了 backlog");
+                return;
+            }
+        }
         let listener = listen_tcp(std::net::Ipv4Addr::LOCALHOST.into(), 0).expect("建监听");
         let port = listener.local_addr().unwrap().port();
         // 发起 200 条（> 128），**先不 accept**。backlog 够大时它们都该在毫秒级
