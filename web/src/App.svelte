@@ -219,7 +219,42 @@
     }
     syncUrl(id);
     chat.show(id);
+    void markRead(id);
     drawer = false;
+  }
+
+  /**
+   * 告诉服务端「这条会话看过了」：侧边栏那个「已完成未读」绿点落下。
+   *
+   * 只有本地这份列表里确实标着 `unread` 才发请求（切来切去不会每次都打一个
+   * POST）。乐观地把本地点灭，等服务端下一份列表回来自然一致。
+   */
+  async function markRead(id: string) {
+    if (!id) return;
+    const item = list.items.find((s) => s.id === id);
+    if (!item || !item.unread) return;
+    list.setUnread(id, false);
+    try {
+      await post("/api/sessions/read", { id });
+      // 期间可能有一份在路上的 `/api/sessions` 回包把它盖回 true，POST 落地后再压一次
+      list.setUnread(id, false);
+    } catch {
+      /* 标不上就等下一次 load 纠正（会重新看到绿点） */
+    }
+  }
+
+  /**
+   * 回合收尾之后：重拉列表，并且——如果用户此刻正看着这条、页面也是可见的——
+   * 立刻把它标成已读（不然刚看完的会话在侧边栏里留着绿点）。
+   *
+   * 必须排在 `loadSessions(true)` 之后：那份回包带的是服务端此刻的 `unread`，
+   * 先标后拉会被它盖回 true。
+   */
+  async function refreshAfterTurn(sid: string) {
+    await loadSessions(true);
+    if (sid && sid === chat.viewing && document.visibilityState === "visible") {
+      void markRead(sid);
+    }
   }
 
   async function renameSession(id: string, title: string) {
@@ -281,7 +316,9 @@
       // `chat.show("")` = 空对话（`/` 就是「新对话」）。没带 id 时也要走一趟：
       // `viewing` 得有个确定的值，界面才不会停在「还没初始化」上。
       chat.show(sessionFromPath() ?? "");
-      void loadSessions();
+      void loadSessions().then(() => {
+        if (chat.viewing) void markRead(chat.viewing);
+      });
     }),
   );
 
@@ -351,8 +388,9 @@
       const found = list.setBusy(status.sid, status.active);
       if (!status.active) {
         chat.syncSession(status.sid);
-        void loadSessions(true);
+        void refreshAfterTurn(status.sid);
       } else {
+        list.setUnread(status.sid, false);
         if (!found) void loadSessions();
         const live = chat.get(status.sid);
         if (live && !live.running) void live.load();
@@ -398,7 +436,9 @@
       if (now - lastSync < SYNC_GAP_MS) return;
       lastSync = now;
       chat.syncAll();
-      void loadSessions();
+      void loadSessions().then(() => {
+        if (chat.viewing) void markRead(chat.viewing);
+      });
     };
     document.addEventListener("visibilitychange", sync);
     window.addEventListener("focus", sync);
@@ -572,6 +612,14 @@
     }),
   );
 
+  // 消息排进服务端队列（会话正忙）→ 侧边栏也要把它顶到最前面（`sort_at` 已在入队
+  // 那一刻拨过）。不刷新的话只有等回合收尾才动。
+  $effect(() =>
+    chat.on("queued", () => {
+      void loadSessions(true);
+    }),
+  );
+
   /**
    * 一条流收尾 → 再刷一次列表（标题定下来了、顺序也可能变，那个闪烁的点要落）。
    *
@@ -579,8 +627,8 @@
    * 别的会话在后台收完也算。
    */
   $effect(() =>
-    chat.on("ended", () => {
-      void loadSessions(true);
+    chat.on("ended", (live) => {
+      void refreshAfterTurn(live.sid);
     }),
   );
 

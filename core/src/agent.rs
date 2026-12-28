@@ -237,6 +237,16 @@ pub struct ChatSession {
     /// 本会话的工作目录（仅桌面原生模式有效；`None` 时落回全局默认工作目录）。
     #[serde(default)]
     pub workdir: Option<String>,
+    /// 上一个回合结束后用户还没看过（侧边栏绿点）。回合开始 / 标已读时清掉。
+    #[serde(default)]
+    pub unread: bool,
+    /// 侧边栏的排序键：**最近一条用户消息提交的时刻**（毫秒）。
+    ///
+    /// 不用 `updated_at`：那个会被每一条助手消息 / 工具输出刷新 —— 几个会话同时跑
+    /// 时列表会随它们的输出进度来回换位。这个值只在用户消息提交时（直接开回合 /
+    /// 进队列）动一次，一个回合跑到一半不变，顺序就稳；有新消息的会话排到最前面。
+    #[serde(default)]
+    pub sort_at: u64,
     /// 消息**不在内存里**时的摘要；`None` = 消息都在 `messages` 里。
     ///
     /// 不活跃的会话只留元数据（几十个会话、每个带一堆几十 KB 的 bash 输出，
@@ -284,6 +294,8 @@ impl ChatSession {
             messages: Vec::new(),
             provider_session: new_provider_session(),
             workdir: None,
+            unread: false,
+            sort_at: now,
             stub: None,
             loaded_at: None,
             epoch: 0,
@@ -316,6 +328,7 @@ impl ChatSession {
         self.stub = None;
         self.epoch += 1;
         self.title.clear();
+        self.unread = false;
         self.updated_at = now_ms();
         // 历史清空了，前缀完全变了：继续用旧 id 就是「同 session 不同前缀」，
         // 只会让 provider 白跑一次冷启动。
@@ -611,11 +624,12 @@ impl SessionStore {
         at.map(|i| self.sessions.remove(i))
     }
 
-    /// 给侧边栏用的列表，**按创建时间**排（新建的在最上面）。
+    /// 给侧边栏用的列表，**按 `sort_at` 排**（最近提交过用户消息的在最上面）。
     ///
-    /// 以前按 `updated_at`（最近聊过的在前），结果是**正在说话的会话会在列表里往上
-    /// 跳**：两个会话各跑一个回合时，它们来回换位 —— 抽屉开着就能看见列表在动，
-    /// 点错是迟早的事。创建时间不会变，位置就是死的（新建的插到最上面，其余不动）。
+    /// 以前按 `created_at`（新建的在上面，聊过也不插队）—— 老会话有了新消息也沉在
+    /// 下面，找不着。后来又试过 `updated_at`：那个被每条助手输出 / 工具结果刷新，
+    /// 几个会话同时跑时它们随输出进度来回换位 —— 抽屉开着就能看见列表在动，点错是
+    /// 迟早的事。`sort_at` 只在用户消息提交时动一次（见字段注释）。
     ///
     /// **空会话不进列表**：前端点「新对话」不同，那是本地清空视图、服务端
     /// 到第一句话才建会话（见 `POST /api/chat` 的 `fresh`）。这里是兜底 ——
@@ -631,26 +645,22 @@ impl SessionStore {
     /// 十条。全部传过去等于每次都白花十几倍流量（手机上还是几百毫秒），前端也要
     /// 一次挂一千个 DOM 节点。`limit = 0` 保持老行为（全给），CLI / 脚本这么用。
     ///
-    /// 游标是上一页最后一条的 `(created_at, id)`：排序是「创建时间倒序 + id 倒序」，
-    /// 所以「排在它后面」就是二元组更小的那些 —— 新建会话插到最上面也不会让下一页
-    /// 错位（离线游标不会漂，不需要 offset）。
+    /// 游标是上一页最后一条的 `(sort_at, id)`：排序是「`sort_at` 倒序 + id 倒序」，
+    /// 所以「排在它后面」就是二元组更小的那些 —— 新消息把会话顶到最上面也不会让
+    /// 下一页错位（离线游标不会漂，不需要 offset）。
     pub fn list_page(
         &self,
         before: Option<(u64, &str)>,
         limit: usize,
     ) -> (Vec<Value>, bool, Option<String>) {
         let mut v: Vec<&ChatSession> = self.sessions.iter().filter(|s| s.has_content()).collect();
-        // created_at 撞车（同一毫秒建的）时拿 id 兜底：顺序必须**确定** ——
+        // sort_at 撞车（同一毫秒提交的）时拿 id 兜底：顺序必须**确定** ——
         // 同一个列表反复拉，每次都得一模一样，不然抽屉又会自己动
-        v.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.id.cmp(&a.id))
-        });
+        v.sort_by(|a, b| b.sort_at.cmp(&a.sort_at).then_with(|| b.id.cmp(&a.id)));
         if let Some((ts, id)) = before {
             let at = v
                 .iter()
-                .position(|s| (s.created_at, s.id.as_str()) < (ts, id))
+                .position(|s| (s.sort_at, s.id.as_str()) < (ts, id))
                 .unwrap_or(v.len());
             v.drain(..at);
         }
@@ -658,12 +668,12 @@ impl SessionStore {
         if has_more {
             v.truncate(limit);
         }
-        // 下一页从这一页**最后一条**之后开始。游标里带着 `created_at` 和 id：
-        // 只看 id 或者只看时间都不行（同一毫秒建的两条得能分开）
+        // 下一页从这一页**最后一条**之后开始。游标里带着 `sort_at` 和 id：
+        // 只看 id 或者只看时间都不行（同一毫秒提交的两条得能分开）
         let next = v
             .last()
             .filter(|_| has_more)
-            .map(|s| format!("{}:{}", s.created_at, s.id));
+            .map(|s| format!("{}:{}", s.sort_at, s.id));
         let rows = v
             .into_iter()
             .map(|s| {
@@ -673,6 +683,7 @@ impl SessionStore {
                     "updatedAt": s.updated_at,
                     "count": s.user_count(),
                     "workdir": s.workdir,
+                    "unread": s.unread,
                 })
             })
             .collect();
@@ -1866,6 +1877,7 @@ pub async fn run_turn(
         vec![(user_text.to_string(), attachments)],
         sid,
         turn,
+        true,
     )
     .await
 }
@@ -1881,9 +1893,10 @@ async fn run_turn_with(
     msgs: Vec<(String, Vec<Attachment>)>,
     sid: &str,
     turn: std::sync::Arc<crate::state::Turn>,
+    bump_sort: bool,
 ) -> anyhow::Result<()> {
     let stream = turn.stream.clone();
-    let res = turn_once(core, provider, msgs, sid, turn).await;
+    let res = turn_once(core, provider, msgs, sid, turn, bump_sort).await;
     if let Err(e) = &res {
         core.state.set_turn_error(sid, format!("{e:#}"));
     }
@@ -1919,6 +1932,7 @@ async fn turn_once(
     msgs: Vec<(String, Vec<Attachment>)>,
     sid: &str,
     turn: std::sync::Arc<crate::state::Turn>,
+    bump_sort: bool,
 ) -> anyhow::Result<()> {
     let _guard = TurnGuard(core.clone(), sid.to_string());
     // 系统提示词可能被 /api/debug/system-prompt 覆盖过，所以不能直接用常量。
@@ -1996,6 +2010,14 @@ async fn turn_once(
             sess.messages.push(ChatMessage::User { text, attachments });
         }
         sess.updated_at = now_ms();
+        // 新回合开始了：侧边栏那个「已完成未读」绿点落下去（这会儿显示的是运行中的点）
+        sess.unread = false;
+        // 侧边栏排序键：只在用户消息**提交**时动（`bump_sort`）。排队消息在入队那一刻
+        // 已经把 sort_at 拨过了（`http::chat` / `schedule`），这里再拨会把顺序改成
+        // 「交付时间」而不是提交时间，并发会话之间会跳。
+        if bump_sort {
+            sess.sort_at = now_ms();
+        }
         // 记下本段助手消息在完整视图里的下标（刚追加完 User 之后的视图长度），
         // 供 `/api/session/stream` 迟到重连的客户端对齐、不产生重复气泡。
         let base_view_index = session_view_count_before(sess, sess.messages.len());
@@ -2009,6 +2031,15 @@ async fn turn_once(
     // 所以桌面上、测试里都不用管它 —— 见 `status::Reporter`。
     let status = crate::status::Reporter::new(core.state.clone(), sid, &title);
     let res = drive(core, provider, sid, &turn, &status).await;
+    // 回合收尾 → 标成「已完成未读」：客户端切走了 / 在后台时，侧边栏靠这个绿点
+    // 告诉用户这里有一条新回复。用户正看着的那条由前端收到 turn 事件后立刻标回已读。
+    {
+        let mut store = core.state.chat.write().await;
+        if let Some(sess) = store.get_mut(sid) {
+            sess.unread = true;
+        }
+    }
+    core.state.mark_sessions_dirty();
     // 结束那一条**最后**推：壳收到它才去发「任务完成」通知（而 `TurnGuard` 那个
     // Drop 一落，前台服务就停了 —— 两条路谁先谁后都得能收场，见壳里的
     // `LiveTurnStatus`）。出错也要推：不推的话通知栏会停在最后一个工具上，
@@ -2419,7 +2450,7 @@ pub fn continue_with_queued(core: &Core, provider: &Provider, sid: &str) {
     }
     let (core, provider, sid) = (core.clone(), provider.clone(), sid.to_string());
     tokio::spawn(async move {
-        if let Err(e) = run_turn_with(&core, &provider, msgs, &sid, turn).await {
+        if let Err(e) = run_turn_with(&core, &provider, msgs, &sid, turn, false).await {
             tracing::warn!("接着跑排队的消息失败了（{sid}）: {e:#}");
         }
     });
@@ -3815,6 +3846,7 @@ mod tests {
             let mut s = ChatSession::new();
             s.created_at = 1000 - (i / 2);
             s.updated_at = s.created_at;
+            s.sort_at = s.created_at;
             s.title = format!("会话{i}");
             // 有内容才进列表
             s.messages.push(ChatMessage::user(format!("hi {i}")));
@@ -3852,6 +3884,79 @@ mod tests {
         assert_eq!(rows.len(), 5);
         assert!(!more);
         assert!(next.is_none());
+    }
+
+    /// 新消息把会话顶到最前；但 `updated_at` 变（工具输出/流式）不动顺序 ——
+    /// 否则几个会话并发跑时列表会来回换位。
+    #[test]
+    fn session_list_orders_by_sort_at_not_updated_at() {
+        let mut store = SessionStore::default();
+        let mut ids = Vec::new();
+        for i in 0..3u64 {
+            let mut s = ChatSession::new();
+            s.created_at = 100 + i;
+            s.updated_at = s.created_at;
+            s.sort_at = s.created_at;
+            s.title = format!("会话{i}");
+            s.messages.push(ChatMessage::user(format!("hi {i}")));
+            ids.push(s.id.clone());
+            store.sessions.push(s);
+        }
+        // 初始：sort_at 倒序 → 会话2, 会话1, 会话0
+        let ids_now = |store: &SessionStore| -> Vec<String> {
+            store
+                .list()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            ids_now(&store),
+            vec![ids[2].clone(), ids[1].clone(), ids[0].clone()]
+        );
+
+        // 老会话（0）来了新消息：sort_at 拨到最大 → 顶到最前
+        store.get_mut(&ids[0]).unwrap().sort_at = 999;
+        assert_eq!(
+            ids_now(&store),
+            vec![ids[0].clone(), ids[2].clone(), ids[1].clone()]
+        );
+
+        // 并发：会话 1 的回合开始（sort_at 再大一点），中间把它的 updated_at 刷新
+        // 很多次（工具输出 / 流式正文）—— sort_at 不动，顺序只按提交时间
+        {
+            let s = store.get_mut(&ids[1]).unwrap();
+            s.sort_at = 1000;
+            s.updated_at = 5000;
+        }
+        assert_eq!(
+            ids_now(&store),
+            vec![ids[1].clone(), ids[0].clone(), ids[2].clone()]
+        );
+        {
+            let s = store.get_mut(&ids[1]).unwrap();
+            s.updated_at = 9000; // 又出来一段输出
+        }
+        assert_eq!(
+            ids_now(&store),
+            vec![ids[1].clone(), ids[0].clone(), ids[2].clone()],
+            "回合跑到一半（updated_at 一直在变）不该换位"
+        );
+
+        // 翻页游标跟着 sort_at 走
+        let (rows, more, next) = store.list_page(None, 2);
+        assert_eq!(rows.len(), 2);
+        assert!(more);
+        let (ts, id) = next
+            .unwrap()
+            .split_once(':')
+            .map(|(a, b)| (a.parse::<u64>().unwrap(), b.to_string()))
+            .unwrap();
+        assert_eq!(ts, 999, "游标取这一页最后一条的 sort_at");
+        assert_eq!(id, ids[0]);
+        let (rows2, more2, _) = store.list_page(Some((ts, &id)), 2);
+        assert_eq!(rows2.len(), 1);
+        assert!(!more2);
     }
 
     /// 摘要窗口之外，**最原始的那版**实现（一律全量小写化 + 双向 range）。

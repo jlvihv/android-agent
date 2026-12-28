@@ -104,7 +104,7 @@ fn subcommands() -> Vec<Sub> {
         sub(
             "browser",
             ALL,
-            "`agent browser [--tab N] <动作> [参数…]`（{browser}；动作：{actions}；一条命令里可以用 && 连做多步；`--tab N` 在第 N 只标签上做，几只标签上的可以 `&` 同时跑）",
+            "`agent browser [--tab N] <动作> [参数…]`（{browser}；动作：{actions}；一条命令里可以用 && 连做多步；`--tab N` 在第 N 只标签上做，几只标签上的可以 `&` 同时跑；**每个会话严格最多 {max_tabs} 个标签**，满了先 close_tab；**像真人一样浏览**：优先在当前页滚一滚、点链接进下一页（列表→详情），少用 navigate 直接跳深链 / new_tab 开页，别高频连点或机械重复同一动作，遇到滑块/人机验证就停下来把页面留给用户）",
             &browser_help(),
             BROWSER_BODY,
         ),
@@ -321,6 +321,10 @@ pub fn prompt_clause(m: Machine) -> String {
             s.prompt
                 .replace("{browser}", m.browser())
                 .replace("{actions}", &BROWSER_ACTIONS.join(" | "))
+                .replace(
+                    "{max_tabs}",
+                    &crate::pilot::MAX_TABS_PER_SESSION.to_string(),
+                )
         })
         .collect();
     // 特权命令那一项：只给组名（细节让它自己 `agent shizuku help`）
@@ -468,7 +472,7 @@ fn browser_help() -> String {
     lines.extend([
         "    先 get_backbone 拿到 @e1/@e2（跨域 iframe 为 @f<id>e<N>），再直接 click / type / upload。"
             .into(),
-        "    切页面优先用 navigate 复用当前标签；单 session 最多保留 8 个标签（超限自动关最旧的），空闲 30 分钟自动回收。"
+        "    切页面优先在当前页点击链接 / 用 navigate 复用当前标签；每个会话严格最多 3 个标签（满了先 close_tab，不自动关旧的），空闲 30 分钟自动回收。"
             .into(),
         "    上传文件直接用 upload（如 agent browser upload @e5 /path/a.mp4），不要手写 base64 注入。"
             .into(),
@@ -867,6 +871,14 @@ mod tests {
                 );
             }
             let phone = m == Machine::Phone;
+            assert!(
+                help.contains("3 个标签"),
+                "{m:?} 的 help 里要写明每会话 3 个标签"
+            );
+            assert!(
+                crate::cli::prompt_clause(m).contains("最多 3 个标签"),
+                "{m:?} 的提示词里要写明每会话最多 3 个标签"
+            );
             for c in crate::phone::COMMANDS {
                 assert_eq!(
                     help.contains(&format!("agent {}", c.name)),

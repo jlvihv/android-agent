@@ -154,4 +154,14 @@ describe("more（游标分页）", () => {
     expect(list.setBusy("a", false)).toBe(true);
     expect(list.setBusy("missing", true)).toBe(false);
   });
+
+  test("setUnread updates existing session unread flag, ignores missing", async () => {
+    fakeApi([{ sessions: [{ ...row("a"), unread: true }] }]);
+    const list = new SessionList();
+    await list.load();
+
+    list.setUnread("a", false);
+    expect(list.items.find((s) => s.id === "a")?.unread).toBe(false);
+    list.setUnread("missing", true); // 不炸
+  });
 });

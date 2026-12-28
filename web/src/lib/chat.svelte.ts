@@ -510,6 +510,7 @@ export class Live {
       this.#delivering--;
       // 排上了：服务端那边已经有它了，这条流到此为止（读完就扔，别挂着连接）
       this.chat.queue.settle(id);
+      this.chat.queued(this);
       me.controller.abort();
       // 服务端可能正是因为这条才开了一个回合（上个回合出错后留下的队列）——
       // 那个回合没有连着我们，拉一次才知道它在跑、开始轮询
@@ -567,6 +568,8 @@ export type ChatEvents = {
   created: ((sid: string) => void)[];
   /** 一条流开跑了（第一帧到了，服务端那边消息和标题已落库） */
   started: ((live: Live) => void)[];
+  /** 一条消息排进服务端队列了（这条会话有新消息提交，侧边栏要把它顶到最前面） */
+  queued: ((live: Live) => void)[];
   /** 一条流收尾了 */
   ended: ((live: Live) => void)[];
 };
@@ -635,7 +638,7 @@ export class Chat {
    *     按 `has_content()` 过滤，这时候重拉列表是拿不到它的。
    *   - `ended`：一条流收尾了 —— 标题 / 顺序都定下来了，再刷一次列表
    */
-  #subs: ChatEvents = { created: [], started: [], ended: [] };
+  #subs: ChatEvents = { created: [], started: [], queued: [], ended: [] };
 
   /** 一条会话的活状态 */
   get(sid: string): Live | undefined {
@@ -788,6 +791,11 @@ export class Chat {
   /** `Live#deliver` 在第一帧到达（确认开跑了）时叫它 */
   started(live: Live): void {
     this.#emit("started", live);
+  }
+
+  /** `Live#deliver` 收到 `data-queued`（消息进了服务端队列）时叫它 */
+  queued(live: Live): void {
+    this.#emit("queued", live);
   }
 
   /**

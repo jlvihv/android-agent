@@ -84,10 +84,10 @@ class BrowserController(private val app: Application) : BrowserHost {
         private const val FULL_PAGE_MAX_PX = 8_000
 
         /**
-         * 标签页上限。每只 WebView 都要占一块渲染内存，而且模型同时盯三页就已经
-         * 转不过来了；OpenMinis 那边也是 3 起步。满了就让模型先关一只。
+         * **每个 session** 的标签页上限（全局不限）。每只 WebView 都要占一块渲染内存，
+         * 而且模型同时盯三页就已经转不过来了；满了就让模型先 close_tab。
          */
-        private const val MAX_TABS = 4
+        private const val MAX_TABS = 3
 
         /**
          * 一只标签这么久没被任何动作用到就自动关掉（每只 WebView 都占着渲染内存）。
@@ -181,6 +181,10 @@ class BrowserController(private val app: Application) : BrowserHost {
      * （`awaitLoad` 看到计数变了就以为自己的页好了）。
      */
     private class Tab(val id: Int, val web: WebView) {
+        /** 归属的 session（多 Agent 隔离与「每会话最多 MAX_TABS 只」都按它算） */
+        @Volatile
+        var owner: String = "default"
+
         /** 最后一次被动作用到（`dispatch` 开始和结束各记一次）。见 [sweepIdle] */
         @Volatile
         var lastUsed = SystemClock.elapsedRealtime()
@@ -212,6 +216,23 @@ class BrowserController(private val app: Application) : BrowserHost {
 
     /** 主线程独占：session 名 → 专属标签 id（多 Agent 并发隔离） */
     private val sessionTabs = mutableMapOf<String, Int>()
+
+    /** 主线程独占：session 名 → 该 session 归属的全部标签 id（每会话上限按它算） */
+    private val sessionOwned = mutableMapOf<String, MutableSet<Int>>()
+
+    /** 主线程调：这个 session 现在占着几只标签 */
+    private fun ownedCount(session: String): Int = sessionOwned[session]?.size ?: 0
+
+    /** 主线程调：把一只标签登记到这个 session 名下 */
+    private fun claimTab(tab: Tab, session: String) {
+        tab.owner = session
+        sessionOwned.getOrPut(session) { mutableSetOf() }.add(tab.id)
+    }
+
+    /** 主线程调：某只标签没了，从归属表里摘掉 */
+    private fun unclaimTab(id: Int) {
+        for (set in sessionOwned.values) set.remove(id)
+    }
 
     /** 主线程独占：当前标签在 [tabs] 里的下标 */
     private var currentIdx = 0
@@ -581,7 +602,7 @@ class BrowserController(private val app: Application) : BrowserHost {
         if (a.has("tab") && !managesTabs) {
             val want = a.optInt("tab")
             val ok = onMain {
-                val at = tabs.indexOfFirst { it.id == want }
+                val at = tabs.indexOfFirst { it.id == want && it.owner == session }
                 if (at >= 0) { setCurrent(at); true } else false
             } as? Boolean ?: false
             if (!ok) {
@@ -604,21 +625,27 @@ class BrowserController(private val app: Application) : BrowserHost {
                         tabs.add(t)
                         setCurrent(tabs.size - 1)
                         sessionTabs[session] = t.id
+                        claimTab(t, session)
                         null
                     }
-                    session == "default" -> {
-                        val t = curTab()
-                        if (t != null) sessionTabs[session] = t.id
+                    ownedCount(session) >= MAX_TABS -> {
+                        "本会话已有 $MAX_TABS 个标签（每会话上限 $MAX_TABS）。先 close_tab 关掉不用的，或在本标签内点击链接 / 用 navigate 复用"
+                    }
+                    // default 会话没有自己的专属标签时，沿用当前标签（面板上用户看到的那只）
+                    session == "default" && ownedCount(session) == 0 && curTab() != null -> {
+                        val t = curTab()!!
+                        sessionTabs[session] = t.id
+                        claimTab(t, session)
                         null
                     }
-                    tabs.size < MAX_TABS -> {
+                    else -> {
                         val t = createTab(null)
                         tabs.add(t)
                         setCurrent(tabs.size - 1)
                         sessionTabs[session] = t.id
+                        claimTab(t, session)
                         null
                     }
-                    else -> "标签太多（上限 $MAX_TABS），无法为会话 $session 新开独立标签；先 close_tab 关掉不用的"
                 }
             } as? String
             if (routeErr != null) return err(routeErr)
@@ -699,6 +726,7 @@ class BrowserController(private val app: Application) : BrowserHost {
                 val keep = runCatching { t.web.url }.getOrNull()
                 runCatching { t.web.destroy() }
                 val fresh = createTab(keep, forcedId = keepId)
+                fresh.owner = t.owner
                 tabs[at] = fresh
                 setCurrent(at)
                 t = fresh
@@ -727,6 +755,7 @@ class BrowserController(private val app: Application) : BrowserHost {
         val at = tabs.indexOf(tab)
         if (at < 0) return
         tabs.removeAt(at)
+        unclaimTab(tab.id)
         sessionTabs.entries.removeAll { it.value == tab.id }
         // 面板正挂着它的话先摘下来，再销毁
         (tab.web.parent as? android.view.ViewGroup)?.removeView(tab.web)
@@ -1178,10 +1207,10 @@ class BrowserController(private val app: Application) : BrowserHost {
 
     /** 开一只新标签（可选直接打开 url），并绑定到当前 session */
     private fun newTab(url: String?, session: String): JSONObject {
-        val have = onMain { tabs.size } as? Int ?: 0
+        val have = onMain { ownedCount(session) } as? Int ?: 0
         if (have >= MAX_TABS) {
             return errObj(
-                "标签太多（上限 $MAX_TABS）。先 close_tab 关掉不用的，或者 list_tabs 看看现在有哪些。",
+                "本会话已有 $MAX_TABS 个标签（每会话上限 $MAX_TABS）。先 close_tab 关掉不用的，或者 list_tabs 看看现在有哪些。",
             )
         }
         val target = if (url.isNullOrEmpty()) null else normalizeUrl(url)
@@ -1190,6 +1219,7 @@ class BrowserController(private val app: Application) : BrowserHost {
         val t = onMain {
             val created = newTabAt(null)
             sessionTabs[session] = created.id
+            claimTab(created, session)
             created
         } as? Tab ?: return errObj("开标签失败")
         if (target != null) {
@@ -1218,6 +1248,7 @@ class BrowserController(private val app: Application) : BrowserHost {
             val cur = sessionTabs[session] ?: curTab()?.id
             JSONArray().apply {
                 for (t in tabs) {
+                    if (t.owner != session) continue
                     put(
                         JSONObject()
                             .put("id", t.id)
@@ -1236,6 +1267,9 @@ class BrowserController(private val app: Application) : BrowserHost {
         val okSwitch = onMain {
             val at = tabs.indexOfFirst { it.id == id }
             if (at < 0) return@onMain false
+            val tab = tabs[at]
+            // 只能切到本 session 自己的标签
+            if (tab.owner != session) return@onMain false
             setCurrent(at)
             sessionTabs[session] = id
             refreshAttached()
@@ -1257,6 +1291,7 @@ class BrowserController(private val app: Application) : BrowserHost {
         if (target == 0) return errObj("没有标签可关（用 list_tabs 看）")
         val okClose = onMain {
             val t = tabs.firstOrNull { it.id == target } ?: return@onMain false
+            if (t.owner != session) return@onMain false
             dropTab(t)
             refreshAttached()
             true

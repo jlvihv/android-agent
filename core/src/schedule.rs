@@ -1307,6 +1307,13 @@ async fn execute_schedule(core: Core, id: String, scheduled: bool) {
             };
             match st.enqueue(&sid, qm) {
                 Ok(()) => {
+                    {
+                        let mut store = st.chat.write().await;
+                        if let Some(sess) = store.get_mut(&sid) {
+                            sess.sort_at = crate::agent::now_ms();
+                        }
+                    }
+                    st.mark_sessions_dirty();
                     agent::continue_with_queued(&core, &provider, &sid);
                     update_status(&st, &id, "queued", None, true, true, false);
                     st.log(

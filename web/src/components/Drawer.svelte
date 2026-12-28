@@ -50,6 +50,8 @@
     count: number;
     /** 这个会话有回合在跑（可以同时在几个会话里各跑一个） */
     busy?: boolean;
+    /** 回合已结束但用户还没看过（侧边栏绿点） */
+    unread?: boolean;
   };
   /** 搜索命中（GET /api/search） */
   export type Hit = {
@@ -559,6 +561,12 @@
               <span
                 class="size-1.5 shrink-0 animate-pulse rounded-full bg-warn"
                 aria-label="运行中"
+              ></span>
+            {:else if s.unread}
+              <!-- 跑完了、还没看过：切走了也看得出来 -->
+              <span
+                class="size-1.5 shrink-0 rounded-full bg-ok"
+                aria-label="已完成，未读"
               ></span>
             {/if}
           </button>

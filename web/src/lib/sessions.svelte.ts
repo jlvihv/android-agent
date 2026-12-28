@@ -28,6 +28,8 @@ export type Session = {
   count: number;
   /** 这条会话此刻有没有回合在跑（那个闪烁的小圆点） */
   busy?: boolean;
+  /** 回合已经完成、用户还没看过（侧边栏那个绿点） */
+  unread?: boolean;
   /** 本会话的工作目录（仅桌面原生模式有效） */
   workdir?: string | null;
 };
@@ -165,6 +167,12 @@ export class SessionList {
     } finally {
       this.moreBusy = false;
     }
+  }
+
+  /** 按会话 id 更新「已完成未读」标记（本地乐观更新用；服务端那份仍以 load 为准） */
+  setUnread(sid: string, unread: boolean): void {
+    const item = this.items.find((s) => s.id === sid);
+    if (item && Boolean(item.unread) !== unread) item.unread = unread;
   }
 
   /** 按会话 id 直接更新侧边栏的运行态标记；未命中时返回 false 以便调用方按需补拉 */

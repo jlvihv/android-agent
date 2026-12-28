@@ -45,7 +45,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
   provider_session TEXT NOT NULL,
-  workdir          TEXT
+  workdir          TEXT,
+  unread           INTEGER NOT NULL DEFAULT 0,
+  sort_at          INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -308,6 +310,8 @@ struct Saved {
     title: String,
     provider_session: String,
     workdir: Option<String>,
+    unread: bool,
+    sort_at: u64,
 }
 
 /// `Saved` 的公开快照：在**锁外**算、在**锁外**比。
@@ -333,6 +337,8 @@ impl Saved {
             title: s.title.clone(),
             provider_session: s.provider_session.clone(),
             workdir: s.workdir.clone(),
+            unread: s.unread,
+            sort_at: s.sort_at,
         }
     }
 }
@@ -353,6 +359,8 @@ struct PlannedSession {
     updated_at: u64,
     provider_session: String,
     workdir: Option<String>,
+    unread: bool,
+    sort_at: u64,
     /// 消息不在内存里的会话只更新会话头：`None`
     messages: Option<PlannedMessages>,
     /// 写成之后的水位线
@@ -387,6 +395,27 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !cols.iter().any(|c| c == "workdir") {
         conn.execute("ALTER TABLE sessions ADD COLUMN workdir TEXT", [])
             .context("sessions 补列 workdir")?;
+    }
+    if !cols.iter().any(|c| c == "unread") {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN unread INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .context("sessions 补列 unread")?;
+    }
+    if !cols.iter().any(|c| c == "sort_at") {
+        // 老库没有这个列：拿 `created_at` 播种（老会话此前按创建时间排，顺序不变）。
+        // 之后再聊时 `sort_at` 才被拨到提交那一刻。
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN sort_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .context("sessions 补列 sort_at")?;
+        conn.execute(
+            "UPDATE sessions SET sort_at = created_at WHERE sort_at = 0",
+            [],
+        )
+        .context("sessions 播种 sort_at")?;
     }
     let mut sch_stmt = conn.prepare("PRAGMA table_info(schedules)")?;
     let sch_cols: Vec<String> = sch_stmt
@@ -468,11 +497,11 @@ impl Db {
             // 用户消息条数靠 payload 的开头认：`ChatMessage` 是外部标签的枚举，
             // 用户消息序列化出来是 `{"User":…`（有测试盯着）。
             let mut stmt = g.conn.prepare(
-                r#"SELECT s.id, s.title, s.created_at, s.updated_at, s.provider_session, s.workdir,
+                r#"SELECT s.id, s.title, s.created_at, s.updated_at, s.provider_session, s.workdir, s.unread, s.sort_at,
                           COUNT(m.seq), COALESCE(SUM(m.payload LIKE '{"User%'), 0)
                    FROM sessions s JOIN messages m ON m.session_id = s.id
                    GROUP BY s.id
-                   ORDER BY s.updated_at DESC"#,
+                   ORDER BY s.sort_at DESC"#,
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -484,12 +513,24 @@ impl Db {
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, i64>(6)?,
                     r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
                 ))
             })?;
 
             for row in rows {
-                let (id, title, created_at, updated_at, provider_session, workdir, len, users) =
-                    row?;
+                let (
+                    id,
+                    title,
+                    created_at,
+                    updated_at,
+                    provider_session,
+                    workdir,
+                    unread,
+                    sort_at,
+                    len,
+                    users,
+                ) = row?;
                 let s = ChatSession {
                     id,
                     title,
@@ -498,6 +539,8 @@ impl Db {
                     messages: Vec::new(),
                     provider_session,
                     workdir,
+                    unread: unread != 0,
+                    sort_at: sort_at.max(0) as u64,
                     stub: Some(Stub {
                         len: len.max(0) as usize,
                         users: users.max(0) as usize,
@@ -665,6 +708,8 @@ impl Db {
                 updated_at: s.updated_at,
                 provider_session: s.provider_session.clone(),
                 workdir: s.workdir.clone(),
+                unread: s.unread,
+                sort_at: s.sort_at,
                 messages,
                 saved: now,
             });
@@ -695,20 +740,24 @@ impl Db {
         let tx = g.conn.transaction()?;
         for s in &plan.sessions {
             tx.execute(
-                "INSERT INTO sessions(id, title, created_at, updated_at, provider_session, workdir)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO sessions(id, title, created_at, updated_at, provider_session, workdir, unread, sort_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(id) DO UPDATE SET
                    title = excluded.title,
                    updated_at = excluded.updated_at,
                    provider_session = excluded.provider_session,
-                   workdir = excluded.workdir",
+                   workdir = excluded.workdir,
+                   unread = excluded.unread,
+                   sort_at = excluded.sort_at",
                 params![
                     s.id,
                     s.title,
                     s.created_at as i64,
                     s.updated_at as i64,
                     s.provider_session,
-                    s.workdir
+                    s.workdir,
+                    s.unread as i64,
+                    s.sort_at as i64
                 ],
             )?;
             let Some(m) = &s.messages else { continue };
@@ -1722,6 +1771,105 @@ mod tests {
         let back = db.get_schedule("sch_old").unwrap().unwrap();
         assert_eq!(back.condition_cmd.as_deref(), Some("exit 0"));
         assert!(back.auto_delete);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_unread_persists_and_migrates_old_schema() {
+        let dir = std::env::temp_dir().join(format!("agent-db-unread-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+
+        // 模拟老库：sessions 表没有 unread 列
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    provider_session TEXT NOT NULL,
+                    workdir TEXT
+                );
+                CREATE TABLE messages (
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (session_id, seq)
+                ) WITHOUT ROWID;
+                INSERT INTO sessions(id, title, created_at, updated_at, provider_session, workdir)
+                VALUES('old-1', '旧会话', 100, 200, 'ps-old', NULL);
+                INSERT INTO messages(session_id, seq, payload)
+                VALUES('old-1', 0, '{\"User\":\"hello\"}');",
+            )
+            .unwrap();
+        }
+
+        // 打开后自动补 unread 列，老会话默认已读
+        let db = Db::open(&path).unwrap();
+        let mut store = db.load().unwrap();
+        assert_eq!(store.sessions.len(), 1);
+        assert!(!store.sessions[0].unread);
+
+        // 标未读落盘，再打开仍是未读
+        store.sessions[0].unread = true;
+        let plan = db.plan(&store).unwrap().expect("unread 变更应产生落盘计划");
+        db.write(plan).unwrap();
+        let store2 = Db::open(&path).unwrap().load().unwrap();
+        assert!(store2.sessions[0].unread);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_sort_at_persists_and_migrates_from_created_at() {
+        let dir = std::env::temp_dir().join(format!("agent-db-sort-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+
+        // 模拟老库：sessions 表没有 sort_at 列
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    provider_session TEXT NOT NULL,
+                    workdir TEXT,
+                    unread INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE messages (
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (session_id, seq)
+                ) WITHOUT ROWID;
+                INSERT INTO sessions(id, title, created_at, updated_at, provider_session, workdir, unread)
+                VALUES('old-1', '旧会话', 12345, 99999, 'ps-old', NULL, 0);
+                INSERT INTO messages(session_id, seq, payload)
+                VALUES('old-1', 0, '{\"User\":\"hello\"}');"#,
+            )
+            .unwrap();
+        }
+
+        // 打开后自动补 sort_at 列，用 created_at 播种（老会话顺序不变）
+        let db = Db::open(&path).unwrap();
+        let mut store = db.load().unwrap();
+        assert_eq!(store.sessions[0].sort_at, 12345);
+
+        // 改 sort_at 并落盘，再打开应保留
+        store.sessions[0].sort_at = 777;
+        let plan = db
+            .plan(&store)
+            .unwrap()
+            .expect("sort_at 变更应产生落盘计划");
+        db.write(plan).unwrap();
+        let back = Db::open(&path).unwrap().load().unwrap();
+        assert_eq!(back.sessions[0].sort_at, 777);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

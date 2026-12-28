@@ -7,7 +7,7 @@
  */
 
 (() => {
-  const CONTENT_VERSION = "1.10.0";
+  const CONTENT_VERSION = "1.12.0";
   if (window.__AAB_CONTENT_VERSION__ === CONTENT_VERSION) return;
   if (typeof window.__AAB_CONTENT_CLEANUP__ === "function") {
     try {
@@ -654,13 +654,39 @@
     el.dispatchEvent(
       new MouseEvent("mouseup", { ...init, button: 0, buttons: 0 }),
     );
-    // SVG/path/use 等非 HTMLElement 没有 .click()；改派发可冒泡 MouseEvent("click")，避免报 el.click is not a function
-    if (typeof el.click === "function") {
-      el.click();
-    } else {
-      el.dispatchEvent(
-        new MouseEvent("click", { ...init, button: 0, buttons: 0, detail: 1 }),
-      );
+    // 链接 target=_blank（或自定义新窗口 target）时，把它当成「在当前标签里点开」
+    // （和手机 WebView 的 target_fix 一样）：改成 _self 再触发原始点击，让浏览器走
+    // 正常的同标签导航 —— 这样 Referer / document.referrer / Sec-Fetch-Site /
+    // history 都是自然的（用 chrome.tabs.create 开新标签这四样全丢，像直接敲地址）。
+    const targetAnchor = el.closest?.("a[href]");
+    const rawTarget = targetAnchor?.getAttribute("target") || "";
+    const hrefAttr = targetAnchor ? targetAnchor.href || "" : "";
+    const opensBlank =
+      Boolean(targetAnchor) &&
+      rawTarget &&
+      !/^_?(self|top|parent)$/i.test(rawTarget) &&
+      /^https?:\/\//i.test(hrefAttr);
+    if (opensBlank) {
+      targetAnchor.setAttribute("target", "_self");
+    }
+    try {
+      if (typeof el.click === "function") {
+        // SVG/path/use 等非 HTMLElement 没有 .click()；改派发可冒泡 MouseEvent("click")，避免报 el.click is not a function
+        el.click();
+      } else {
+        el.dispatchEvent(
+          new MouseEvent("click", {
+            ...init,
+            button: 0,
+            buttons: 0,
+            detail: 1,
+          }),
+        );
+      }
+    } finally {
+      // 默认动作在 dispatch 里已经决定了（同标签导航已发出），把属性还原，
+      // 页面脚本之后读 a.target 还是原来的 _blank
+      if (opensBlank) targetAnchor.setAttribute("target", rawTarget);
     }
 
     const waitMs = Math.min(5000, Math.max(0, Number(params.waitMs) || 0));
@@ -1534,19 +1560,8 @@
       );
     return true;
   };
-  const onBlockedOpenMsg = (ev) => {
-    if (ev.source !== window || !ev.data || ev.data.__aabBlockedOpen !== true)
-      return;
-    const url = typeof ev.data.url === "string" ? ev.data.url.trim() : "";
-    if (!/^https?:\/\//i.test(url)) return;
-    chrome.runtime
-      .sendMessage({ type: "AAB_BLOCKED_OPEN", url })
-      .catch(() => {});
-  };
-  window.addEventListener("message", onBlockedOpenMsg);
   chrome.runtime.onMessage.addListener(onDomCommand);
   window.__AAB_CONTENT_CLEANUP__ = () => {
-    window.removeEventListener("message", onBlockedOpenMsg);
     chrome.runtime.onMessage.removeListener(onDomCommand);
   };
 })();

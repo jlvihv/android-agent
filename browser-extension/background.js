@@ -9,7 +9,7 @@
  * 也避免多个外部 Agent 并发操作时互相抢标签。
  */
 
-const EXT_VERSION = chrome.runtime.getManifest?.()?.version || "1.10.0";
+const EXT_VERSION = chrome.runtime.getManifest?.()?.version || "1.12.0";
 const BAKED_BUILD_HASH = "__AAB_BUILD_HASH__";
 const DEFAULT_WS_URL = "ws" + "://127.0.0.1:8787/api/browser/ws";
 const DEFAULT_SESSION = "default";
@@ -34,7 +34,7 @@ let buildHash = "";
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let heartbeatTimer = null;
-const MAX_TABS_PER_SESSION = 8;
+const MAX_TABS_PER_SESSION = 3;
 const IDLE_TAB_TTL_MS = 30 * 60 * 1000;
 const CLEANUP_ALARM = "aab_tab_cleanup";
 // Map<string, number>: sessionId -> 当前工作 Chrome tabId
@@ -415,38 +415,22 @@ async function promoteNextSessionTab(session) {
   return null;
 }
 
-async function enforceSessionTabLimit(session, keepTabId) {
-  const list = [];
+function sessionOwnedTabIds(session) {
+  const out = [];
   for (const [tid, rec] of ownedTabs.entries()) {
-    if (rec.session === session) {
-      list.push({ tid, lastUsedAt: rec.lastUsedAt });
-    }
+    if (rec.session === session) out.push(tid);
   }
-  if (list.length <= MAX_TABS_PER_SESSION) return;
-  list.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
-  let excess = list.length - MAX_TABS_PER_SESSION;
-  for (const item of list) {
-    if (excess <= 0) break;
-    if (item.tid === keepTabId) continue;
-    ownedTabs.delete(item.tid);
-    tabPacing.delete(item.tid);
-    forgetTab(item.tid);
-    await chrome.tabs.remove(item.tid).catch(() => {});
-    addLog(
-      "info",
-      "tab_gc",
-      `${sessionTag(session)}超出单会话上限(${MAX_TABS_PER_SESSION})，自动关闭最旧标签 [${item.tid}]`,
-    );
-    excess--;
-  }
-  persistTabRegistry();
-  broadcastUiState();
+  return out;
+}
+
+function sessionTabLimitError(session) {
+  return `本会话已有 ${MAX_TABS_PER_SESSION} 个标签（每会话上限 ${MAX_TABS_PER_SESSION}）。先 close_tab 关掉不用的，或在当前标签里点击链接 / 用 navigate 复用`;
 }
 
 async function claimTab(tabId, session) {
   ownedTabs.set(tabId, { session, lastUsedAt: Date.now() });
   persistTabRegistry();
-  await enforceSessionTabLimit(session, tabId);
+  broadcastUiState();
 }
 
 async function reapIdleTabs() {
@@ -477,10 +461,19 @@ async function reapIdleTabs() {
 chrome.tabs.onCreated.addListener((tab) => {
   if (!tab?.id || !tab.openerTabId) return;
   const parent = ownedTabs.get(tab.openerTabId);
-  if (parent) {
-    // target="_blank" 等由 Agent 标签弹出的新页，自动归入同 session 管理并受上限约束
-    void claimTab(tab.id, parent.session);
+  if (!parent) return;
+  // Agent 标签弹出的新页（window.open / target=_blank 等）归入同 session 管理。
+  // 上限是严格的：已经满 3 只就立刻关掉它，不静默挤掉旧标签。
+  if (sessionOwnedTabIds(parent.session).length >= MAX_TABS_PER_SESSION) {
+    void chrome.tabs.remove(tab.id).catch(() => {});
+    addLog(
+      "info",
+      "tab_gc",
+      `${sessionTag(parent.session)}超出单会话上限(${MAX_TABS_PER_SESSION})，拒绝新标签 [${tab.id}]`,
+    );
+    return;
   }
+  void claimTab(tab.id, parent.session);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -577,6 +570,9 @@ async function resolveTargetTab(
 
   // 3. navigate 等需要新开页面的动作：后台创建该 session 专属标签，不覆盖用户正在看的网页
   if (createIfMissing) {
+    if (sessionOwnedTabIds(session).length >= MAX_TABS_PER_SESSION) {
+      throw new Error(sessionTabLimitError(session));
+    }
     const created = await chrome.tabs.create({ url, active: false });
     sessionTabs.set(session, created.id);
     await claimTab(created.id, session);
@@ -791,45 +787,6 @@ async function compressDataUrl(dataUrl, quality, targetW = 0, targetH = 0) {
   }
 }
 
-const recentPopupOpens = new Map();
-
-async function openBlockedPopupTab(sourceTabId, rawUrl) {
-  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
-  if (!/^https?:\/\//i.test(url)) return null;
-  const owner = ownedTabs.get(sourceTabId);
-  if (!owner) return null;
-  const now = Date.now();
-  for (const [k, rec] of recentPopupOpens.entries()) {
-    if (now - rec.at > 4000) recentPopupOpens.delete(k);
-  }
-  const dedupKey = `${sourceTabId}:${url}`;
-  const existing = recentPopupOpens.get(dedupKey);
-  if (existing) return existing.tab;
-  // 占位防并发重复创建（polling 与 postMessage 可能几乎同时触发）
-  const pending = { id: 0, url, via: "window.open" };
-  recentPopupOpens.set(dedupKey, { at: now, tab: pending });
-  try {
-    const created = await chrome.tabs.create({
-      url,
-      active: false,
-      openerTabId: sourceTabId,
-    });
-    await claimTab(created.id, owner.session);
-    broadcastUiState();
-    const opened = { id: created.id, url, via: "window.open" };
-    recentPopupOpens.set(dedupKey, { at: Date.now(), tab: opened });
-    addLog(
-      "info",
-      "popup",
-      `${sessionTag(owner.session)}接管被拦 window.open → 新标签 [${created.id}] ${url}`,
-    );
-    return opened;
-  } catch {
-    recentPopupOpens.delete(dedupKey);
-    return null;
-  }
-}
-
 async function armMainWorldWindowOpenHook(tabId, frameId = 0) {
   try {
     await chrome.scripting.executeScript({
@@ -837,7 +794,6 @@ async function armMainWorldWindowOpenHook(tabId, frameId = 0) {
       world: "MAIN",
       func: () => {
         window.__AAB_CLICK_AT__ = Date.now();
-        window.__AAB_BLOCKED_OPENS__ = [];
         if (window.__AAB_WIN_OPEN_HOOKED__ === 2) return;
         window.__AAB_WIN_OPEN_HOOKED__ = 2;
         const origOpen = window.__AAB_ORIG_OPEN__ || window.open;
@@ -854,23 +810,16 @@ async function armMainWorldWindowOpenHook(tabId, frameId = 0) {
               try {
                 resolved = new URL(raw, location.href).href;
               } catch {}
-              const item = {
-                url: resolved,
-                target: String(args[1] || ""),
-                at: Date.now(),
-              };
-              window.__AAB_BLOCKED_OPENS__ = window.__AAB_BLOCKED_OPENS__ || [];
-              window.__AAB_BLOCKED_OPENS__.push(item);
-              try {
-                window.postMessage(
-                  {
-                    __aabBlockedOpen: true,
-                    url: resolved,
-                    target: item.target,
-                  },
-                  "*",
-                );
-              } catch {}
+              if (/^https?:\/\//i.test(resolved)) {
+                // 原生 window.open 被弹窗拦截（合成点击没有 user activation）：
+                // 不再 tabs.create 开新标签（那样 Referer / Sec-Fetch-Site / history
+                // 全丢，像直接敲地址），改成在当前标签里正常跳转 —— 和 target=_blank
+                // 的点击一样，带 Referer、有历史记录。
+                try {
+                  location.href = resolved;
+                } catch {}
+                return window;
+              }
             }
           }
           return ret;
@@ -879,25 +828,6 @@ async function armMainWorldWindowOpenHook(tabId, frameId = 0) {
     });
   } catch {
     // ignore restricted pages
-  }
-}
-
-async function drainMainWorldBlockedOpens(tabId, frameId = 0) {
-  try {
-    const res = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
-      world: "MAIN",
-      func: () => {
-        const list = Array.isArray(window.__AAB_BLOCKED_OPENS__)
-          ? window.__AAB_BLOCKED_OPENS__.slice()
-          : [];
-        window.__AAB_BLOCKED_OPENS__ = [];
-        return list;
-      },
-    });
-    return Array.isArray(res?.[0]?.result) ? res[0].result : [];
-  } catch {
-    return [];
   }
 }
 
@@ -1254,6 +1184,9 @@ async function dispatchAction(action, params) {
     }
 
     case "tab_new": {
+      if (sessionOwnedTabIds(session).length >= MAX_TABS_PER_SESSION) {
+        throw new Error(sessionTabLimitError(session));
+      }
       const url = params.url || "about:blank";
       const tab = await chrome.tabs.create({
         url,
@@ -1328,6 +1261,9 @@ async function dispatchAction(action, params) {
           touchOwnedTab(tab.id);
         } else {
           // 首次 navigate：在后台新建该 session 的专属工作标签，绝不覆盖用户正在看的网页
+          if (sessionOwnedTabIds(session).length >= MAX_TABS_PER_SESSION) {
+            throw new Error(sessionTabLimitError(session));
+          }
           tab = await chrome.tabs.create({ url: params.url, active: false });
           sessionTabs.set(session, tab.id);
           await claimTab(tab.id, session);
@@ -1787,14 +1723,7 @@ async function dispatchAction(action, params) {
 
       // 坐标 click / drag 命中跨域 iframe 时，沿嵌套层级逐层转发到对应子 frame（最多 3 层）
       if (action === "click" || action === "drag") {
-        let openedTab = null;
-        const onCreated = (t) => {
-          if (t && t.id !== tab.id && t.openerTabId === tab.id) {
-            openedTab = { id: t.id, url: t.pendingUrl || t.url || "" };
-          }
-        };
-        if (action === "click") chrome.tabs.onCreated.addListener(onCreated);
-        try {
+        {
           const { frameId: initialFrame, innerTarget } = parseFrameTarget(
             params.target,
           );
@@ -1861,43 +1790,13 @@ async function dispatchAction(action, params) {
             }
           }
           if (action === "click" && res?.ok && res.data) {
-            // 轮询等待异步 Promise（如先查权限接口再 window.open）触发的新标签或被拦弹窗，最多 800ms
-            for (let attempt = 0; !openedTab && attempt < 8; attempt++) {
-              await new Promise((r) => setTimeout(r, 100));
-              if (openedTab) break;
-              const blocked = await drainMainWorldBlockedOpens(
-                tab.id,
-                curFrame,
-              );
-              const httpPopup = blocked.find((b) =>
-                /^https?:\/\//i.test(String(b?.url || "")),
-              );
-              if (httpPopup) {
-                const opened = await openBlockedPopupTab(tab.id, httpPopup.url);
-                if (opened && opened.id) {
-                  openedTab = opened;
-                } else {
-                  res.data.blockedPopupUrl = httpPopup.url;
-                }
-                break;
-              }
-            }
-            if (openedTab) {
-              const latest = await chrome.tabs
-                .get(openedTab.id)
-                .catch(() => null);
-              res.data.openedTab = {
-                id: openedTab.id,
-                url: latest?.url || latest?.pendingUrl || openedTab.url || "",
-                ...(openedTab.via ? { via: openedTab.via } : {}),
-              };
-            }
+            // window.open 已被 MAIN-world 钩子改成「当前标签跳转」（保住 Referer /
+            // history），不再有被拦弹窗要接管。少数页面用异步 setTimeout 再开窗的
+            // （已脱离点击手势），只能等它自己失败或被 onCreated 日志记录。
+            await new Promise((r) => setTimeout(r, 120));
           }
           if (res?.ok) addLog("info", action, `${stag}[${tab.id}] OK`);
           return res || { ok: false, error: `页面未响应动作：${action}` };
-        } finally {
-          if (action === "click")
-            chrome.tabs.onCreated.removeListener(onCreated);
         }
       }
 
@@ -1941,13 +1840,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
-  if (msg.type === "AAB_BLOCKED_OPEN") {
-    const srcTabId = sender?.tab?.id;
-    if (typeof srcTabId === "number" && typeof msg.url === "string") {
-      void openBlockedPopupTab(srcTabId, msg.url);
-    }
-    return false;
-  }
   if (msg.type === "AAB_GET_STATE") {
     sendResponse(getUiState());
     return false;

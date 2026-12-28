@@ -243,8 +243,16 @@ View 临时拉高到全文档高度、画完再恢复。高度封顶 **8000px**�
 ## 11. 多标签
 
 四个动作：`new_tab`（可带 url）、`list_tabs`、`switch_tab`、`close_tab`（不给
-`tab` 就是关当前那只）。上限：手机 4 只（每只 WebView 都占渲染内存），电脑 8 只
-（能并行，见下）。
+`tab` 就是关当前那只）。上限：**每个 session 严格 3 只**（手机/电脑同一套；全局不限，
+多个会话互不挤）。满了 `new_tab` / `navigate` / `_blank` 链接都不再开新标签、直接报错
+或把链接交代出来，而不是静默关最旧的。
+
+**`target=_blank` / `window.open` 一律在当前标签里跳转**（和手机的 `target_fix` 一样）：
+拿 `chrome.tabs.create` 开新标签的话 `Referer` / `Sec-Fetch-Site` / `document.referrer` /
+`history.length` 全丢（像直接敲地址），风控站一眼就看出来。现在 content.js 点中
+`target=_blank` 链接时临时把它改成 `_self` 再正常点击，让浏览器走原生同标签导航 ——
+带 Referer、有历史记录；`window.open` 由 MAIN-world 钩子（拦截被弹窗拦下的调用）
+改成 `location.href` 当前标签跳转。所以点链接不会多出标签、也不占 3 只上限。
 
 **语义就一条：动作永远落在"当前标签"上。** `agent browser --tab N <动作>`（JSON 里
 是 `"tab": N`）就先切过去再操作（和点浏览器的标签一样），这样模型不用在脑子里记账

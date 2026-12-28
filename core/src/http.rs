@@ -116,6 +116,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/search", get(search_sessions))
         .route("/api/sessions/rename", post(rename_session))
         .route("/api/sessions/delete", post(delete_session))
+        .route("/api/sessions/read", post(mark_session_read))
         .route("/api/sessions/unqueue", post(unqueue))
         .route("/api/sessions/fork", post(fork_session))
         .route("/api/remote", get(remote))
@@ -1495,7 +1496,7 @@ fn browser_actions_schema() -> Vec<Value> {
         json!({ "action": "forward", "params": {}, "desc": "前进一页" }),
         json!({ "action": "reload", "params": {}, "desc": "刷新当前页" }),
         json!({ "action": "js", "params": { "script": "string" }, "desc": "在页面主世界执行 JS（支持 await）并返回结果" }),
-        json!({ "action": "new_tab", "params": { "url": "string?" }, "desc": "为当前 session 新开一只后台标签" }),
+        json!({ "action": "new_tab", "params": { "url": "string?" }, "desc": "为当前 session 新开一只后台标签（每会话严格上限 3 只，超限报错，先 close_tab）" }),
         json!({ "action": "list_tabs", "params": {}, "desc": "仅列出当前 session 自己创建的标签页与 tabId（不暴露用户或其他 Agent 的标签）" }),
         json!({ "action": "switch_tab", "params": { "tab": "tabId" }, "desc": "在当前 session 自己的标签页之间切换工作标签" }),
         json!({ "action": "close_tab", "params": { "tab": "tabId?" }, "desc": "关闭当前 session 的指定或当前工作标签（任务结束后建议调用）" }),
@@ -2448,6 +2449,14 @@ async fn chat(State(st): State<Arc<AppState>>, Json(body): Json<ChatBody>) -> Re
                     )
                         .into_response();
                 }
+                // 新消息提交了：把它排到侧边栏最前面（按提交时刻，不是按交付/输出）。
+                {
+                    let mut store = st.chat.write().await;
+                    if let Some(sess) = store.get_mut(&sid) {
+                        sess.sort_at = crate::agent::now_ms();
+                    }
+                }
+                st.mark_sessions_dirty();
                 st.log("info", format!("这个会话在跑，消息先排队（{}）", sid));
                 // 回合可能就在上面 `begin_turn` 失败之后、`enqueue` 之前收了尾 ——
                 // 它收尾时看队列还是空的，这条就没人取了。所以排完再试着开一次：
@@ -3853,6 +3862,36 @@ async fn rename_session(State(st): State<Arc<AppState>>, Json(body): Json<Rename
 #[derive(Deserialize)]
 struct DeleteBody {
     id: String,
+}
+
+#[derive(Deserialize)]
+struct ReadBody {
+    id: String,
+}
+
+/// `POST /api/sessions/read` → 标成已读（侧边栏那个「已完成未读」绿点消失）。
+///
+/// 服务端不记「用户正在看哪条」，所以「看过了」由前端在切会话 / 回合收尾时
+/// 显式报过来。
+async fn mark_session_read(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<ReadBody>,
+) -> Response {
+    let changed = {
+        let mut store = st.chat.write().await;
+        match store.sessions.iter_mut().find(|s| s.id == body.id) {
+            Some(s) => {
+                let was = s.unread;
+                s.unread = false;
+                was
+            }
+            None => return (StatusCode::NOT_FOUND, "没有这个会话").into_response(),
+        }
+    };
+    if changed {
+        st.mark_sessions_dirty();
+    }
+    Json(json!({ "ok": true })).into_response()
 }
 
 /// `POST /api/sessions/delete` → 删除会话
