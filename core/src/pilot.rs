@@ -29,9 +29,6 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// 截图 / 导航等耗时动作的超时（毫秒）
 const LONG_TIMEOUT_MS: u64 = 45_000;
 
-/// 每个 session 的标签页上限（全局不限）。扩展、手机 WebView、提示词都认这一个数。
-pub const MAX_TABS_PER_SESSION: usize = 3;
-
 /// 截断上限（与历史约束一致，防止塞爆模型上下文）
 const BACKBONE_MAX_CHARS: usize = 16_000;
 const TEXT_MAX_CHARS: usize = 12_000;

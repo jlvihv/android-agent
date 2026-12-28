@@ -321,10 +321,7 @@ pub fn prompt_clause(m: Machine) -> String {
             s.prompt
                 .replace("{browser}", m.browser())
                 .replace("{actions}", &BROWSER_ACTIONS.join(" | "))
-                .replace(
-                    "{max_tabs}",
-                    &crate::pilot::MAX_TABS_PER_SESSION.to_string(),
-                )
+                .replace("{max_tabs}", &MAX_TABS_PER_SESSION.to_string())
         })
         .collect();
     // 特权命令那一项：只给组名（细节让它自己 `agent shizuku help`）
@@ -430,6 +427,10 @@ act() { say "$(post '/api/command?format=text' "{\"cmd\":$1}")"; }
 
 "#;
 
+/// 每个 session 的标签页上限（全局不限）。扩展、手机 WebView、提示词都认这一个数。
+/// 定义在 cli（所有目标都会编它）而不是 pilot（桌面专用模块，安卓不编译）。
+pub const MAX_TABS_PER_SESSION: usize = 3;
+
 /// `agent browser` 的动作和参数（help 和提示词共用这一份）。
 const BROWSER_ACTIONS: &[&str] = &[
     "navigate <url>",
@@ -472,7 +473,7 @@ fn browser_help() -> String {
     lines.extend([
         "    先 get_backbone 拿到 @e1/@e2（跨域 iframe 为 @f<id>e<N>），再直接 click / type / upload。"
             .into(),
-        "    切页面优先在当前页点击链接 / 用 navigate 复用当前标签；每个会话严格最多 3 个标签（满了先 close_tab，不自动关旧的），空闲 30 分钟自动回收。"
+                "    切页面优先在当前页点击链接 / 用 navigate 复用当前标签；每个会话严格最多 3 个标签（满了先 close_tab，不自动关旧的），空闲 30 分钟自动回收。"
             .into(),
         "    上传文件直接用 upload（如 agent browser upload @e5 /path/a.mp4），不要手写 base64 注入。"
             .into(),
