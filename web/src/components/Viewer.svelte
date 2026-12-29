@@ -30,7 +30,7 @@
   import TextView from "./TextView.svelte";
   import MarkdownFile from "./MarkdownFile.svelte";
 
-  const IMAGE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i;
+  const IMAGE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico|jfif|tiff?)$/i;
   /** 明确是网页的扩展名 */
   const HTMLISH = /\.(x?html?|xhtml|php)$/i;
   /** 有没有「像扩展名」的后缀。没有的（`报告`、`LICENSE`）当网页/目录处理 */

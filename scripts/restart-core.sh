@@ -224,6 +224,16 @@ if [ "$BUILD" = 1 ]; then
         echo "❌ 编译失败，老核心照旧跑着（日志：$LOG）" >&2
         exit 1
     fi
+    # 全局 ~/.cargo/config.toml 配了 target-dir 时，产物不在 core/target/release/ 下，
+    # 而 systemd/launchd 的 ExecStart 指着 core/target/release/agent-dev —— 原子同步过来。
+    CARGO_TD="$(cargo metadata --format-version 1 --no-deps --manifest-path core/Cargo.toml 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("target_directory",""))' || true)"
+    BUILT_BIN="${CARGO_TD:-$ROOT/core/target}/release/agent-dev"
+    DST_BIN="$ROOT/core/target/release/agent-dev"
+    if [ -f "$BUILT_BIN" ] && [ "$(realpath "$BUILT_BIN")" != "$(realpath -m "$DST_BIN")" ]; then
+        mkdir -p "$(dirname "$DST_BIN")"
+        cp -f "$BUILT_BIN" "$DST_BIN.tmp" && mv -f "$DST_BIN.tmp" "$DST_BIN"
+        log "已同步产物：$BUILT_BIN → $DST_BIN"
+    fi
     log "编译完成"
 fi
 

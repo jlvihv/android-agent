@@ -28,7 +28,7 @@ globalThis.location = {
   origin: "http://127.0.0.1",
 };
 
-const { parse, inline, safeHref, sandboxUrl } =
+const { parse, inline, safeHref, sandboxUrl, canEmbedMedia } =
   await import("../src/lib/markdown.ts");
 
 /** 块列表压成 `t` 序列，断言里一眼能看出结构（`html` 带内容，其余只报类型） */
@@ -173,5 +173,96 @@ describe("preview: 链接与家目录 ~ 路径", () => {
     expect(safeHref("~/.agents/tmp/a.html")).toBe(
       "preview:~/.agents/tmp/a.html",
     );
+  });
+
+  test("preview:<...> 和 <...> 尖括号地址都能正常解出", () => {
+    expect(safeHref("preview:</tmp/a.jpg>")).toBe("preview:/tmp/a.jpg");
+    expect(inline("![图](preview:</tmp/6卡总览.jpg>)")).toEqual([
+      { t: "img", src: "preview:/tmp/6卡总览.jpg", alt: "图" },
+    ]);
+    expect(inline("[打开](<preview:/tmp/my report.html>)")).toEqual([
+      {
+        t: "link",
+        href: "preview:/tmp/my report.html",
+        c: [{ t: "text", v: "打开" }],
+      },
+    ]);
+  });
+});
+
+describe("图片语法 ![]() 指向网页/文档时退回链接（不再显示「图片不见了」）", () => {
+  test("preview: 指向 .html / .md / 目录 / 无后缀文件 → 解析为 link", () => {
+    expect(
+      inline("![游戏预览](preview:~/.agents/tmp/neon-game/index.html)"),
+    ).toEqual([
+      {
+        t: "link",
+        href: "preview:~/.agents/tmp/neon-game/index.html",
+        c: [{ t: "text", v: "游戏预览" }],
+      },
+    ]);
+    expect(
+      inline("![文案](preview:~/.agents/tmp/douyin-1229/文案.md)"),
+    ).toEqual([
+      {
+        t: "link",
+        href: "preview:~/.agents/tmp/douyin-1229/文案.md",
+        c: [{ t: "text", v: "文案" }],
+      },
+    ]);
+    expect(inline("![目录](preview:/workspace/report/)")).toEqual([
+      {
+        t: "link",
+        href: "preview:/workspace/report/",
+        c: [{ t: "text", v: "目录" }],
+      },
+    ]);
+    expect(inline("![](preview:/tmp/out.html)")).toEqual([
+      {
+        t: "link",
+        href: "preview:/tmp/out.html",
+        c: [{ t: "text", v: "out.html" }],
+      },
+    ]);
+  });
+
+  test("图片/音视频的 preview: 仍保持 img 节点（含带 ?query 和 .agents 目录）", () => {
+    expect(inline("![截图](preview:~/.agents/tmp/shot.png?v=1)")).toEqual([
+      { t: "img", src: "preview:~/.agents/tmp/shot.png?v=1", alt: "截图" },
+    ]);
+    expect(inline("![视频](preview:/tmp/demo.mp4)")).toEqual([
+      { t: "img", src: "preview:/tmp/demo.mp4", alt: "视频" },
+    ]);
+    expect(inline("![语音](preview:/tmp/a.mp3)")).toEqual([
+      { t: "img", src: "preview:/tmp/a.mp3", alt: "语音" },
+    ]);
+  });
+
+  test("外链 .html / 目录 / 根域名退回链接，无后缀图床仍按图片", () => {
+    expect(canEmbedMedia("https://example.com/report.html")).toBe(false);
+    expect(canEmbedMedia("https://example.com/")).toBe(false);
+    expect(canEmbedMedia("https://example.com")).toBe(false);
+    expect(canEmbedMedia("https://picsum.photos/400/300")).toBe(true);
+    expect(canEmbedMedia("https://cdn.example.com/img?id=42")).toBe(true);
+    expect(canEmbedMedia("https://cdn.example.com/a.webp")).toBe(true);
+    expect(inline("![网页](https://example.com/a.html)")).toEqual([
+      {
+        t: "link",
+        href: "https://example.com/a.html",
+        c: [{ t: "text", v: "网页" }],
+      },
+    ]);
+  });
+
+  test("链接里套非媒体 ![]() 不产生嵌套 link", () => {
+    expect(
+      inline("[![打开](preview:/tmp/a.html)](preview:/tmp/a.html)"),
+    ).toEqual([
+      {
+        t: "link",
+        href: "preview:/tmp/a.html",
+        c: [{ t: "text", v: "打开" }],
+      },
+    ]);
   });
 });

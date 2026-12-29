@@ -406,6 +406,9 @@ export function safeHref(href: string): string | null {
   // 别的「站内相对路径」会出现在回复里。`//host/…` 是协议相对的网址，不算。
   if (/^\/(?!\/)/.test(h) || h === "~" || h.startsWith("~/"))
     return `preview:${h}`;
+  // 容忍模型把尖括号套在 preview: 后面的路径上：`preview:</path/to/a.html>`
+  const pm = /^preview:\s*<([^<>\r\n]+)>$/i.exec(h);
+  if (pm) return `preview:${pm[1]}`;
   // 其余都放行：**用户点一个链接是明确的动作**，App 自定义 scheme
   // （`weixin://`、`androidamap://`、`tel:`…）就该交给系统去挑对应的 App。
   // 这条也是「模型把网址转述在回复里、用户自己点开」的前提 ——
@@ -413,13 +416,162 @@ export function safeHref(href: string): string | null {
   return /^[a-z][a-z0-9+.-]*:/i.test(h) ? h : null;
 }
 
+const VIDEO_EXT = new Set(["mp4", "webm", "mov", "m4v", "ogv", "mkv"]);
+const AUDIO_EXT = new Set([
+  "mp3",
+  "m4a",
+  "aac",
+  "wav",
+  "ogg",
+  "oga",
+  "opus",
+  "flac",
+]);
+const IMAGE_EXT = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "svg",
+  "bmp",
+  "avif",
+  "ico",
+  "jfif",
+  "tif",
+  "tiff",
+]);
+/** 明确不是图片的文档/网页/源码扩展名（给外链 `![]()` 兜底用） */
+const NON_IMAGE_EXT = new Set([
+  "html",
+  "htm",
+  "xhtml",
+  "shtml",
+  "php",
+  "asp",
+  "aspx",
+  "jsp",
+  "md",
+  "markdown",
+  "mdown",
+  "mkd",
+  "txt",
+  "pdf",
+  "json",
+  "jsonl",
+  "xml",
+  "csv",
+  "tsv",
+  "yaml",
+  "yml",
+  "toml",
+  "log",
+  "doc",
+  "docx",
+  "xls",
+  "xlsx",
+  "ppt",
+  "pptx",
+  "zip",
+  "tar",
+  "gz",
+  "tgz",
+  "7z",
+  "rar",
+  "js",
+  "mjs",
+  "cjs",
+  "ts",
+  "tsx",
+  "jsx",
+  "css",
+  "scss",
+  "less",
+  "py",
+  "rs",
+  "go",
+  "java",
+  "kt",
+  "c",
+  "cpp",
+  "h",
+  "hpp",
+  "sh",
+  "bash",
+  "zsh",
+  "sql",
+]);
+
+/** 取路径最后一段的小写扩展名；没有扩展名或以 `/` 结尾返回空串 */
+function pathExt(url: string): string {
+  const clean = url.split(/[?#]/)[0];
+  if (!clean || clean.endsWith("/")) return "";
+  let path = clean;
+  const http = /^https?:\/\/[^/]*(\/.*)?$/i.exec(clean);
+  if (http) {
+    path = http[1] ?? "";
+  } else {
+    path = clean.replace(/^preview:(?:\/\/+)?/i, "");
+  }
+  const base = path.split("/").pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0 || dot === base.length - 1) return "";
+  return base.slice(dot + 1).toLowerCase();
+}
+
 /** 按扩展名判断媒体类型（图片语法 `![]()` 也用来嵌音视频） */
 export function mediaKind(url: string): "image" | "audio" | "video" {
-  const ext = url.split(/[?#]/)[0].split(".").pop()?.toLowerCase() ?? "";
-  if (["mp4", "webm", "mov", "m4v", "ogv", "mkv"].includes(ext)) return "video";
-  if (["mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac"].includes(ext))
-    return "audio";
+  const ext = pathExt(url);
+  if (VIDEO_EXT.has(ext)) return "video";
+  if (AUDIO_EXT.has(ext)) return "audio";
   return "image";
+}
+
+/**
+ * `![alt](href)` 能不能真的按媒体（图 / 音 / 视频）内嵌渲染。
+ *
+ * 模型经常把网页/文档也写成图片语法（`![游戏预览](preview:~/.../index.html)`、
+ * `![诊断报告](preview:/tmp/out.html)`），硬塞进 `<img>` 必然触发 onerror、
+ * 显示「图片不见了」。这种地址应该退回普通链接，点开走查看器 / 浏览器。
+ *
+ * - `preview:` 本地文件：只有明确是图 / 音 / 视频扩展名才内嵌（查看器自己也是按
+ *   扩展名判图片的，没有扩展名或非媒体后缀的沙箱文件不可能是内嵌图片）。
+ * - `http(s):` 外链：图 / 音 / 视频扩展名放行；明显是网页/文档的扩展名或目录/根域名
+ *   退回链接；其余无扩展名路径（图床 API、CDN 缩放链接等）保留图片尝试。
+ * - 其它协议（`weixin://`、`mailto:` 等）：不能当图片，退回链接。
+ */
+export function canEmbedMedia(href: string): boolean {
+  const ext = pathExt(href);
+  if (IMAGE_EXT.has(ext) || VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext)) {
+    return true;
+  }
+  if (/^preview:/i.test(href)) {
+    return false;
+  }
+  if (/^https?:\/\//i.test(href)) {
+    const clean = href.split(/[?#]/)[0];
+    const m = /^https?:\/\/[^/]+(\/.*)?$/i.exec(clean);
+    const p = m?.[1] ?? "";
+    if (!p || p === "/" || p.endsWith("/")) return false;
+    if (ext && NON_IMAGE_EXT.has(ext)) return false;
+    return true;
+  }
+  return false;
+}
+
+function fallbackLinkLabel(rawHref: string): string {
+  const clean = rawHref
+    .trim()
+    .replace(/^preview:(?:\/\/+)?/i, "")
+    .replace(/^<|>$/g, "")
+    .split(/[?#]/)[0];
+  const seg = clean.split("/").filter(Boolean).pop();
+  if (!seg) return rawHref.trim();
+  try {
+    return decodeURI(seg);
+  } catch {
+    return seg;
+  }
 }
 
 /**
@@ -531,7 +683,7 @@ export function sandboxGuestPath(url: string): string | null {
   }
 }
 
-export function inline(src: string, dir = ""): Span[] {
+export function inline(src: string, dir = "", inLink = false): Span[] {
   const out: Span[] = [];
   let text = "";
   const flush = () => {
@@ -572,7 +724,7 @@ export function inline(src: string, dir = ""): Span[] {
 
     // 强调 / 删除线
     if (c === "*" || c === "_" || c === "~") {
-      const span = emphasis(src, i, dir);
+      const span = emphasis(src, i, dir, inLink);
       if (span) {
         flush();
         out.push(span.node);
@@ -581,15 +733,24 @@ export function inline(src: string, dir = ""): Span[] {
       }
     }
 
-    // 图片 ![alt](src)：只认沙箱文件和 http(s)
+    // 图片 ![alt](src)：只认沙箱文件和 http(s)；指向网页/文档等非媒体地址时
+    // 退回普通链接，避免 `![游戏](preview:.../index.html)` 硬进 <img> 显示「图片不见了」
     if (c === "!" && src[i + 1] === "[") {
       const l = link(src, i + 1);
       if (l) {
         const href = safeHref(resolveRelative(l.href, dir));
         flush();
-        if (href && !/^mailto:/i.test(href))
+        if (href && canEmbedMedia(href)) {
           out.push({ t: "img", src: href, alt: l.text });
-        else text += l.text;
+        } else if (href) {
+          const label = l.text.trim()
+            ? inline(l.text, dir, true)
+            : [{ t: "text" as const, v: fallbackLinkLabel(l.href) }];
+          if (inLink) out.push(...label);
+          else out.push({ t: "link", href, c: label });
+        } else {
+          text += l.text;
+        }
         i = l.end;
         continue;
       }
@@ -601,8 +762,8 @@ export function inline(src: string, dir = ""): Span[] {
       if (l) {
         flush();
         const href = safeHref(resolveRelative(l.href, dir));
-        const c2 = inline(l.text, dir);
-        if (href) out.push({ t: "link", href, c: c2 });
+        const c2 = inline(l.text, dir, inLink || !!href);
+        if (href && !inLink) out.push({ t: "link", href, c: c2 });
         else out.push(...c2);
         i = l.end;
         continue;
@@ -610,7 +771,7 @@ export function inline(src: string, dir = ""): Span[] {
     }
 
     // 自动链接 <https://…>
-    if (c === "<") {
+    if (c === "<" && !inLink) {
       const m = /^<(https?:\/\/[^\s>]+)>/.exec(src.slice(i));
       if (m) {
         flush();
@@ -621,7 +782,11 @@ export function inline(src: string, dir = ""): Span[] {
     }
 
     // 裸链接：词首的 http(s)://，去掉结尾的标点
-    if ((c === "h" || c === "H") && (i === 0 || !WORD.test(src[i - 1]))) {
+    if (
+      !inLink &&
+      (c === "h" || c === "H") &&
+      (i === 0 || !WORD.test(src[i - 1]))
+    ) {
       const m = URL_RE.exec(src.slice(i));
       if (m) {
         let url = m[0];
@@ -652,6 +817,7 @@ function emphasis(
   src: string,
   i: number,
   dir: string,
+  inLink = false,
 ): { node: Span; end: number } | null {
   const c = src[i];
   let n = 1;
@@ -683,7 +849,7 @@ function emphasis(
       !wordAfter &&
       (c !== "~" || r === 2)
     ) {
-      const inner = inline(src.slice(i + n, end), dir);
+      const inner = inline(src.slice(i + n, end), dir, inLink);
       const node: Span =
         c === "~"
           ? { t: "del", c: inner }
@@ -698,7 +864,7 @@ function emphasis(
   }
 }
 
-/** `[文字](地址)`，文字里允许嵌套方括号，地址里允许成对的圆括号 */
+/** `[文字](地址)`，文字里允许嵌套方括号，地址里允许成对的圆括号或 `<...>` 包裹 */
 function link(
   src: string,
   i: number,
@@ -715,6 +881,15 @@ function link(
     else if (src[j] === "\n" && src[j - 1] === "\n") return null;
   }
   if (j >= src.length || src[j + 1] !== "(") return null;
+
+  // CommonMark 尖括号地址：`[文字](<含空格或特殊字符的路径>)`
+  if (src[j + 2] === "<") {
+    const gt = src.indexOf(">", j + 3);
+    if (gt === -1 || src[gt + 1] !== ")") return null;
+    const raw = src.slice(j + 3, gt);
+    if (/[\r\n<]/.test(raw)) return null;
+    return { text: src.slice(i + 1, j), href: raw, end: gt + 2 };
+  }
 
   let paren = 0;
   let k = j + 2;

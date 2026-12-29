@@ -25,4 +25,10 @@ fn main() {
             println!("cargo:rerun-if-changed={dir}/{r}");
         }
     }
+
+    // release 构建用 rust-embed 把 web/dist 编进二进制：只改前端不动 Rust 时，
+    // 必须让 Cargo 感知 dist 目录变化，否则 proc-macro 不会重展开，依然嵌着旧哈希的产物。
+    println!("cargo:rerun-if-changed=../web/dist");
+    println!("cargo:rerun-if-changed=../web/dist/index.html");
+    println!("cargo:rerun-if-changed=../web/dist/assets");
 }
