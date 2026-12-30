@@ -29,6 +29,7 @@ const TYPES = new Set([
   ".html",
   ".svg",
   ".json",
+  ".webmanifest",
   ".txt",
   ".map",
 ]);

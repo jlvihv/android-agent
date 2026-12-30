@@ -13,6 +13,23 @@
          `@theme` 那份默认一致。有偏好的照样跟随系统（浅色在那边的
          `@media (prefers-color-scheme: light)` 里）。 -->
     <meta name="color-scheme" content="dark light" />
+    <meta
+      name="theme-color"
+      content="#000000"
+      media="(prefers-color-scheme: dark)"
+    />
+    <meta
+      name="theme-color"
+      content="#fcfcfb"
+      media="(prefers-color-scheme: light)"
+    />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta
+      name="apple-mobile-web-app-status-bar-style"
+      content="black-translucent"
+    />
+    <meta name="apple-mobile-web-app-title" content="agent" />
     <!-- 站点图标 = **只有机器人那个形象**，透明底（不带 App 图标那个底色方块，
          标签栏自己什么底色就透什么）。SVG 一份给认得的浏览器，PNG 兜底：32 是
          标签页/书签；180 那张是 iOS 加到主屏，iOS 不吃透明底（会填黑），所以它
@@ -20,6 +37,7 @@
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <title>agent</title>
   </head>
   <body class="antialiased">

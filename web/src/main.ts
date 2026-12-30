@@ -36,4 +36,16 @@ store.connect();
 
 const app = mount(App, { target: document.getElementById("app")! });
 
+// PWA：仅在生产构建 + 安全上下文（HTTPS / localhost）下注册 Service Worker，
+// 避免开发期 HMR 缓存干扰和局域网明文 HTTP 下的无意义报错。
+if (
+  !import.meta.env.DEV &&
+  window.isSecureContext &&
+  "serviceWorker" in navigator
+) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  });
+}
+
 export default app;

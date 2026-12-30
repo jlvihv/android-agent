@@ -54,8 +54,16 @@ fn get(path: &str) -> Option<Cow<'static, [u8]>> {
 
 /// 值得带 `content-encoding` 的扩展名 —— **必须**和 `web/scripts/precompress.mjs`
 /// 里的 `TYPES` 一致：那边不给图片 / 字体生成 `.br`，这边也就不会去找。
-const COMPRESSIBLE: [&str; 8] = [
-    ".js", ".mjs", ".css", ".html", ".svg", ".json", ".txt", ".map",
+const COMPRESSIBLE: [&str; 9] = [
+    ".js",
+    ".mjs",
+    ".css",
+    ".html",
+    ".svg",
+    ".json",
+    ".webmanifest",
+    ".txt",
+    ".map",
 ];
 
 /// 这个路径该不该找压缩版
